@@ -61,7 +61,10 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
                       "evidence": [{"chunk_id": payload["excerpts"][0]["chunk_id"], "quote": ARTICLE}]}
             schema = request["response_format"]["json_schema"]["schema"]
             if "verdict" in schema["properties"]:
+                assert schema["properties"]["evidence"]["minItems"] == 1
                 result["verdict"] = "contraditória"
+                if len(calls) == 5:
+                    result.update(text="contraditória", evidence=[])
         else:
             rows = payload["cited_evidence"]
             quote = "Trecho inventado que não existe." if len(calls) == 2 else ARTICLE
@@ -182,7 +185,7 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         quoted = client.post(path + "/chat", headers={**ALICE, "Accept": "application/json"},
                              json={"question": f'“{EXACT_PASSAGE}”', "mode": "analysis"}).json()["analysis"]
         assert quoted["confidence"]["score"] is None and quoted["literal_overlap"]["quoted"]
-        assert len(calls) == 5
+        assert len(calls) == 6
         assert client.get(path + "/chat", headers=BOB).status_code == 404
         assert client.delete(path, headers=ALICE).status_code == 204
         assert client.get(run, headers=ALICE).status_code == 404

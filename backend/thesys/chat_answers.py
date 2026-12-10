@@ -10,6 +10,7 @@ from .retrieval import retrieve
 
 
 ANALYSIS_CLASSES = tuple(verdict for verdict in CLASSES if verdict != "não sustentada")
+ANALYSIS_REVISION = "chat-analysis-2"
 
 
 def answer_chat(project, session, question, language, documents, consent, run, *, mode="question"):
@@ -28,39 +29,43 @@ def answer_chat(project, session, question, language, documents, consent, run, *
             response = {"text": insufficient, "evidence": local_evidence}
             aliases = {str(i): {**row, "text": row["text"][:1900]} for i, row in enumerate(rows, 1)}
             sent = [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]
-            properties = dict(text=STRING, evidence=array(object_schema(
-                chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING
-            )))
+            evidence_schema = array(object_schema(chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING))
+            properties = dict(text=STRING, evidence=evidence_schema)
             instruction = ("Responda no idioma solicitado. Justifique cada afirmação relevante com uma citação literal "
                            "da fonte recuperada. Se os trechos não sustentarem a resposta, declare evidência insuficiente "
                            "e retorne a lista evidence vazia. Não calcule indicadores globais.")
             purpose = "chat"
+            revision = PROMPT_VERSION
             if analyzing:
                 purpose = "chat_analysis"
-                properties["verdict"] = {"type": "string", "enum": list(ANALYSIS_CLASSES)}
-                instruction = ("Classifique uma afirmação verificável comparando-a com os trechos das fontes. Use "
-                               "sustentada quando a evidência confirmar a afirmação, parcial quando confirmar apenas "
-                               "uma parte e contraditória quando a fonte indicar algo explicitamente incompatível nas "
-                               "mesmas condições. Use indeterminada quando faltar evidência ou uma afirmação bem "
-                               "definida. Escreva em text uma justificativa curta que relacione a afirmação à evidência, "
-                               "no idioma solicitado. Copie citações literais das fontes que sustentem o julgamento. "
-                               "Retorne evidence vazio para indeterminada. Não estime percentuais.")
+                revision = ANALYSIS_REVISION
+                properties = dict(verdict={"type": "string", "enum": list(ANALYSIS_CLASSES)},
+                                  evidence={**evidence_schema, "minItems": 1, "maxItems": 3},
+                                  text={"type": "string", "minLength": 24})
+                instruction = ("Compare a afirmação em question com excerpts. Escolha em verdict: sustentada se a fonte "
+                               "confirmar, parcial se confirmar só em parte, contraditória se indicar algo incompatível "
+                               "nas mesmas condições, ou indeterminada se faltar evidência ou uma afirmação bem definida. "
+                               "Em evidence, copie pelo menos uma frase inteira dos trechos e inclua o chunk_id dela. "
+                               "Para indeterminada, cite o trecho mais pertinente. Em text, explique numa frase por que "
+                               "a citação leva à classificação e compare os valores relevantes, no idioma solicitado. "
+                               "Não repita só a classificação e não estime percentuais de confiança.")
             schema = object_schema(**properties)
             payload = {"question": question, "language": language, "excerpts": sent}
-            key, cached = cached_response(project, purpose, PROMPT_VERSION, [payload, aliases], session=session)
-            for _ in range(2):
-                raw = cached if cached is not None else call(project, run, purpose, instruction, payload, schema)
+            key, cached = cached_response(project, purpose, revision, [payload, aliases], session=session)
+            for attempt in range(2):
+                retry = ""
+                if analyzing and attempt:
+                    retry = " Copie a frase do início ao ponto final, exatamente como aparece na fonte, incluindo os números."
+                raw = cached if cached is not None else call(project, run, purpose, instruction + retry, payload, schema)
                 if not isinstance(raw, dict) or not isinstance(raw.get("text"), str) or not raw["text"].strip():
                     continue
                 proposed = raw.get("verdict") if analyzing else None
-                if analyzing and proposed not in ANALYSIS_CLASSES:
+                if analyzing and (proposed not in ANALYSIS_CLASSES or len(raw["text"].strip()) < 24):
                     continue
                 try:
                     quotes = [Quote.model_validate(item) for item in raw.get("evidence", [])]
                 except (ValueError, TypeError):
                     continue
-                if analyzing and proposed == "indeterminada":
-                    break
                 if not quotes:
                     if analyzing:
                         continue
