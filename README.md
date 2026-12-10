@@ -67,3 +67,13 @@ npm run build
 - A suíte funcional usa PDFs locais e um provedor simulado. A homologação com provedor real, corpus anotado, restauração de backup e medição no notebook de implantação continua necessária. Até essa validação, use o sistema para revisão assistida.
 
 O [roteiro de benchmark](docs/benchmark.md) descreve como medir recuperação e classificação com uma amostra anotada local.
+
+### Testar a indexação vetorial
+
+O teste vetorial é opcional na suíte e usa modelos ONNX locais. Aponte-o para uma instância Qdrant separada, reservada para testes. Ele importa um PDF, confere a dimensão de 1.024 posições e verifica se o chat encontra a evidência mesmo sem correspondência lexical.
+
+```sh
+pip install -r backend/requirements-semantic.txt
+THESYS_TEST_QDRANT_URL=http://127.0.0.1:6333 PYTHONPATH=backend \
+  pytest -q backend/tests/test_vector_pipeline.py
+```

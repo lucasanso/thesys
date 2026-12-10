@@ -52,7 +52,7 @@ def chunks(pages):
 @lru_cache
 def vector_client():
     from qdrant_client import QdrantClient
-    return QdrantClient(os.environ["QDRANT_URL"], timeout=10)
+    return QdrantClient(os.environ["QDRANT_URL"], timeout=10, trust_env=False)
 
 
 @lru_cache
