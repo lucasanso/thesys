@@ -12,6 +12,12 @@ docker compose exec -T -e THESYS_TEST_USER=pesquisador api python - < backend/te
 
 O teste cria um projeto com dados sintéticos e envia uma pergunta curta ao worker. A confirmação exige uma resposta do GPT-5 nano registrada com provedor, tokens e custo. O projeto fica disponível no Thesys para conferência.
 
+Se o provedor rejeitar a solicitação, consulte a linha de diagnóstico mais recente. Ela mostra a etapa e o status HTTP. Códigos e parâmetros reconhecidos também aparecem na linha.
+
+```sh
+docker compose logs --since=30m api worker | grep 'LLM failure' | tail -n 5
+```
+
 Use uma instância de teste com Qdrant e um endpoint HTTPS de Chat Completions com JSON Schema. Configure um usuário de teste, um modelo real e as tarifas do endpoint em `.env`, conforme o [README](../README.md). O script cria um projeto na instância e salva os PDFs e as exportações no diretório indicado. Use um diretório ainda inexistente.
 
 ```sh

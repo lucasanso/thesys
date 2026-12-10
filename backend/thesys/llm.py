@@ -7,7 +7,7 @@ import re
 import time
 from urllib.parse import urlparse
 
-from openai import APIConnectionError, APIStatusError, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
 from .db import CHAT_RETENTION, db, dump, identifier
 
@@ -16,6 +16,26 @@ PROMPT_VERSION = "2026-12-audit-2"
 MAX_OUTPUT = int(os.environ.get("LLM_MAX_OUTPUT", "2400"))
 MAX_INPUT = int(os.environ.get("LLM_MAX_INPUT", "36000"))
 IDENTIFIERS = re.compile(r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")
+QUOTA_ERRORS = {"insufficient_quota", "billing_hard_limit_reached"}
+PROVIDER_ERRORS = {
+    "insufficient_quota": "O provedor informou que a cota da API está esgotada. Confira os créditos e os limites do projeto no provedor.",
+    "billing_hard_limit_reached": "O provedor bloqueou a solicitação pelo limite de cobrança. Confira o faturamento do projeto.",
+    "invalid_api_key": "O provedor rejeitou a chave da API. Confira LLM_API_KEY no servidor.",
+    "model_not_found": "O provedor não encontrou o modelo ou não deu acesso ao projeto. Confira LLM_MODEL e a chave usada.",
+    "invalid_json_schema": "O provedor rejeitou o formato da resposta estruturada. Confira se o modelo e o endpoint aceitam JSON Schema.",
+    "unsupported_parameter": "O provedor rejeitou um parâmetro da solicitação. Confira se o modelo e o endpoint aceitam JSON Schema e max_completion_tokens.",
+    "context_length_exceeded": "O modelo informou que a solicitação excedeu seu limite de contexto. Reduza o escopo da análise.",
+    "rate_limit_exceeded": "O provedor atingiu o limite temporário de requisições ou tokens. Aguarde alguns instantes e tente novamente.",
+}
+HTTP_ERRORS = {
+    400: "O provedor rejeitou a solicitação. Confira o modelo, o endpoint e o suporte a respostas estruturadas.",
+    401: "O provedor rejeitou a autenticação. Confira LLM_API_KEY no servidor.",
+    403: "O provedor negou acesso. Confira as permissões da chave e do projeto para usar o modelo.",
+    404: "O provedor não encontrou o endpoint ou o modelo. Confira LLM_BASE_URL e LLM_MODEL.",
+    429: "O provedor limitou as solicitações. Confira a cota e os limites de requisições antes de tentar novamente.",
+}
+PROVIDER_PARAMETERS = {"model", "messages", "max_completion_tokens", "response_format",
+                       "response_format.json_schema", "response_format.json_schema.schema"}
 
 
 class Paused(RuntimeError):
@@ -120,13 +140,27 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None):
             )
         except (APIStatusError, APIConnectionError) as exc:
             status = getattr(exc, "status_code", None)
+            code = getattr(exc, "code", None)
+            known_code = code if isinstance(code, str) and code in PROVIDER_ERRORS else None
+            parameter = getattr(exc, "param", None)
+            known_parameter = parameter if isinstance(parameter, str) and parameter in PROVIDER_PARAMETERS else None
             state = "failed" if status and status < 500 else "unknown"
             with db() as conn:
                 conn.execute("UPDATE usage SET status=?,latency=? WHERE id=?",
                              (state, int((time.monotonic() - started) * 1000), usage_id))
-            LOG.warning("LLM failure run=%s http=%s", run, status)
-            if attempt == 2 or (status and status != 429 and status < 500):
-                raise Paused("API indisponível ou configuração incompatível. O progresso foi preservado.") from None
+            LOG.warning("LLM failure run=%s http=%s code=%s step=%s param=%s", run, status, known_code, name, known_parameter)
+            if attempt == 2 or known_code in QUOTA_ERRORS or (status and status != 429 and status < 500):
+                if status is not None:
+                    reason = PROVIDER_ERRORS.get(known_code)
+                    if not reason and status == 400 and known_parameter:
+                        reason = f"O provedor rejeitou o parâmetro {known_parameter}. Confira o modelo e a compatibilidade do endpoint."
+                    reason = reason or HTTP_ERRORS.get(status) or "O provedor da API retornou um erro."
+                    reason = f"{reason} HTTP {status}."
+                elif isinstance(exc, APITimeoutError):
+                    reason = "O provedor não respondeu dentro do tempo limite. Tente novamente em instantes."
+                else:
+                    reason = "O Thesys não conseguiu se conectar ao provedor da API. Confira a rede e o endereço do provedor."
+                raise Paused(f"{reason} O progresso foi preservado.") from None
             time.sleep(2 ** attempt + random.random())
             continue
 

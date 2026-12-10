@@ -1,10 +1,13 @@
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
 
+import httpx
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
+from openai import APIStatusError, APITimeoutError
 from starlette.concurrency import run_in_threadpool
 
 from thesys import api, db, worker
@@ -345,6 +348,49 @@ def test_cancel_between_paid_calls_prevents_next_request(project, monkeypatch):
     with pytest.raises(Paused, match="interrompida"):
         llm.call(path.rsplit("/", 1)[1], audit, "fixture", "teste", {}, llm.object_schema())
     assert client.get(f"/audits/{audit}/results").json()["usage"]["calls"] == 0
+
+
+@pytest.mark.parametrize(("http_status", "code", "expected", "attempts", "usage_state"), [
+    (401, "sigilo-detalhe-provedor", "rejeitou a autenticação", 1, "failed"),
+    (400, "invalid_json_schema", "resposta estruturada", 1, "failed"),
+    (429, "insufficient_quota", "cota da API está esgotada", 1, "failed"),
+    (429, "rate_limit_exceeded", "limite temporário", 3, "failed"),
+    (None, None, "tempo limite", 3, "unknown"),
+])
+def test_chat_reports_provider_failure_without_exposing_details(project, monkeypatch, caplog, http_status, code,
+                                                               expected, attempts, usage_state):
+    from thesys import llm
+
+    client, path = project
+    for key, value in {"LLM_MODEL": "gpt-5-nano", "LLM_BASE_URL": "https://example.test/v1", "LLM_API_KEY": "fixture",
+                       "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
+        monkeypatch.setenv(key, value)
+    assert client.patch(path, json={"consent": True}).is_success
+    attempts_made = []
+    outbound = httpx.Request("POST", "https://example.test/v1/chat/completions")
+
+    def complete(**kwargs):
+        attempts_made.append(kwargs)
+        if http_status is None:
+            raise APITimeoutError(request=outbound)
+        response = httpx.Response(http_status, request=outbound)
+        parameter = "response_format" if code == "invalid_json_schema" else "sigilo-detalhe-provedor"
+        raise APIStatusError("sigilo-detalhe-provedor", response=response, body={"code": code, "param": parameter})
+
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+    monkeypatch.setattr(llm, "OpenAI", lambda **_: sdk)
+    monkeypatch.setattr(llm, "time", SimpleNamespace(monotonic=llm.time.monotonic, sleep=lambda _: None))
+    response = client.post(path + "/chat", headers={"Accept": "application/json"}, json={"question": "Teste de conexão"})
+    detail = response.raise_for_status().json()["text"]
+    assert expected in detail and "O progresso foi preservado." in detail
+    if http_status is not None:
+        assert f"HTTP {http_status}" in detail
+    if code == "invalid_json_schema":
+        assert "step=chat param=response_format" in caplog.text
+    assert "sigilo-detalhe-provedor" not in detail + caplog.text
+    assert len(attempts_made) == attempts
+    with db.db() as conn:
+        assert [row[0] for row in conn.execute("SELECT status FROM usage")] == [usage_state] * attempts
 
 
 def test_cache_is_partitioned_by_project_and_model_revision(project, monkeypatch):
