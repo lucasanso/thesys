@@ -20,16 +20,25 @@ services:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     mem_limit: 192m
   api:
     <<: *backend
     command: ["uvicorn", "thesys.api:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log"]
     mem_limit: 2400m
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8002/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
   worker:
     <<: *backend
     command: ["python", "-m", "thesys.worker"]
     mem_limit: 3300m
+    depends_on:
+      api:
+        condition: service_healthy
   qdrant:
     image: qdrant/qdrant:v1.15.5
     volumes:

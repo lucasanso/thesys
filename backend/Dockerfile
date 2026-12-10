@@ -9,4 +9,5 @@ WORKDIR /app
 COPY requirements.txt requirements-semantic.txt ./
 RUN pip install --no-cache-dir -r requirements.txt -r requirements-semantic.txt
 COPY thesys ./thesys
+RUN chmod -R a+rX /app/thesys
 USER thesys
