@@ -31,10 +31,12 @@ Abra `http://127.0.0.1:8080`, entre com o token e crie um projeto.
 
 ### Liberar um teste pelo Codespaces
 
-1. Atualize o Codespace para a branch que contém a versão a testar. Gere um token próprio para o pesquisador com `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Adicione uma entrada com o nome dele e o token gerado ao JSON `THESYS_USERS` do `.env`, preservando as outras entradas.
-2. Configure o modelo e o orçamento no `.env` e rode `docker compose up -d --build --wait`. Confira `curl -fsS http://127.0.0.1:8080/api/health`.
-3. No painel **Ports** do Codespace, encaminhe a porta **8080**. Em **Port Visibility**, selecione **Public** e copie o endereço HTTPS dessa porta. [Documentação do GitHub Codespaces](https://docs.github.com/en/codespaces/developing-in-a-codespace/forwarding-ports-in-your-codespace)
-4. Compartilhe a URL e o token de entrada com o pesquisador. Ele abre o endereço no navegador, entra e cria o próprio projeto. O acesso funciona enquanto o Codespace estiver ativo. Ao encerrar o teste, volte a porta para **Private** e remova a entrada do pesquisador do `.env` antes de recriar os serviços.
+1. Atualize o Codespace para a branch que contém a versão a testar. Gere um token próprio para o pesquisador com `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Adicione o pesquisador e o token ao JSON `THESYS_USERS` do `.env` em uma nova entrada e preserve as demais. Use um nome distinto para cada pesquisador.
+2. Rode `docker compose up -d --build --wait` e confira `curl -fsS http://127.0.0.1:8080/api/health`. Para testar os recursos de IA, configure também o modelo, a chave, o orçamento e as tarifas no `.env`.
+3. Em **Ports**, encaminhe a porta **8080** e copie seu endereço HTTPS. Para um pesquisador externo acessar o endereço diretamente, selecione **Public** em **Port Visibility**, se a política do Codespace permitir. O Thesys continua exigindo o token de acesso. [Documentação do GitHub Codespaces](https://docs.github.com/en/codespaces/developing-in-a-codespace/forwarding-ports-in-your-codespace)
+4. Envie o endereço e o token individual em particular. O pesquisador abre a URL no navegador, entra e cria o próprio projeto. O endereço funciona enquanto o Codespace estiver ativo. Ao encerrar o teste, volte a porta para **Private** e remova a entrada do pesquisador do `.env` antes de recriar os serviços.
+
+Em **Configurações**, escolha o tema **Claro**, **Escuro** ou **Sistema**. Em **Atalhos da barra lateral**, arraste os atalhos ou mova-os pelas setas. As preferências ficam salvas no navegador.
 
 ## Imagens publicadas no GitHub
 
@@ -57,7 +59,7 @@ Para usar uma revisão específica nos dois serviços, exporte `THESYS_IMAGE_TAG
 
 Use **Análise profunda** para enviar o material a verificar. Os artigos disponíveis na biblioteca compõem a base de evidências. Em **Auditorias**, consulte análises anteriores e aplique os filtros de tese, artigo, português ou inglês ao material analisado.
 
-Na Biblioteca, **Pesquisar artigo ou tese** fica ao lado do filtro de tipo. A busca aceita partes do título ou do nome do arquivo e combina com **Todos**, **Artigos** ou **Teses**.
+Na Biblioteca, **Pesquisar artigo ou tese** aceita partes do título ou do nome do arquivo. Combine a busca com os filtros de tipo e de idioma para encontrar, por exemplo, artigos em inglês.
 
 ### Comparar versões e conferir referências
 

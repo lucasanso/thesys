@@ -4,6 +4,14 @@ O teste usa um artigo e uma tese sintéticos. A tese contém uma afirmação sus
 
 ## Reproduzir
 
+Para conferir o GPT-5 nano com custo baixo antes da auditoria completa, use o Compose já iniciado com o endpoint, a chave e as tarifas da OpenAI. Substitua `pesquisador` pelo nome de um usuário de teste em `THESYS_USERS`.
+
+```sh
+docker compose exec -T -e THESYS_TEST_USER=pesquisador api python - < backend/tests/check_gpt_chat.py
+```
+
+O teste cria um projeto com dados sintéticos e envia uma pergunta curta ao worker. A confirmação exige uma resposta do GPT-5 nano registrada com provedor, tokens e custo. O projeto fica disponível no Thesys para conferência.
+
 Use uma instância de teste com Qdrant e um endpoint HTTPS de Chat Completions com JSON Schema. Configure um usuário de teste, um modelo real e as tarifas do endpoint em `.env`, conforme o [README](../README.md). O script cria um projeto na instância e salva os PDFs e as exportações no diretório indicado. Use um diretório ainda inexistente.
 
 ```sh

@@ -1,8 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, FileText,
-  FolderOpen, GitCompareArrows, LibraryBig, LogOut, MessageSquare, Paperclip, Plus, ScanText, Send, Settings2, Upload, X,
+  ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, BookOpen, ChevronDown, FileText,
+  FolderOpen, GitCompareArrows, GripVertical, LibraryBig, LogOut, MessageSquare, Monitor, Moon, Paperclip, Plus, ScanText, Send, Settings2, Sun, Upload, X,
 } from 'lucide-react'
 import {
   ask, chatSessionHeader, classes, json, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
@@ -32,10 +32,22 @@ const primaryTabs = [
   {key: 'deep', label: 'Análise profunda', icon: ScanText},
   {key: 'tutorial', label: 'Tutorial', icon: BookOpen},
 ] as const
-type Tab = typeof primaryTabs[number]['key'] | 'settings' | 'revisions'
+type PrimaryTab = typeof primaryTabs[number]['key']
+type Tab = PrimaryTab | 'settings' | 'revisions'
+const defaultTabOrder = primaryTabs.map(({key}) => key)
+const primaryTabByKey = Object.fromEntries(primaryTabs.map((item) => [item.key, item])) as Record<PrimaryTab, typeof primaryTabs[number]>
 type ThesisLocation = Pick<Finding, 'quote' | 'location'>
 
-function Mark() { return <div className="mark"><BookOpen size={22} strokeWidth={1.8}/></div> }
+function Mark() { return <img className="mark" src="/thesys-logo.webp" width={44} height={44} alt=""/> }
+function readTabOrder(): PrimaryTab[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem('thesys-tab-order') ?? 'null')
+    if (Array.isArray(saved)) {
+      return [...new Set([...saved.filter((key): key is PrimaryTab => defaultTabOrder.some((tab) => tab === key)), ...defaultTabOrder])]
+    }
+  } catch { /* Fall back to the default order. */ }
+  return defaultTabOrder
+}
 function percent(value: number | null | undefined) {
   return value == null ? '—' : value.toLocaleString('pt-BR', {maximumFractionDigits: 1}) + '%'
 }
@@ -78,6 +90,7 @@ function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [projectId, setProjectId] = useState('')
   const [tab, setTab] = useState<Tab>('overview')
+  const [tabOrder, setTabOrder] = useState(readTabOrder)
   const [documents, setDocuments] = useState<Document[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [runId, setRunId] = useState('')
@@ -223,6 +236,11 @@ function App() {
     if (target === 'audit' || tab === 'audit') closeRun()
     setTab(target); setError('')
   }
+  function reorderTabs(order: PrimaryTab[]) {
+    setTabOrder(order)
+    try { localStorage.setItem('thesys-tab-order', JSON.stringify(order)) }
+    catch { /* The order stays active for the current page. */ }
+  }
   return <div className={chatOpen ? 'workspace workspace-chat' : 'workspace'}>
     <aside className="sidebar">
       <div className="brand"><Mark/><strong>Thesys</strong></div>
@@ -234,9 +252,13 @@ function App() {
         </select><ChevronDown size={16}/></div>
         <button className="new-project" onClick={() => setNewProject(true)}><Plus size={16}/> Novo projeto</button>
       </div>
-      <nav aria-label="Área de trabalho">{primaryTabs.map(({key, label, icon: Icon}) =>
+      <nav aria-label="Área de trabalho">{tabOrder.map((key) => {
+        const {label, icon: Icon} = primaryTabByKey[key]
+        return (
         <button key={key} className={key === tab ? 'nav-active' : ''} aria-current={key === tab ? 'page' : undefined}
-          onClick={() => navigate(key)}><Icon size={19}/><span>{label}</span></button>)}
+          onClick={() => navigate(key)}><Icon size={19}/><span>{label}</span></button>
+        )
+      })}
       </nav>
       <AnalysisLegend/>
       <div className="sidebar-bottom">
@@ -252,6 +274,12 @@ function App() {
           <form className="inline-form" onSubmit={makeProject}><label>Nome do projeto<input name="name" maxLength={100} required autoFocus/></label><button className="primary">Criar projeto</button></form>
         </Panel>}
         {tab === 'tutorial' ? <Tutorial/>
+        : tab === 'settings' ? <Settings key={projectId} project={project} token={token} fail={fail} tabOrder={tabOrder} reorderTabs={reorderTabs}
+          update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
+          remove={() => {
+            setProjects((items) => items.filter((item) => item.id !== projectId))
+            if (current.current.project === projectId) chooseProject(projects.find((item) => item.id !== projectId)?.id ?? '')
+          }}/>
         : !project ? <section className="empty large"><Mark/><h1>Seu espaço de pesquisa</h1><p>Crie um projeto para organizar suas fontes e auditar a tese.</p><button className="primary" onClick={() => setNewProject(true)}><Plus size={17}/> Criar projeto</button></section>
         : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={navigate} openRun={openRun}/>
         : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}
@@ -259,11 +287,6 @@ function App() {
         : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}/>
         : tab === 'deep' ? null
         : tab === 'revisions' ? <RevisionComparison key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
-        : tab === 'settings' ? <Settings key={projectId} project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
-          remove={() => {
-            setProjects((items) => items.filter((item) => item.id !== projectId))
-            if (current.current.project === projectId) chooseProject(projects.find((item) => item.id !== projectId)?.id ?? '')
-          }}/>
         : <Audits key={projectId} documents={documents} runs={runs} report={report} runId={runId} token={token}
           choose={openRun} back={closeRun} refreshReport={reloadReport} open={openChatSource} showThesis={showThesis} fail={fail}/>}
         {project && <div className="retained-pane" hidden={tab !== 'deep'}>
@@ -319,6 +342,7 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [message, setMessage] = useState('')
   const [entryMode, setEntryMode] = useState<'pdf' | 'text'>('pdf')
   const [shownKind, setShownKind] = useState<'all' | 'article' | 'thesis'>('all')
+  const [shownLanguage, setShownLanguage] = useState('')
   const [busy, setBusy] = useState(false)
   const [fileCount, setFileCount] = useState(0)
   const [editing, setEditing] = useState<string>()
@@ -327,6 +351,7 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const tooManyFiles = fileCount > maxBatchPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
   const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
+    (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) &&
     [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, String(doc.metadata.year ?? '')].some((field) => {
       const normalized = searchForm(field ?? '')
       return query.every((word) => normalized.includes(word))
@@ -409,15 +434,22 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
       }
       {message && <p className="notice upload-message" role="status">{message}</p>}
     </Panel>
-    <Panel title="Documentos" action={<div className="library-filters"><select aria-label="Filtrar por tipo" value={shownKind}
+    <Panel title="Documentos" action={<div className="library-filters" role="group" aria-label="Filtros da biblioteca"><select aria-label="Filtrar por tipo" value={shownKind}
       onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
       <option value="all">Todos</option><option value="article">Artigos</option><option value="thesis">Teses</option>
     </select><input type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
-      value={filter} onChange={(e) => setFilter(e.target.value)}/></div>}>
-      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{query.length || shownKind !== 'all' ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
+      value={filter} onChange={(e) => setFilter(e.target.value)}/>
+      <select aria-label="Filtrar por idioma" value={shownLanguage} onChange={(e) => setShownLanguage(e.target.value)}>
+        <option value="">Todos os idiomas</option><option value="pt">Português</option>
+        <option value="en">Inglês</option><option value="und">Não identificado</option>
+      </select>
+    </div>}>
+      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{query.length || shownKind !== 'all' || shownLanguage ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
         : <div className="list">{options.map((doc) => <div className="entry" key={doc.id}>
           <div className="entry-row"><FileText size={19}/><div className="entry-content"><strong>{doc.metadata.title || doc.name}</strong>
-            <p>{doc.kind === 'article' ? 'Artigo' : doc.kind === 'thesis' ? 'Tese' : 'Material de análise'}{doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
+            <p>{doc.kind === 'article' ? 'Artigo' : doc.kind === 'thesis' ? 'Tese' : 'Material de análise'}
+              {doc.metadata.language === 'pt' ? ' · Português' : doc.metadata.language === 'en' ? ' · Inglês' : ''}
+              {doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
             {Boolean(doc.metadata.review_pages?.length) && <p>Revisar extração nas páginas {doc.metadata.review_pages?.join(', ')}.</p>}
             {doc.error && <p role="status">{doc.error}</p>}</div>
             {status(doc.status)}
@@ -629,7 +661,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
 function ChatTurns({items, open}: {items: Conversation[]; open: (source: Source) => void}) {
   return items.map((item, i) => <div className="turn" key={i}>
     <div className="question">{item.question}</div>
-    <div className="answer" data-analysis={item.response.analysis?.verdict}>
+    <AssistantMessage><div className="answer" data-analysis={item.response.analysis?.verdict}>
       {item.response.analysis && <VerdictBadge verdict={item.response.analysis.verdict}/>}
       <p>{item.response.analysis && <><strong>Justificativa</strong>{' '}</>}{item.response.text}</p>
       {item.response.analysis && <ConfidenceNote confidence={item.response.analysis.confidence}/>}
@@ -640,8 +672,12 @@ function ChatTurns({items, open}: {items: Conversation[]; open: (source: Source)
       {!!item.response.documents?.length && <details className="chat-documents"><summary>Documentos encontrados</summary>
         <ul>{item.response.documents.map((doc) => <li key={doc.document}><SourceLink source={doc} open={open}/></li>)}</ul>
       </details>}
-    </div>
+    </div></AssistantMessage>
   </div>)
+}
+
+function AssistantMessage({children}: {children: ReactNode}) {
+  return <div className="assistant-message"><Mark/><div><span className="sr-only">Thesys</span>{children}</div></div>
 }
 
 function ChatArchive({path, token, open}: {path: string; token: string; open: (source: Source) => void}) {
@@ -856,7 +892,7 @@ function Chat({project, token, fail, open}: {
       <div className="messages" role="log" aria-label="Mensagens">
         <ChatTurns items={items} open={open}/>
         {busy && <div className="turn"><div className="question">{pendingQuestion}</div>
-          <ChatProgress/></div>}
+          <AssistantMessage><ChatProgress/></AssistantMessage></div>}
       </div>
     </div>
     <footer className="chat-footer">
@@ -938,8 +974,90 @@ function Chat({project, token, fail, open}: {
   </section>
 }
 
-function Settings({project, token, fail, update, remove}: {
-  project: Project; token: string; fail: Fail; update: (project: Project) => void; remove: () => void
+const themes = [
+  {id: 'light', label: 'Claro', icon: Sun},
+  {id: 'dark', label: 'Escuro', icon: Moon},
+  {id: 'system', label: 'Sistema', icon: Monitor},
+] as const
+type Theme = typeof themes[number]['id']
+
+function Appearance() {
+  const [theme, setTheme] = useState<Theme>(() => themes.find(({id}) => id === document.documentElement.dataset.theme)?.id ?? 'system')
+
+  function chooseTheme(value: Theme) {
+    if (value === 'system') delete document.documentElement.dataset.theme
+    else document.documentElement.dataset.theme = value
+    setTheme(value)
+    try { localStorage.setItem('thesys-theme', value) }
+    catch { /* The selection stays active for the current page. */ }
+  }
+
+  return <Panel title="Aparência">
+    <fieldset className="theme-options">
+      <legend>Tema</legend>
+      <div className="theme-choices">{themes.map(({id, label, icon: Icon}) => <label key={id}>
+        <input type="radio" name="theme" value={id} checked={theme === id} onChange={() => chooseTheme(id)}/>
+        <Icon size={18} aria-hidden="true"/><span>{label}</span>
+      </label>)}</div>
+    </fieldset>
+  </Panel>
+}
+
+function ShortcutOrder({order, reorder}: {order: PrimaryTab[]; reorder: (order: PrimaryTab[]) => void}) {
+  const [dragged, setDragged] = useState<PrimaryTab>()
+  const [dropTarget, setDropTarget] = useState<PrimaryTab>()
+  const [announcement, setAnnouncement] = useState('')
+
+  function move(key: PrimaryTab, destination: number) {
+    const index = order.indexOf(key)
+    if (destination < 0 || destination >= order.length || destination === index) return
+    const changed = [...order]
+    changed.splice(index, 1)
+    changed.splice(destination, 0, key)
+    reorder(changed)
+    setAnnouncement(`${primaryTabByKey[key].label}, posição ${destination + 1} de ${order.length}.`)
+  }
+
+  return <Panel title="Atalhos da barra lateral" description="Arraste pelo puxador ou use as setas para reorganizar.">
+    <ol className="shortcut-order">{order.map((key, index) => {
+      const {label, icon: Icon} = primaryTabByKey[key]
+      return <li key={key} data-drop={dropTarget === key && dragged !== key}
+        onDragOver={(event) => {
+          if (!dragged) return
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'move'
+          setDropTarget(key)
+        }}
+        onDrop={(event) => {
+          if (!dragged) return
+          event.preventDefault()
+          move(dragged, index)
+          setDragged(undefined)
+          setDropTarget(undefined)
+        }}>
+        <span className="shortcut-handle" data-drag-handle draggable aria-hidden="true"
+          onDragStart={(event) => {
+            event.dataTransfer.setData('text/plain', key)
+            event.dataTransfer.effectAllowed = 'move'
+            setDragged(key)
+          }}
+          onDragEnd={() => { setDragged(undefined); setDropTarget(undefined) }}><GripVertical size={17}/></span>
+        <span className="shortcut-label"><Icon size={18} aria-hidden="true"/>{label}</span>
+        <button type="button" className="icon" aria-label={`Subir ${label}`} disabled={index === 0}
+          onClick={() => move(key, index - 1)}><ArrowUp size={17}/></button>
+        <button type="button" className="icon" aria-label={`Descer ${label}`} disabled={index === order.length - 1}
+          onClick={() => move(key, index + 1)}><ArrowDown size={17}/></button>
+      </li>
+    })}</ol>
+    <span role="status" className="sr-only">{announcement}</span>
+    <button type="button" className="text-button" disabled={order.every((key, index) => key === defaultTabOrder[index])}
+      onClick={() => { reorder(defaultTabOrder); setAnnouncement('Ordem padrão restaurada.') }}>Restaurar ordem padrão</button>
+  </Panel>
+}
+
+function Settings({project, token, fail, update, remove, tabOrder, reorderTabs}: {
+  project?: Project; token: string; fail: Fail; update: (project: Project) => void; remove: () => void
+  tabOrder: PrimaryTab[]; reorderTabs: (order: PrimaryTab[]) => void
 }) {
   const [confirm, setConfirm] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -947,7 +1065,7 @@ function Settings({project, token, fail, update, remove}: {
 
   async function deleteProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (deleting) return
+    if (deleting || !project) return
     const form = event.currentTarget
     const confirmation = String(new FormData(form).get('confirmation') ?? '').trim()
     if (!confirmation) return
@@ -963,8 +1081,10 @@ function Settings({project, token, fail, update, remove}: {
   }
 
   return <>
-    <div className="page-heading"><div><h1>Configurações</h1><p>Gerencie a autorização de envio e os dados deste projeto.</p></div></div>
-    <Panel title="Envio à API de linguagem" description="Trechos podem ser enviados ao provedor configurado pelo administrador.">
+    <div className="page-heading"><h1>Configurações</h1></div>
+    <Appearance/>
+    <ShortcutOrder order={tabOrder} reorder={reorderTabs}/>
+    {project && <><Panel title="Envio à API de linguagem" description="Trechos podem ser enviados ao provedor configurado pelo administrador.">
       <label className="toggle"><input type="checkbox" checked={Boolean(project.consent)} onChange={async (event) => {
         try { update(await json('/projects/' + project.id, token, 'PATCH', {consent: event.target.checked})) }
         catch (reason) { fail(reason) }
@@ -978,7 +1098,7 @@ function Settings({project, token, fail, update, remove}: {
         <div className="button-row"><button className="danger" disabled={deleting}>{deleting ? 'Excluindo…' : 'Confirmar exclusão'}</button>
           <button type="button" className="secondary" disabled={deleting} onClick={() => { setConfirm(false); setDeletionError('') }}>Cancelar</button></div>
       </form> : <button className="danger" onClick={() => setConfirm(true)}>Excluir projeto</button>}
-    </Panel>
+    </Panel></>}
   </>
 }
 
