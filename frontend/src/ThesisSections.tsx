@@ -18,9 +18,9 @@ function rangesFor(pages: string, maximum: number): PageRange[] {
   })
 }
 
-export function ThesisSections({project, documents, articles, token, preview, open, refresh, settings, fail}: {
+export function ThesisSections({project, documents, articles, token, preview, open, refresh, settings}: {
   project: Project; documents: Document[]; articles: number; token: string; preview: (source: Source) => void;
-  open: (id: string) => void; refresh: () => Promise<void>; settings: () => void; fail: (reason: unknown) => void
+  open: (id: string) => void; refresh: () => Promise<void>; settings: () => void
 }) {
   const [documentId, setDocumentId] = useState('')
   const [total, setTotal] = useState(0)
@@ -81,7 +81,9 @@ export function ThesisSections({project, documents, articles, token, preview, op
       reader.signal.throwIfAborted()
       await refresh()
       if (!reader.signal.aborted) chooseDocument(uploaded.id)
-    } catch (reason) { if (!reader.signal.aborted) fail(reason) }
+    } catch (reason) {
+      if (!reader.signal.aborted) setError(reason instanceof Error ? reason.message : 'Falha ao importar o PDF.')
+    }
     finally { controller.current = null; setProgress('') }
   }
   async function save(run?: string) {

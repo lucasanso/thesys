@@ -22,6 +22,10 @@ from .structure import enrich
 LOG = logging.getLogger(__name__)
 
 
+class DocumentCancelled(Exception):
+    pass
+
+
 def take(table):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -32,16 +36,65 @@ def take(table):
     return None
 
 
+def ensure_document_running(conn, document):
+    if not conn.execute("SELECT 1 FROM documents WHERE id=? AND status='running'", (document,)).fetchone():
+        raise DocumentCancelled
+
+
+def extract_pdf(source, checkpoint):
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED") if key in os.environ}
+    command = [sys.executable, "-m", "thesys.pdf", str(source)]
+    with subprocess.Popen(command, env=env, cwd=Path(__file__).resolve().parents[1],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        deadline = time.monotonic() + 150
+        try:
+            while True:
+                checkpoint()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, 150)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(1, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command, stdout, stderr)
+    return json.loads(stdout)
+
+
+def finish_document_cancellation(document):
+    with db() as conn:
+        current = conn.execute("SELECT status FROM documents WHERE id=?", (document["id"],)).fetchone()
+    if not current or current["status"] != "cancelling":
+        return
+    if document["kind"] in {"article", "chat"}:
+        try:
+            clear_vectors(document["project"], document["id"])
+        except Exception as failure:
+            LOG.warning("Vector cleanup unavailable for cancelled document id=%s type=%s",
+                        document["id"], type(failure).__name__)
+    with db() as conn:
+        conn.execute("UPDATE documents SET status='cancelled',error=NULL WHERE id=? AND status='cancelling'", (document["id"],))
+
+
 def ingest(doc):
     doc_id, project = doc["id"], doc["project"]
     source = original(project, doc_id, doc["format"])
     bibliography = ""
+
+    def checkpoint():
+        with db() as conn:
+            ensure_document_running(conn, doc_id)
+
     if doc["format"] == "pdf":
-        env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED") if key in os.environ}
-        output = subprocess.run([sys.executable, "-m", "thesys.pdf", str(source)], env=env,
-                                cwd=Path(__file__).resolve().parents[1],
-                                capture_output=True, timeout=150, check=True)
-        extracted = json.loads(output.stdout)
+        checkpoint()
+        extracted = extract_pdf(source, checkpoint)
+        checkpoint()
         metadata, bibliography = enrich(source, doc_id)
         extracted["metadata"].update(metadata)
     else:
@@ -50,17 +103,17 @@ def ingest(doc):
                                for number, text in enumerate(sections, 1)],
                      "metadata": {"title": doc["name"], "authors": "", "year": None, "doi": None, "pages": len(sections),
                                   "review_pages": []}}
+    checkpoint()
     pages = extracted["pages"]
     extracted["metadata"]["language"] = identify_language("\n".join(page["text"][:3000] for page in pages[:4]))
     rows = []
     if doc["kind"] in {"article", "chat"}:
         rows = [(identifier(), doc_id, *chunk) for chunk in chunks(pages)]
         clear_vectors(project, doc_id)
-        index_vectors(project, doc_id, rows)
+        index_vectors(project, doc_id, rows, checkpoint=checkpoint)
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if not conn.execute("SELECT 1 FROM documents WHERE id=?", (doc_id,)).fetchone():
-            return
+        ensure_document_running(conn, doc_id)
         conn.execute("DELETE FROM lexical WHERE project=? AND id IN (SELECT id FROM chunks WHERE document=?)",
                      (project, doc_id))
         conn.execute("DELETE FROM chunks WHERE document=?", (doc_id,))
@@ -193,6 +246,8 @@ def process_once():
                         handler(record)
             else:
                 handler(record)
+        except DocumentCancelled:
+            pass
         except Paused as reason:
             with db() as conn:
                 conn.execute(f"UPDATE {table} SET status='paused',error=? WHERE id=? AND status='running'",
@@ -204,6 +259,9 @@ def process_once():
             with db() as conn:
                 conn.execute(f"UPDATE {table} SET status='failed',error=? WHERE id=? AND status='running'",
                              (message, record["id"]))
+        finally:
+            if table == "documents":
+                finish_document_cancellation(record)
         return True
     return False
 
@@ -214,10 +272,13 @@ def main():
     with lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with db() as conn:
+            cancelled = conn.execute("SELECT * FROM documents WHERE status='cancelling'").fetchall()
             conn.execute("UPDATE documents SET status='queued' WHERE status='running'")
             conn.execute("UPDATE audits SET status='queued' WHERE status='running'")
             conn.execute("""UPDATE chat_jobs SET status='failed',error='A resposta foi interrompida. Envie a pergunta novamente.'
                             WHERE status='running'""")
+        for document in cancelled:
+            finish_document_cancellation(document)
         while True:
             if not process_once():
                 time.sleep(1)

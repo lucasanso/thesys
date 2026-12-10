@@ -1,6 +1,8 @@
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
+import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 from starlette.concurrency import run_in_threadpool
@@ -66,9 +68,102 @@ def test_pdf_batch_waits_for_every_file(project):
         conn.execute("UPDATE documents SET status='running' WHERE id=?", (last,))
     assert client.post(endpoint, files=following).status_code == 409
     with db.db() as conn:
+        conn.execute("UPDATE documents SET status='cancelling' WHERE id=?", (last,))
+    assert client.post(endpoint, files=following).status_code == 409
+    with db.db() as conn:
         conn.execute("UPDATE documents SET status='failed' WHERE id=?", (last,))
     assert client.post(endpoint, files=following).status_code == 202
     assert len(client.get(endpoint).json()) == 101
+
+
+def test_cancel_queued_pdf_releases_the_batch_and_keeps_it_for_reprocessing(project, monkeypatch):
+    client, path = project
+    other = "token-outro-usuario-teste-012345"
+    monkeypatch.setenv("THESYS_USERS", db.dump({"teste": TOKEN, "outro": other}))
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((55, 75), "Este PDF de teste contém dados válidos para a nova extração.")
+        content = pdf.tobytes()
+    files = {"files": ("cancelavel.pdf", content, "application/pdf")}
+    endpoint = path + "/documents"
+    uploaded = client.post(endpoint, files=files)
+    doc = uploaded.json()["documents"][0]["id"]
+    cancel = f"/documents/{doc}/cancel"
+    assert client.post(cancel, headers={"Authorization": "Bearer " + other}).status_code == 404
+    assert client.post(cancel).json() == {"status": "cancelled"}
+    assert client.post(cancel).json() == {"status": "cancelled"}
+    assert not worker.process_once()
+    duplicate = client.post(endpoint, files=files)
+    assert duplicate.status_code == 202 and duplicate.json()["documents"][0]["duplicate"]
+    assert client.get(f"/documents/{doc}/file").content == content
+    assert client.post(f"/documents/{doc}/reprocess").status_code == 202
+    assert worker.process_once()
+    assert client.get(endpoint).json()[0]["status"] == "ready"
+    assert client.post(cancel).status_code == 409
+
+
+def test_cancelling_running_pdf_stops_the_extractor(project, monkeypatch):
+    client, path = project
+    endpoint = path + "/documents"
+    response = client.post(endpoint, files={"files": ("lento.pdf", b"%PDF-1.7\n", "application/pdf")})
+    doc = response.json()["documents"][0]["id"]
+    started = Event()
+    processes = []
+    popen = worker.subprocess.Popen
+
+    def slow_extractor(command, **kwargs):
+        if command[1:3] == ["-m", "thesys.pdf"]:
+            process = popen([sys.executable, "-c", "import time; time.sleep(15)"], **kwargs)
+            processes.append(process)
+            started.set()
+            return process
+        return popen(command, **kwargs)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", slow_extractor)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        job = executor.submit(worker.process_once)
+        try:
+            assert started.wait(timeout=5)
+            assert client.post(f"/documents/{doc}/cancel").json() == {"status": "cancelling"}
+            assert job.result(timeout=5)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+    assert processes[0].poll() is not None
+    assert client.get(endpoint).json()[0]["status"] == "cancelled"
+    assert client.get(f"/documents/{doc}/pages/1").status_code == 404
+
+
+def test_cancelling_during_indexing_discards_partial_vectors(project, monkeypatch):
+    client, path = project
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((55, 75), "Este artigo contém texto suficiente para produzir um trecho indexável.")
+        files = {"files": ("indexando.pdf", pdf.tobytes(), "application/pdf")}
+    doc = client.post(path + "/documents", files=files).json()["documents"][0]["id"]
+    indexing, finish = Event(), Event()
+    cleared = []
+    monkeypatch.setattr(worker, "clear_vectors", lambda project, document: cleared.append((project, document)))
+
+    def paused_index(project, document, rows, *, checkpoint):
+        assert rows
+        indexing.set()
+        assert finish.wait(timeout=5)
+        checkpoint()
+
+    monkeypatch.setattr(worker, "index_vectors", paused_index)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        job = executor.submit(worker.process_once)
+        try:
+            assert indexing.wait(timeout=5)
+            assert client.post(f"/documents/{doc}/cancel").json() == {"status": "cancelling"}
+            assert client.post(f"/documents/{doc}/reprocess").status_code == 409
+        finally:
+            finish.set()
+        assert job.result(timeout=5)
+    assert cleared == [(path.rsplit("/", 1)[1], doc)] * 2
+    assert client.get(path + "/documents").json()[0]["status"] == "cancelled"
+    with db.db() as conn:
+        assert not conn.execute("SELECT 1 FROM chunks WHERE document=?", (doc,)).fetchone()
 
 
 def test_simultaneous_pdf_batches_are_isolated_by_project(project, monkeypatch):

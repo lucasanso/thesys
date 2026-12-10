@@ -21,8 +21,9 @@ import { DeepAnalysis } from './DeepAnalysis'
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
   queued: 'Na fila', running: 'Em andamento', ready: 'Disponível', completed: 'Concluída',
-  cancelled: 'Cancelada', paused: 'Pausada', failed: 'Falhou',
+  cancelling: 'Cancelando', cancelled: 'Cancelada', paused: 'Pausada', failed: 'Falhou',
 }
+const activeDocumentStates = ['queued', 'running', 'cancelling']
 const primaryTabs = [
   {key: 'overview', label: 'Visão geral', icon: FolderOpen},
   {key: 'library', label: 'Biblioteca', icon: LibraryBig},
@@ -89,7 +90,8 @@ function App() {
   const project = projects.find((item) => item.id === projectId)
   const [documentSource, setDocumentSource] = useState<{name: string; text: string; page: number; chat?: boolean}>()
   const reportNeedsPolling = !report || ['queued', 'running'].includes(report.status)
-  const projectHasWork = [...documents, ...runs].some((item) => item.status === 'queued' || item.status === 'running')
+  const projectHasWork = documents.some((doc) => activeDocumentStates.includes(doc.status)) ||
+    runs.some((run) => run.status === 'queued' || run.status === 'running')
 
   const fail = useCallback((failure: unknown) => {
     setError(failure instanceof Error ? failure.message : 'Não foi possível concluir a operação.')
@@ -255,13 +257,16 @@ function App() {
         : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}
           compare={() => navigate('revisions')}/>
         : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}/>
-        : tab === 'deep' ? <DeepAnalysis key={projectId} project={project} articles={articleCount} token={token} refresh={reload}
-          documents={documents} preview={openChatSource} open={openRun} settings={() => navigate('settings')} fail={fail}/>
+        : tab === 'deep' ? null
         : tab === 'revisions' ? <RevisionComparison key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : tab === 'settings' ? <Settings project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
           remove={() => { const remaining = projects.filter((item) => item.id !== projectId); setProjects(remaining); chooseProject(remaining[0]?.id ?? '') }}/>
         : <Audits key={projectId} documents={documents} runs={runs} report={report} runId={runId} token={token}
           choose={openRun} back={closeRun} refreshReport={reloadReport} open={openChatSource} showThesis={showThesis} fail={fail}/>}
+        {project && <div className="retained-pane" hidden={tab !== 'deep'}>
+          <DeepAnalysis key={projectId} visible={tab === 'deep'} project={project} articles={articleCount} token={token} refresh={reload}
+            documents={documents} preview={openChatSource} open={openRun} settings={() => navigate('settings')}/>
+        </div>}
       </div>
     </main>
     {source && <Suspense fallback={<div className="loading-toast" role="status">Abrindo evidência…</div>}>
@@ -313,7 +318,8 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [busy, setBusy] = useState(false)
   const [fileCount, setFileCount] = useState(0)
   const [editing, setEditing] = useState<string>()
-  const pendingPdfs = documents.filter((doc) => doc.format === 'pdf' && ['queued', 'running'].includes(doc.status)).length
+  const [changingDocuments, setChangingDocuments] = useState<string[]>([])
+  const pendingPdfs = documents.filter((doc) => doc.format === 'pdf' && activeDocumentStates.includes(doc.status)).length
   const tooManyFiles = fileCount > maxBatchPdfs
   const query = searchForm(filter.trim())
   const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
@@ -339,6 +345,17 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
       await refresh()
     } catch (reason) { fail(reason); await refresh().catch(() => undefined) }
     finally { setBusy(false) }
+  }
+
+  async function changeProcessing(document: string, action: 'cancel' | 'reprocess') {
+    setChangingDocuments((current) => [...current, document])
+    try {
+      await json('/documents/' + document + '/' + action, token, 'POST')
+      await refresh()
+    } catch (reason) {
+      fail(reason)
+      await refresh().catch(() => undefined)
+    } finally { setChangingDocuments((current) => current.filter((id) => id !== document)) }
   }
 
   return <>
@@ -400,9 +417,11 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
           <div className="entry-actions">
             {doc.status === 'ready' && doc.format === 'pdf' && <button className="text-button" onClick={() => open({document: doc.id, page: 1, name: doc.name})}>Abrir PDF <ArrowUpRight size={14}/></button>}
             {doc.status === 'ready' && doc.kind === 'article' && <button className="text-button" onClick={() => setEditing(editing === doc.id ? undefined : doc.id)}>Editar metadados</button>}
-            {doc.status === 'failed' && <button className="secondary" onClick={async () => {
-              try { await json('/documents/' + doc.id + '/reprocess', token, 'POST'); await refresh() } catch (reason) { fail(reason) }
-            }}>Reprocessar</button>}
+            {doc.format === 'pdf' && (doc.status === 'queued' || doc.status === 'running') && <button className="text-button" type="button"
+              aria-label={`Cancelar processamento de ${doc.name}`} disabled={changingDocuments.includes(doc.id)}
+              onClick={() => void changeProcessing(doc.id, 'cancel')}>Cancelar</button>}
+            {(doc.status === 'failed' || doc.status === 'cancelled') && <button className="secondary" type="button"
+              disabled={changingDocuments.includes(doc.id)} onClick={() => void changeProcessing(doc.id, 'reprocess')}>Reprocessar</button>}
           </div>
           {doc.status === 'ready' && doc.kind === 'article' && doc.metadata.doi &&
             <DoiCheck key={doc.metadata.doi} documentId={doc.id} doi={doc.metadata.doi} token={token}/>}

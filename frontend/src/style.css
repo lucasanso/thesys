@@ -50,6 +50,7 @@ nav button:hover, nav .nav-active, .sidebar-bottom .nav-active { background: #2b
 .sidebar-bottom button:hover { background: #2b4637; }
 .main { min-width: 0; }
 .content { display: grid; gap: 20px; align-content: start; padding: 34px; max-width: 1320px; margin-inline: auto; }
+.retained-pane:not([hidden]) { display: contents; }
 .project-heading { padding: 20px; background: #eef4ea; border: 1px solid #d8e5d5; border-radius: 14px; }
 .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
 h1 { font-weight: 720; letter-spacing: -.055em; font-size: clamp(30px, 4vw, 45px); color: var(--ink); line-height: 1.08; overflow-wrap: anywhere; }
@@ -137,7 +138,7 @@ label :is(input, select, textarea) { font-size: 14px; font-weight: 400; }
 .status i { height: 6px; width: 6px; border-radius: 50%; background: currentColor; }
 .status-ready, .status-completed { background: #e1efe4; color: #26583c; }
 .verdict { background: var(--analysis-bg); color: var(--analysis-ink); }
-.status-running, .status-paused { background: #faf0d8; color: #74541b; }
+.status-running, .status-paused, .status-cancelling { background: #faf0d8; color: #74541b; }
 .status-failed, .status-cancelled { background: #f7e6e2; color: #8a4435; }
 .run-row { text-align: left; width: 100%; padding: 12px 8px; border-top: 1px solid var(--line); }
 .run-row:hover { background: #f3f7f3; }

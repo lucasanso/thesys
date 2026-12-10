@@ -5,25 +5,43 @@ import {ThesisSections} from './ThesisSections'
 
 export function DeepAnalysis(props: {
   project: Project; articles: number; token: string; refresh: () => Promise<void>; open: (id: string) => void;
-  settings: () => void; fail: (reason: unknown) => void; documents: Document[]; preview: (source: Source) => void
+  settings: () => void; documents: Document[]; preview: (source: Source) => void; visible: boolean
 }) {
   const [sections, setSections] = useState(false)
+  const [reports, setReports] = useState<Partial<Record<'whole' | 'sections', string>>>({})
+  const pane = sections ? 'sections' : 'whole'
+  const currentView = useRef({pane, visible: props.visible})
+  currentView.current = {pane, visible: props.visible}
+
+  function analysisStarted(id: string, origin: 'whole' | 'sections') {
+    setReports((previous) => ({...previous, [origin]: id}))
+    if (currentView.current.visible && currentView.current.pane === origin) props.open(id)
+  }
+
   return <>
     <div className="page-heading"><div><h1>Análise profunda</h1><p>Envie o material. O Thesys verifica as afirmações e busca evidências nos artigos da biblioteca.</p></div></div>
     <div className="mode-select" role="group" aria-label="Escopo da análise">
       <button className="secondary" type="button" aria-pressed={!sections} onClick={() => setSections(false)}>Material inteiro</button>
       <button className="secondary" type="button" aria-pressed={sections} onClick={() => setSections(true)}>Seções da tese</button>
     </div>
-    {sections ? <ThesisSections {...props}/> : <WholeMaterial {...props}/>}
+    {reports[pane] && <div className="notice" role="status">
+      Análise iniciada. <button className="text-button" type="button" onClick={() => {
+        const id = reports[pane]
+        if (id) props.open(id)
+      }}>Abrir relatório <ArrowRight size={15}/></button>
+    </div>}
+    <div className="retained-pane" hidden={sections}><WholeMaterial {...props} open={(id) => analysisStarted(id, 'whole')}/></div>
+    <div className="retained-pane" hidden={!sections}><ThesisSections {...props} open={(id) => analysisStarted(id, 'sections')}/></div>
   </>
 }
 
-function WholeMaterial({project, articles, token, refresh, open, settings, fail}: {
+function WholeMaterial({project, articles, token, refresh, open, settings}: {
   project: Project; articles: number; token: string; refresh: () => Promise<void>; open: (id: string) => void;
-  settings: () => void; fail: (reason: unknown) => void
+  settings: () => void
 }) {
   const [mode, setMode] = useState<'file' | 'text'>('file')
   const [progress, setProgress] = useState('')
+  const [error, setError] = useState('')
   const submission = useRef<{body: string; key: string}>(undefined)
   const active = useRef<AbortController>(null)
   const path = '/projects/' + project.id + '/analysis'
@@ -36,6 +54,7 @@ function WholeMaterial({project, articles, token, refresh, open, settings, fail}
     const fields = new FormData(event.currentTarget)
     const controller = new AbortController()
     active.current = controller
+    setError('')
     setProgress('Recebendo material…')
     try {
       let uploaded: UploadResult
@@ -67,7 +86,9 @@ function WholeMaterial({project, articles, token, refresh, open, settings, fail}
         open(run.id)
         await refresh()
       }
-    } catch (reason) { if (!controller.signal.aborted) fail(reason) }
+    } catch (reason) {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Falha ao iniciar a análise.')
+    }
     finally { active.current = null; setProgress('') }
   }
 
@@ -78,9 +99,13 @@ function WholeMaterial({project, articles, token, refresh, open, settings, fail}
         <button className="secondary" type="button" aria-pressed={mode === 'text'} disabled={Boolean(progress)} onClick={() => setMode('text')}><FileText size={16}/> Colar texto</button>
       </div>
       <form className="stack" onSubmit={(event) => void submit(event)}>
-        {mode === 'file' ? <label>Arquivo do material<input type="file" name="file" accept=".pdf,.docx" required disabled={Boolean(progress)}/></label>
-          : <><label>Título do texto<input name="name" maxLength={180} disabled={Boolean(progress)}/></label>
-            <label>Texto do material<textarea name="text" rows={8} maxLength={300000} required disabled={Boolean(progress)}/></label></>}
+        <div className="retained-pane" hidden={mode !== 'file'}>
+          <label>Arquivo do material<input type="file" name="file" accept=".pdf,.docx" required disabled={mode !== 'file' || Boolean(progress)}/></label>
+        </div>
+        <div className="retained-pane" hidden={mode !== 'text'}>
+          <label>Título do texto<input name="name" maxLength={180} disabled={mode !== 'text' || Boolean(progress)}/></label>
+          <label>Texto do material<textarea name="text" rows={8} maxLength={300000} required disabled={mode !== 'text' || Boolean(progress)}/></label>
+        </div>
         <div className="columns">
           <label>Tipo do material<select name="material_kind" disabled={Boolean(progress)}>
             <option value="other">Outro texto</option><option value="thesis">Tese</option><option value="article">Artigo</option>
@@ -98,6 +123,7 @@ function WholeMaterial({project, articles, token, refresh, open, settings, fail}
         </p>}
         <button className="primary" disabled={Boolean(progress) || needsConsent}><ScanText size={16}/> Iniciar análise</button>
         {progress && <p role="status">{progress}</p>}
+        {error && <p className="notice error" role="alert">{error}</p>}
       </form>
   </section>
 }

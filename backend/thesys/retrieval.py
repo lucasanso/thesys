@@ -77,7 +77,7 @@ def embedding():
     return TextEmbedding(EMBEDDING, threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
 
 
-def index_vectors(project, document, rows):
+def index_vectors(project, document, rows, *, checkpoint=None):
     if not os.environ.get("QDRANT_URL") or not rows:
         return
     from qdrant_client import models
@@ -88,15 +88,20 @@ def index_vectors(project, document, rows):
             size=encoder.get_embedding_size(EMBEDDING), distance=models.Distance.COSINE
         ))
     for start in range(0, len(rows), 16):
+        if checkpoint:
+            checkpoint()
         batch = rows[start:start + 16]
         texts = [row[-1] for row in batch]
         if EMBEDDING == "intfloat/multilingual-e5-small":
             texts = ["passage: " + text for text in texts]
         vectors = encoder.embed(texts, batch_size=2)
-        client.upsert(COLLECTION, [
+        points = [
             models.PointStruct(id=row[0], vector=vector.tolist(), payload={"project": project, "document": document})
             for row, vector in zip(batch, vectors)
-        ], wait=True)
+        ]
+        if checkpoint:
+            checkpoint()
+        client.upsert(COLLECTION, points, wait=True)
 
 
 def clear_vectors(project, document=None):

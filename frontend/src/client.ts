@@ -106,6 +106,7 @@ export async function waitForDocument(project: string, token: string, id: string
     const documents = await response.json() as Document[]
     const item = documents.find((document) => document.id === id)
     if (item?.status === 'ready') return item
+    if (item?.status === 'cancelled') throw new Error('O processamento do PDF foi cancelado na Biblioteca.')
     if (!item || item.status === 'failed' || item.status === 'paused') {
       throw new Error(item?.error || 'A extração do material foi interrompida.')
     }

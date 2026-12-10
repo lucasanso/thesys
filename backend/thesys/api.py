@@ -291,7 +291,7 @@ def delete_project(project: str, user: User):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         project_for(conn, project, user)
-        if any(conn.execute(f"SELECT 1 FROM {table} WHERE project=? AND status='running'", (project,)).fetchone()
+        if any(conn.execute(f"SELECT 1 FROM {table} WHERE project=? AND status IN ('running','cancelling')", (project,)).fetchone()
                for table in ("documents", "audits")):
             raise HTTPException(409, "Aguarde a tarefa em execução antes de excluir o projeto.")
         clear_vectors(project)
@@ -435,7 +435,7 @@ def check_pdf_queue(project, user, batch=None):
         if batch:
             raise HTTPException(409, "O lote de envio expirou. Selecione os arquivos novamente.")
         if conn.execute("""SELECT 1 FROM documents WHERE project=? AND format='pdf'
-                           AND status IN ('queued','running') LIMIT 1""", (project,)).fetchone():
+                           AND status IN ('queued','running','cancelling') LIMIT 1""", (project,)).fetchone():
             raise HTTPException(409, PDF_BATCH_BUSY)
 
 
@@ -607,13 +607,31 @@ def verify_doi(document: str, user: User):
         raise HTTPException(503, str(error)) from None
 
 
+@app.post("/documents/{document}/cancel", status_code=202)
+def cancel_document(document: str, user: User):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        record = document_for(conn, document, user)
+        if record["format"] != "pdf" or record["chat_session"] is not None:
+            raise HTTPException(422, "Selecione um PDF da biblioteca do projeto.")
+        state = record["status"]
+        if state in {"cancelling", "cancelled"}:
+            return {"status": state}
+        if state not in {"queued", "running"}:
+            raise HTTPException(409, "Este PDF já saiu da fila de processamento.")
+        state = "cancelled" if state == "queued" else "cancelling"
+        conn.execute("UPDATE documents SET status=?,error=NULL WHERE id=?", (state, document))
+        return {"status": state}
+
+
 @app.post("/documents/{document}/reprocess", status_code=202)
 def reprocess(document: str, user: User):
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         record = document_for(conn, document, user)
-        if record["status"] != "failed":
-            raise HTTPException(409, "Apenas extrações com falha podem ser reenviadas.")
-        conn.execute("UPDATE documents SET status='queued',error=NULL WHERE id=? AND status='failed'", (document,))
+        if record["status"] not in {"failed", "cancelled"}:
+            raise HTTPException(409, "Apenas extrações canceladas ou com falha podem ser reenviadas.")
+        conn.execute("UPDATE documents SET status='queued',error=NULL WHERE id=?", (document,))
     return {"status": "queued"}
 
 
