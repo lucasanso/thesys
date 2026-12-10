@@ -146,6 +146,10 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         first_chat = client.post(path + "/chat", headers=ALICE, json=question).text
         second_chat = client.post(path + "/chat", headers=ALICE, json=question).text
         assert "A fonte registra ganho de 12%" in first_chat and first_chat == second_chat
+        json_chat = client.post(path + "/chat", headers={**ALICE, "Accept": "application/json"}, json=question)
+        assert json_chat.is_success and json_chat.headers["Content-Type"].startswith("application/json")
+        assert json_chat.json()["evidence"][0]["quote"] == ARTICLE
+        assert client.get(path + "/chat", headers=ALICE).json()[-1]["response"] == json_chat.json()
         assert len(calls) == 4
         assert client.patch(path, headers=ALICE, json={"consent": False}).status_code == 200
         answer = client.post(path + "/chat", headers=ALICE, json=question).text

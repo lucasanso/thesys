@@ -644,15 +644,14 @@ def history(project: str, user: User):
 
 
 @app.post("/projects/{project}/chat")
-def chat(project: str, request: ChatRequest, user: User):
+def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, Header()] = ""):
     with db() as conn:
         owned = project_for(conn, project, user)
         docs = [row[0] for row in conn.execute(
             "SELECT id FROM documents WHERE project=? AND kind='article' AND status='ready'", (project,)
         )]
 
-    def events():
-        yield "data: " + dump({"type": "progress"}) + "\n\n"
+    def answer():
         response = {"text": "Evidência insuficiente. Informe a referência ou importe o artigo.", "evidence": []}
         local_evidence = []
         try:
@@ -701,7 +700,14 @@ def chat(project: str, request: ChatRequest, user: User):
             if conn.execute("SELECT 1 FROM projects WHERE id=? AND owner=?", (project, user)).fetchone():
                 conn.execute("INSERT INTO chat(project,question,response) VALUES (?,?,?)",
                              (project, request.question, dump(response)))
-        yield "data: " + dump({"type": "answer", **response}) + "\n\n"
+        return response
+
+    if accept.strip().lower() == "application/json":
+        return answer()
+
+    def events():
+        yield "data: " + dump({"type": "progress"}) + "\n\n"
+        yield "data: " + dump({"type": "answer", **answer()}) + "\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

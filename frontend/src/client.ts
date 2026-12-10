@@ -83,23 +83,27 @@ export async function json<T>(path: string, token: string, method?: string, body
 }
 
 export async function ask(path: string, token: string, question: string, language: string) {
-  const response = await request(path, token, {method: 'POST', body: JSON.stringify({question, language})})
-  const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader()
-  if (!reader) throw new Error('A resposta do chat não está disponível.')
-  let buffer = ''
-  while (true) {
-    const event = await reader.read()
-    buffer += event.value ?? ''
-    const messages = buffer.split('\n\n')
-    buffer = messages.pop() ?? ''
-    for (const message of messages) {
-      if (!message.startsWith('data: ')) continue
-      const data = JSON.parse(message.slice(6))
-      if (data.type === 'answer') {
-        await reader.cancel()
-        return {text: data.text, evidence: data.evidence} as Answer
-      }
+  const response = await request(path, token, {
+    method: 'POST', headers: {Accept: 'application/json'}, body: JSON.stringify({question, language}),
+  })
+  const content = await response.text().catch((error) => {
+    throw new Error('A conexão foi interrompida enquanto o chat recebia a resposta.', {cause: error})
+  })
+  let data: unknown
+  try {
+    if (response.headers.get('content-type')?.startsWith('text/event-stream')) {
+      // Read the original response format when the frontend is newer than the API.
+      const events = content.split(/\r\n|\n|\r/).filter((line) => line.startsWith('data:'))
+      data = events.map((line) => JSON.parse(line.slice(5))).find((event) => event?.type === 'answer')
+    } else {
+      data = JSON.parse(content)
     }
-    if (event.done) throw new Error('A transmissão terminou antes da resposta.')
+  } catch (error) {
+    throw new Error('O chat recebeu uma resposta incompleta ou em formato inesperado.', {cause: error})
   }
+  if (!data || typeof data !== 'object' || !('text' in data) || typeof data.text !== 'string' ||
+    !('evidence' in data) || !Array.isArray(data.evidence)) {
+    throw new Error('O chat recebeu uma resposta incompleta ou em formato inesperado.')
+  }
+  return {text: data.text, evidence: data.evidence as Source[]}
 }

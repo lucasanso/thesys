@@ -565,6 +565,7 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
   const [question, setQuestion] = useState('')
   const [language, setLanguage] = useState('português')
   const [busy, setBusy] = useState(false)
+  const [sendError, setSendError] = useState('')
   const path = '/projects/' + project.id + '/chat'
   useEffect(() => { let active = true; void json<Conversation[]>(path, token).then((history) => {
     if (active) setItems(history)
@@ -578,10 +579,12 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
           {item.response.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/></div>)}</div></div>)}
       {busy && <p role="status">Buscando evidências…</p>}</div>
       <form className="stack composer" onSubmit={async (event) => {
-        event.preventDefault(); if (!question.trim()) return; setBusy(true)
+        event.preventDefault(); if (busy || !question.trim()) return; setBusy(true); setSendError('')
         try { const answer = await ask(path, token, question.trim(), language); setItems((old) => [...old, {question: question.trim(), response: answer}]); setQuestion('') }
-        catch (reason) { fail(reason) } finally { setBusy(false) }
+        catch (reason) { setSendError(reason instanceof Error ? reason.message : 'O chat não conseguiu enviar a pergunta.') }
+        finally { setBusy(false) }
       }}>
+        {sendError && <p className="notice error" role="alert">{sendError}</p>}
         <label>Pergunta<textarea value={question} onChange={(e) => setQuestion(e.target.value)} maxLength={2000} placeholder="Ex. Quais limitações o artigo relata?" rows={3} required/></label>
         <div className="composer-actions"><label>Idioma da resposta<input value={language} onChange={(e) => setLanguage(e.target.value)} minLength={2} maxLength={40} required/></label>
           <button className="primary" disabled={busy}><Send size={16}/> Enviar</button></div>

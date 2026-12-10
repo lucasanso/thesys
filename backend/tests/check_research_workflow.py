@@ -114,8 +114,26 @@ def check(url, token, folder, chromium, verify_crossref):
             expect(page.get_by_text("Markus Aspelmeyer", exact=False)).to_be_visible()
             page.get_by_role("button", name="Chat", exact=True).click()
             question = "Qual artigo menciona Measured measurement e o DOI 10.1038/nphys1170?"
-            page.get_by_role("textbox", name="Pergunta", exact=True).fill(question)
-            page.get_by_role("button", name="Enviar", exact=True).click()
+            question_field = page.get_by_role("textbox", name="Pergunta", exact=True)
+            send = page.get_by_role("button", name="Enviar", exact=True)
+            question_field.fill(question)
+
+            def incomplete_answer(route):
+                if route.request.method == "POST":
+                    route.fulfill(status=200, content_type="application/json", body='{"text":')
+                else:
+                    route.continue_()
+
+            page.route("**/api/projects/*/chat", incomplete_answer)
+            send.click()
+            expect(page.get_by_role("alert")).to_have_text("O chat recebeu uma resposta incompleta ou em formato inesperado.")
+            expect(question_field).to_have_value(question)
+            page.unroute("**/api/projects/*/chat", incomplete_answer)
+
+            with page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/chat")) as answer:
+                send.click()
+            assert answer.value.ok and answer.value.headers["content-type"].startswith("application/json")
+            expect(page.get_by_role("alert")).to_have_count(0)
             expect(page.get_by_text("Encontrei trechos para conferência.", exact=False)).to_be_visible(timeout=30_000)
             page.get_by_role("button", name="artigo-doi.pdf · p. 1", exact=True).click()
             expect(page.get_by_role("dialog", name="Visualizador de evidência").get_by_label("Página 1 do PDF")).to_be_visible()
