@@ -27,7 +27,15 @@ docker compose ps
 curl -fsS http://127.0.0.1:8080/api/health
 ```
 
-Abra `http://127.0.0.1:8080`, entre com o token e crie um projeto. Importe artigos em lotes de até dez e aguarde a extração. Ajuste título, autor, ano ou DOI na biblioteca quando os metadados automáticos estiverem incompletos. Para auditorias, importe a tese ou cole texto, ative o consentimento específico do projeto e selecione o escopo. No relatório, abra o PDF da evidência, revise a classificação e exporte CSV ou JSON. A biblioteca e a busca lexical no chat também funcionam sem serviço externo. Os alertas críticos são suspeitas até a revisão humana.
+Abra `http://127.0.0.1:8080`, entre com o token e crie um projeto.
+
+### Importar a biblioteca para o RAG
+
+1. Abra **Biblioteca → Importar PDFs**. Em **Tipo de documento**, selecione **Artigos científicos**, escolha até dez PDFs por lote e clique em **Importar PDFs**. O limite padrão é 25 MB por arquivo.
+2. Aguarde o estado **Disponível**. Com `QDRANT_URL=http://qdrant:6333`, o worker extrai o texto, divide por página e seção, calcula os embeddings localmente e grava os vetores no Qdrant. No primeiro uso, o ambiente baixa os pesos do modelo. A indexação dos artigos funciona sem chave de API de LLM.
+3. Confira os metadados extraídos. Ajuste título, autores, ano ou DOI quando necessário para resolver as citações da tese. Se a importação falhar, confira se o PDF é válido e use **Reprocessar**. Páginas digitalizadas ficam marcadas para revisão. Abra o **Chat** e faça uma pergunta sobre um artigo para conferir a página de uma evidência recuperada.
+
+Envie o documento a ser auditado como **Tese** ou cole o texto na biblioteca. As teses passam pela extração de texto, e os documentos classificados como artigos compõem a base de evidências. Para auditar, ative o consentimento do projeto e selecione a tese e o escopo. No relatório, abra as fontes, revise as classificações e exporte CSV ou JSON. Os alertas críticos são suspeitas até a revisão humana.
 
 ### Busca semântica
 
@@ -67,6 +75,7 @@ npm run build
 - A suíte funcional usa PDFs locais e um provedor simulado. A homologação com provedor real, corpus anotado, restauração de backup e medição no notebook de implantação continua necessária. Até essa validação, use o sistema para revisão assistida.
 
 O [roteiro de benchmark](docs/benchmark.md) descreve como medir recuperação e classificação com uma amostra anotada local.
+O [teste de auditoria com um modelo real](docs/validacao-e2e.md) cobre o fluxo de upload, classificação e exportação no navegador.
 
 ### Testar a indexação vetorial
 

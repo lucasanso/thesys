@@ -56,7 +56,7 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         else:
             rows = payload["cited_evidence"]
             quote = "Trecho inventado que não existe." if len(calls) == 2 else ARTICLE
-            result = {"claim_id": payload["claim_id"], "verdict": "sustentada", "issue_types": [],
+            result = {"verdict": "sustentada", "issue_types": [],
                       "rationale": "A fonte registra o mesmo ganho.", "needs_review": False, "missing_information": [],
                       "recommendation": "Preserve a população descrita.", "evidence": [{"chunk_id": rows[0]["chunk_id"],
                                                                                       "quote": quote}]}

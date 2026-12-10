@@ -12,7 +12,7 @@ from openai import APIConnectionError, APIStatusError, OpenAI
 from .db import db, dump, identifier
 
 LOG = logging.getLogger(__name__)
-PROMPT_VERSION = "2026-12-audit-1"
+PROMPT_VERSION = "2026-12-audit-2"
 MAX_OUTPUT = int(os.environ.get("LLM_MAX_OUTPUT", "2400"))
 MAX_INPUT = int(os.environ.get("LLM_MAX_INPUT", "36000"))
 IDENTIFIERS = re.compile(r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")

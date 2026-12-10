@@ -13,12 +13,6 @@ DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
 YEAR = re.compile(r"\b(?:19|20)\d{2}[a-z]?\b", re.I)
 NUMBERED = re.compile(r"(?m)^\s*(?:\[(\d+)\]|(\d+)[.)])\s+")
 NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
-QUOTE = object_schema(chunk_id=STRING, quote=STRING)
-JUDGMENT = object_schema(
-    claim_id=STRING, verdict={"type": "string", "enum": list(CLASSES)},
-    issue_types=array(STRING), rationale=STRING, evidence=array(QUOTE),
-    recommendation=STRING, needs_review=BOOLEAN, missing_information=array(STRING),
-)
 EXTRACT = object_schema(claims=array(object_schema(quote=STRING, claim=STRING, citation=STRING)))
 
 
@@ -38,7 +32,6 @@ class Quote(BaseModel):
 
 
 class Judgment(BaseModel):
-    claim_id: str
     verdict: str
     issue_types: list[str]
     rationale: str
@@ -202,29 +195,42 @@ def draft_claims(run, part):
 
 
 def judge(run, claim, rows, expanded):
-    payload = {"claim_id": claim["claim_id"], "claim": claim["claim"], "cited_evidence": [
-        {"chunk_id": row["id"], "section": row["section"], "text": row["text"]} for row in rows
+    references = {str(index): row["id"] for index, row in enumerate(rows, 1)}
+    payload = {"claim": claim["claim"], "cited_evidence": [
+        {"chunk_id": str(index), "section": row["section"], "text": row["text"]}
+        for index, row in enumerate(rows, 1)
     ], "expanded": expanded}
     cache_key = digest([run["project"], claim["claim"], claim["citation"], run["corpus"], run["model"],
-                        run["prompt"], payload])
+                        run["prompt"], references, payload])
     with db() as conn:
         cached = conn.execute("SELECT payload FROM cache WHERE key=? AND project=?", (cache_key, run["project"])).fetchone()
     if cached:
         return json.loads(cached[0])
 
-    for _ in range(2):
+    schema = object_schema(
+        verdict={"type": "string", "enum": list(CLASSES)}, issue_types=array(STRING), rationale=STRING,
+        evidence=array(object_schema(chunk_id={"type": "string", "enum": list(references)}, quote=STRING)),
+        recommendation=STRING, needs_review=BOOLEAN, missing_information=array(STRING),
+    )
+    instruction = (
+        "Compare uma afirmação com a fonte originalmente citada. Para cada evidência, copie em quote uma frase "
+        "exata do campo text, incluindo os acentos, e use o chunk_id desse trecho. Sem citação literal, use "
+        "indeterminada. Se a mesma população e a mesma medida têm números explicitamente incompatíveis, use "
+        "contraditória. Use não sustentada somente após busca ampliada e com justificativa. Considere condições, "
+        "causalidade e limitações. Justifique e sugira uma revisão em uma frase curta para cada campo."
+    )
+    for attempt in range(2):
         raw = call(run["project"], run["id"], "judgment",
-                   "Compare somente com a fonte originalmente citada. Classifique como sustentada, parcial, "
-                   "contraditória, não sustentada ou indeterminada. Julgue populações, números e unidades, "
-                   "causalidade, condições e limitações. Sem evidência literal use indeterminada. "
-                   "Não sustentada exige busca ampliada e justificativa. Não invente referências. "
-                   "Forneça diagnóstico e sugestão em português.", payload, JUDGMENT)
+                   instruction + ("" if attempt == 0 else " Confira novamente o identificador e copie o texto sem alterações."),
+                   payload, schema)
         try:
             result = Judgment.model_validate(raw)
         except ValidationError:
             continue
-        evidence = literal_evidence(result.evidence, rows)
-        if (result.claim_id == claim["claim_id"] and result.verdict in CLASSES and evidence is not None
+        evidence = literal_evidence([
+            Quote(chunk_id=references.get(quote.chunk_id, ""), quote=quote.quote) for quote in result.evidence
+        ], rows)
+        if (result.verdict in CLASSES and evidence is not None
                 and (evidence or result.verdict == "indeterminada")):
             answer = result.model_dump()
             answer["evidence"] = evidence
