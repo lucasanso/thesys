@@ -73,6 +73,21 @@ def initialize():
             part INTEGER NOT NULL, payload TEXT NOT NULL, review TEXT,
             PRIMARY KEY(audit, claim_id)
         );
+        CREATE TABLE IF NOT EXISTS audit_parts (
+            audit TEXT NOT NULL REFERENCES audits ON DELETE CASCADE,
+            part INTEGER NOT NULL, payload TEXT NOT NULL, drafts TEXT,
+            PRIMARY KEY(audit, part)
+        );
+        CREATE TABLE IF NOT EXISTS audit_requests (
+            project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+            key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            audit TEXT NOT NULL REFERENCES audits ON DELETE CASCADE,
+            PRIMARY KEY(project, key)
+        );
+        CREATE TABLE IF NOT EXISTS audit_inference (
+            audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS chat (
             id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
             question TEXT NOT NULL, response TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP
@@ -94,6 +109,7 @@ def initialize():
         INSERT OR IGNORE INTO retired_spend VALUES (1,0);
         CREATE INDEX IF NOT EXISTS documents_queue ON documents(status, created);
         CREATE INDEX IF NOT EXISTS audits_queue ON audits(status, created);
+        CREATE INDEX IF NOT EXISTS usage_run ON usage(project, run);
         """)
 
 

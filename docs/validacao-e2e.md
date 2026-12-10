@@ -18,7 +18,7 @@ python backend/tests/check_live_audit.py \
 unset THESYS_TEST_APP_TOKEN
 ```
 
-O teste funcional é uma amostra de três afirmações. O [benchmark científico](benchmark.md) cobre a avaliação de qualidade em um corpus anotado.
+O script também repete a auditoria no mesmo projeto e confere que o relatório preserva os julgamentos e evidências, com zero novas chamadas ao modelo. O teste funcional cobre três afirmações. O [benchmark científico](benchmark.md) cobre a avaliação de qualidade em um corpus anotado.
 
 ## Execução registrada
 
@@ -33,3 +33,11 @@ Em 10 de dezembro de 2026, o teste passou no Chromium com Qdrant 1.15.5 e o mode
 | Uso do modelo | 6 chamadas, 1.401 tokens de entrada e 903 de saída |
 
 A execução usou PDFs sintéticos e inferência local. As opções de API hospedada devem ser comparadas no benchmark antes de usar o sistema com uma tese real.
+
+## Regressões e consumo
+
+Na rodada de revisão, a primeira execução com o mesmo modelo real registrou 6 chamadas, 1.401 tokens de entrada e 908 de saída. A reexecução com a mesma tese, escopo, corpus e configuração registrou **zero chamadas**, com métricas, classificações e evidências idênticas. O procedimento também conferiu a leitura de uma auditoria de uma versão anterior.
+
+Os testes exercitaram retomada após pausa, validação de trechos literais, isolamento entre usuários, resposta atrasada após trocar de projeto, índice vetorial, reconstrução do Qdrant e OCR de um PDF rasterizado. Um backup sintético criptografado foi restaurado em uma pasta separada, com verificação dos hashes dos PDFs, igualdade do relatório e recuperação após reconstruir os vetores em uma instância vazia do Qdrant.
+
+Os critérios de qualidade científica, latência e consumo de memória em produção dependem do corpus anotado, do provedor escolhido e do notebook de destino. As funções evolutivas de consulta bibliográfica externa, análise metodológica e estilística e comparação entre versões ainda estão pendentes.

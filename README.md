@@ -35,11 +35,23 @@ Abra `http://127.0.0.1:8080`, entre com o token e crie um projeto.
 2. Aguarde o estado **Disponível**. Com `QDRANT_URL=http://qdrant:6333`, o worker extrai o texto, divide por página e seção, calcula os embeddings localmente e grava os vetores no Qdrant. No primeiro uso, o ambiente baixa os pesos do modelo. A indexação dos artigos funciona sem chave de API de LLM.
 3. Confira os metadados extraídos. Ajuste título, autores, ano ou DOI quando necessário para resolver as citações da tese. Se a importação falhar, confira se o PDF é válido e use **Reprocessar**. Páginas digitalizadas ficam marcadas para revisão. Abra o **Chat** e faça uma pergunta sobre um artigo para conferir a página de uma evidência recuperada.
 
-Envie o documento a ser auditado como **Tese** ou cole o texto na biblioteca. As teses passam pela extração de texto, e os documentos classificados como artigos compõem a base de evidências. Para auditar, ative o consentimento do projeto e selecione a tese e o escopo. No relatório, abra as fontes, revise as classificações e exporte CSV ou JSON. Os alertas críticos são suspeitas até a revisão humana.
+Envie o documento a ser auditado como **Tese** ou cole o texto na biblioteca. As teses passam pela extração de texto, e os documentos classificados como artigos compõem a base de evidências. Para auditar, ative o consentimento do projeto e selecione a tese e o escopo. Use **Prévia do escopo** para conferir páginas, trechos e artigos disponíveis antes de qualquer chamada ao modelo. No relatório, acompanhe chamadas, tokens e custo, filtre pendências, revise as classificações e exporte CSV ou JSON. A revisão humana pode acrescentar um trecho literal validado de um artigo da biblioteca.
+
+### Controlar o custo do modelo
+
+O Thesys registra o consumo efetivo informado pelo provedor. O orçamento reserva capacidade antes de iniciar cada chamada e distingue consumo registrado de solicitações sem confirmação. A retomada reaproveita as afirmações já extraídas e os julgamentos gravados. Em reexecuções idênticas, o cache reutiliza extrações e respostas validadas dentro do mesmo projeto. Mudanças em texto, evidências, provedor ou modelo invalidam as entradas correspondentes. Se o provedor atualizar um modelo sob o mesmo identificador, altere `LLM_MODEL_REVISION` em `.env`. Para escolher um modelo mais econômico, compare a qualidade e o custo no mesmo [benchmark](docs/benchmark.md).
 
 ### Busca semântica
 
-O Compose usa FTS5/BM25, Qdrant, BGE-M3 quantizado em ONNX e BGE Reranker v2 M3 quantizado. Os modelos operam localmente, com lotes pequenos. Em uma máquina sem memória suficiente, defina `EMBEDDING_MODEL=intfloat/multilingual-e5-small` ou deixe `QDRANT_URL` e `RERANKER_MODEL` vazios para operar em modo lexical. Mudanças de embedding precisam reconstruir o índice. Em um ambiente em uso, faça backup e importe novamente o corpus num projeto novo antes de começar novas auditorias. O documento original permanece como evidência primária.
+O Compose usa FTS5/BM25, Qdrant, BGE-M3 quantizado em ONNX e BGE Reranker v2 M3 quantizado. Os modelos operam localmente, com lotes pequenos. Em uma máquina sem memória suficiente, defina `EMBEDDING_MODEL=intfloat/multilingual-e5-small` ou deixe `QDRANT_URL` e `RERANKER_MODEL` vazios para operar em modo lexical. Ao mudar o modelo de embeddings ou restaurar apenas o volume `data`, reconstrua o índice a partir dos trechos já persistidos:
+
+```sh
+docker compose stop worker
+docker compose run --rm --no-deps worker python -m thesys.reindex
+docker compose up -d api worker
+```
+
+O Qdrant precisa estar em execução. A reconstrução mantém os identificadores dos trechos e a associação às páginas dos PDFs. O chat pode usar BM25 durante falhas de recuperação semântica. A auditoria pausa e guarda o progresso quando a recuperação configurada falha.
 
 ### Desenvolvimento
 
@@ -72,7 +84,7 @@ npm run build
 - Programe backup diário criptografado do volume `data`. Para consistência entre originais e SQLite, pare `api` e `worker` durante a cópia, preserve todos os arquivos SQLite do volume e reinicie os serviços. Faça o mesmo com o Qdrant se guardar o volume `vectors`. Guarde o backup em armazenamento restrito, defina expiração e teste a restauração em volumes separados. A exclusão no app afeta o armazenamento ativo. As cópias seguem a retenção definida pelo operador e os trechos enviados seguem a política do provedor.
 - Monitore espaço em disco, memória, fila, uso reportado e erros em `docker compose logs`. Os eventos do worker registram IDs e tipos de falha sem imprimir os textos. O relatório mostra tokens e custo contabilizados.
 - Artigos digitalizados são encaminhados a OCR quando ativado e permanecem marcados para revisão. Seções e referências de PDFs têm extração heurística. Estruturas complexas e tabelas precisam de conferência no original. O destaque posicional só é exibido quando o visualizador encontra uma correspondência única em uma linha. Configure GROBID_URL para enriquecer metadados e referências com um serviço GROBID na rede local, usando o hostname grobid no Compose. O serviço é opcional porque requer memória adicional. O texto e as páginas usados como evidência vêm da extração local do PDF.
-- A suíte funcional usa PDFs locais e um provedor simulado. A homologação com provedor real, corpus anotado, restauração de backup e medição no notebook de implantação continua necessária. Até essa validação, use o sistema para revisão assistida.
+- A suíte funcional inclui cenários com provedor simulado, Qdrant real e um teste separado de navegador com modelo real local. Há um ensaio de restauração com dados sintéticos. A homologação com o corpus anotado, o provedor de produção e as medições no notebook de implantação continua necessária. Até essa validação, use o sistema para revisão assistida.
 
 O [roteiro de benchmark](docs/benchmark.md) descreve como medir recuperação e classificação com uma amostra anotada local.
 O [teste de auditoria com um modelo real](docs/validacao-e2e.md) cobre o fluxo de upload, classificação e exportação no navegador.

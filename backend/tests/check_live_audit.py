@@ -126,6 +126,26 @@ def check(url, token, model, folder, chromium):
         page.get_by_role("button", name=article.name + " · p. 2", exact=True).first.click()
         viewer = page.get_by_role("dialog", name="Visualizador de evidência")
         expect(viewer.get_by_label("Página 2 do PDF")).to_be_visible()
+        page.keyboard.press("Escape")
+        initial = json.loads((folder / "auditoria.json").read_text())
+        page.get_by_role("button", name="Todas as auditorias").click()
+        page.locator('select[name="document"]').select_option(label=thesis.name)
+        page.get_by_label("Página inicial").fill("1")
+        page.get_by_label("Página final").fill("1")
+        page.get_by_role("button", name="Prévia do escopo").click()
+        expect(page.get_by_text("3 trechos em 1", exact=False)).to_be_visible()
+        page.get_by_role("button", name="Iniciar auditoria", exact=True).click()
+        expect(page.get_by_role("heading", name="Relatório de auditoria")).to_be_visible()
+        expect(page.get_by_text("Concluída", exact=True)).to_be_visible(timeout=30_000)
+        with page.expect_download() as transfer:
+            page.get_by_role("button", name="JSON", exact=True).click()
+        transfer.value.save_as(folder / "auditoria-repetida.json")
+        repeated = json.loads((folder / "auditoria-repetida.json").read_text())
+        assert initial["id"] != repeated["id"]
+        assert repeated["status"] == "completed"
+        assert repeated["usage"]["calls"] == repeated["usage"]["input"] == repeated["usage"]["output"] == 0
+        assert repeated["metrics"] == initial["metrics"] and repeated["results"] == initial["results"]
+        print(f"Reexecução validada: {initial['usage']['calls']} chamadas na primeira, zero na segunda.")
         browser.close()
 
 

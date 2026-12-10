@@ -30,6 +30,25 @@ def digest(value):
     return hashlib.sha256(dump(value).encode()).hexdigest()
 
 
+def inference_identity():
+    return (os.environ.get("LLM_BASE_URL", "").rstrip("/"), model(),
+            os.environ.get("LLM_MODEL_REVISION", ""), MAX_OUTPUT)
+
+
+def cached_response(project, purpose, revision, payload):
+    key = digest([project, purpose, revision, inference_identity(), payload])
+    with db() as conn:
+        cached = conn.execute("SELECT payload FROM cache WHERE project=? AND key=?", (project, key)).fetchone()
+    return key, json.loads(cached[0]) if cached else None
+
+
+def save_response(project, key, data):
+    with db() as conn:
+        conn.execute("""INSERT OR IGNORE INTO cache(key,project,payload)
+                        SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM projects WHERE id=? AND consent=1)""",
+                     (key, project, dump(data), project))
+
+
 def object_schema(**properties):
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
@@ -67,6 +86,9 @@ def call(project, run, name, instruction, payload, schema):
         usage_id = identifier()
         with db() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            state = conn.execute("SELECT status FROM audits WHERE id=? AND project=?", (run, project)).fetchone()
+            if state and state[0] != "running":
+                raise Paused("A execução foi interrompida antes da próxima chamada.")
             allowed = conn.execute("SELECT consent FROM projects WHERE id=?", (project,)).fetchone()
             if not allowed or not allowed[0]:
                 raise Paused("Autorize o envio de trechos na configuração do projeto.")

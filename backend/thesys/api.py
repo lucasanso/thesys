@@ -6,21 +6,26 @@ import json
 import os
 import shutil
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 
 from .audit import CLASSES, Quote, literal_evidence, metrics, split_thesis
 from .db import db, dump, identifier, initialize, original
-from .llm import PROMPT_VERSION, STRING, Paused, array, call, model, object_schema
+from .llm import (PROMPT_VERSION, STRING, Paused, array, cached_response, call, digest,
+                  inference_identity, model, object_schema, save_response)
 from .retrieval import clear_vectors, retrieve
 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
 MAX_FILES = 10
+TRIMMED = Annotated[str, StringConstraints(strip_whitespace=True)]
 
 
 @asynccontextmanager
@@ -31,6 +36,13 @@ async def lifespan(_):
 
 app = FastAPI(title="Thesys", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 bearer = HTTPBearer(auto_error=False)
+
+
+@app.middleware("http")
+async def private_api(request, call_next):
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def auth(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
@@ -71,7 +83,7 @@ def audit_for(conn, audit, user):
 
 
 class Project(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
+    name: TRIMMED = Field(min_length=1, max_length=100)
 
 
 class Consent(BaseModel):
@@ -79,12 +91,19 @@ class Consent(BaseModel):
 
 
 class AuditableText(BaseModel):
-    name: str = Field(min_length=1, max_length=180)
+    name: TRIMMED = Field(min_length=1, max_length=180)
     text: str = Field(min_length=1, max_length=300_000)
+
+    @field_validator("text")
+    @classmethod
+    def nonempty_text(cls, text):
+        if not text.strip():
+            raise ValueError("Digite o texto da tese.")
+        return text
 
 
 class Metadata(BaseModel):
-    title: str = Field(min_length=1, max_length=350)
+    title: TRIMMED = Field(min_length=1, max_length=350)
     authors: str = Field(default="", max_length=350)
     year: int | None = Field(default=None, ge=1000, le=2200)
     doi: str | None = Field(default=None, pattern=r"^10\.\d{4,9}/\S+$", max_length=200)
@@ -96,7 +115,7 @@ class Scope(BaseModel):
     last: int = Field(default=1500, ge=1, le=1500)
     paragraph_first: int = Field(default=1, ge=1)
     paragraph_last: int = Field(default=50000, ge=1)
-    chapter: str = Field(default="", max_length=120)
+    chapter: TRIMMED = Field(default="", max_length=120)
     bibliography: str = Field(default="", max_length=280_000)
     context: str = Field(default="", max_length=800)
 
@@ -108,13 +127,20 @@ class Scope(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=2000)
+    question: TRIMMED = Field(min_length=1, max_length=2000)
     language: str = Field(default="português", min_length=2, max_length=40)
+
+
+class ReviewEvidence(BaseModel):
+    document: str
+    page: int = Field(ge=1, le=1500)
+    quote: TRIMMED = Field(min_length=15, max_length=1800)
 
 
 class Review(BaseModel):
     verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "indeterminada"]
-    note: str = Field(min_length=1, max_length=1000)
+    note: TRIMMED = Field(min_length=1, max_length=1000)
+    evidence: ReviewEvidence | None = None
 
 
 @app.get("/health")
@@ -199,12 +225,26 @@ def save(conn, project, kind, format, name, content):
 
 
 @app.post("/projects/{project}/documents", status_code=202)
-def upload(project: str, user: User, files: Annotated[list[UploadFile], File()],
-           kind: Annotated[Literal["article", "thesis"], Form()] = "article"):
+async def upload(project: str, user: User, request: Request):
+    await run_in_threadpool(check_project, project, user)
+    limit = MAX_FILES * MAX_UPLOAD + 1024 * 1024
+    content_length = request.headers.get("content-length", "")
+    if content_length.isdecimal() and int(content_length) > limit:
+        raise HTTPException(413, "O lote excede o limite de upload.")
+    async with request.form(max_files=MAX_FILES, max_fields=1, max_part_size=1024) as form:
+        files = form.getlist("files")
+        kind = form.get("kind", "article")
+        if kind not in ("article", "thesis") or not files or not all(isinstance(file, UploadFile) for file in files):
+            raise HTTPException(422, "Envie até 10 PDFs e selecione um tipo de documento válido.")
+        return {"documents": await run_in_threadpool(save_uploads, project, user, files, kind)}
+
+
+def check_project(project, user):
     with db() as conn:
         project_for(conn, project, user)
-    if not 1 <= len(files) <= MAX_FILES:
-        raise HTTPException(422, "Envie até 10 PDFs por lote.")
+
+
+def save_uploads(project, user, files, kind):
     results = []
     for uploaded in files:
         name = Path(uploaded.filename or "documento.pdf").name[:180]
@@ -216,7 +256,7 @@ def upload(project: str, user: User, files: Annotated[list[UploadFile], File()],
             conn.execute("BEGIN IMMEDIATE")
             project_for(conn, project, user)
             results.append(save(conn, project, kind, "pdf", name, content))
-    return {"documents": results}
+    return results
 
 
 @app.post("/projects/{project}/text", status_code=202)
@@ -282,23 +322,52 @@ def summary(run):
             "scope": json.loads(run["scope"]), "corpus_size": len(json.loads(run["corpus"]))}
 
 
-@app.post("/projects/{project}/audits", status_code=202)
-def queue(project: str, scope: Scope, user: User):
+def scope_plan(conn, project, user, scope):
+    own = project_for(conn, project, user)
+    thesis = document_for(conn, scope.document, user)
+    if thesis["project"] != project or thesis["kind"] != "thesis" or thesis["status"] != "ready":
+        raise HTTPException(422, "Selecione uma tese deste projeto com extração concluída.")
+    fields = scope.model_dump(exclude={"bibliography"})
+    pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (scope.document,)).fetchall()
+    parts, extracted = split_thesis(pages, fields)
+    if not parts:
+        raise HTTPException(422, "Nenhum trecho extraível no escopo informado.")
+    structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (scope.document,)).fetchone()
+    bibliography = "\n".join(filter(None, (scope.bibliography, structured[0] if structured else "", extracted))).strip()
+    return own, fields, parts, bibliography
+
+
+@app.post("/projects/{project}/audits/preview")
+def preview_audit(project: str, scope: Scope, user: User):
     with db() as conn:
+        own, _, parts, bibliography = scope_plan(conn, project, user, scope)
+        corpus_size = conn.execute("""SELECT count(*) FROM documents
+                                       WHERE project=? AND kind='article' AND status='ready'""", (project,)).fetchone()[0]
+    return {"parts": len(parts), "pages": len({part["page"] for part in parts}),
+            "review_pages": sorted({part["page"] for part in parts if part["review"]}),
+            "corpus_size": corpus_size, "has_references": bool(bibliography),
+            "consent": bool(own["consent"]), "model": model()}
+
+
+@app.post("/projects/{project}/audits", status_code=202)
+def queue(project: str, scope: Scope, user: User,
+          idempotency_key: Annotated[str | None, Header(min_length=1, max_length=100)] = None):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         own = project_for(conn, project, user)
+        fingerprint = digest(scope.model_dump())
+        if idempotency_key:
+            previous = conn.execute("""SELECT r.fingerprint,r.audit,a.status FROM audit_requests r
+                                      JOIN audits a ON a.id=r.audit WHERE r.project=? AND r.key=?""",
+                                    (project, idempotency_key)).fetchone()
+            if previous:
+                if previous["fingerprint"] != fingerprint:
+                    raise HTTPException(409, "A chave de criação já foi utilizada com outro escopo.")
+                return {"id": previous["audit"], "status": previous["status"]}
         if not own["consent"]:
             raise HTTPException(409, "Autorize o envio de trechos antes de iniciar a auditoria.")
-        thesis = document_for(conn, scope.document, user)
-        if thesis["project"] != project or thesis["kind"] != "thesis" or thesis["status"] != "ready":
-            raise HTTPException(422, "Selecione uma tese deste projeto com extração concluída.")
-        fields = scope.model_dump(exclude={"bibliography"})
-        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (scope.document,)).fetchall()
-        parts, extracted_bibliography = split_thesis(pages, fields)
-        structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (scope.document,)).fetchone()
-        supplied = "\n".join(filter(None, (scope.bibliography, structured[0] if structured else "")))
-        if not parts:
-            raise HTTPException(422, "Nenhum trecho extraível no escopo informado.")
-        if not supplied.strip() and not extracted_bibliography.strip() and not scope.context.strip():
+        _, fields, parts, bibliography = scope_plan(conn, project, user, scope)
+        if not bibliography and not scope.context.strip():
             raise HTTPException(422, "Informe as referências bibliográficas ou descreva o contexto do trecho.")
         corpus = [doc_json(row) for row in conn.execute(
             "SELECT id,sha,metadata FROM documents WHERE project=? AND kind='article' AND status='ready' ORDER BY id",
@@ -307,8 +376,14 @@ def queue(project: str, scope: Scope, user: User):
         run = identifier()
         conn.execute("""INSERT INTO audits(id,project,document,scope,corpus,bibliography,model,prompt,total)
                         VALUES (?,?,?,?,?,?,?,?,?)""",
-                     (run, project, scope.document, dump(fields), dump(corpus), supplied,
+                     (run, project, scope.document, dump(fields), dump(corpus), bibliography,
                       model(), PROMPT_VERSION, len(parts)))
+        conn.executemany("INSERT INTO audit_parts(audit,part,payload) VALUES (?,?,?)",
+                         [(run, index, dump(part)) for index, part in enumerate(parts)])
+        if model() and os.environ.get("LLM_BASE_URL"):
+            conn.execute("INSERT INTO audit_inference VALUES (?,?)", (run, digest(inference_identity())))
+        if idempotency_key:
+            conn.execute("INSERT INTO audit_requests VALUES (?,?,?,?)", (project, idempotency_key, fingerprint, run))
         return {"id": run, "status": "queued"}
 
 
@@ -339,16 +414,28 @@ def report(conn, run):
         result = json.loads(row["payload"])
         result["review"] = json.loads(row["review"]) if row["review"] else None
         results.append(result)
-    pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],)).fetchall()
-    parts, _ = split_thesis(pages, json.loads(run["scope"]))
-    processed = {part["page"] for part in parts[:run["next_part"]]}
-    unfinished = {part["page"] for part in parts[run["next_part"]:]}
+    progress = conn.execute("""SELECT count(*) pages_in_scope,
+                                count(CASE WHEN pending=0 THEN 1 END) pages_processed
+                                FROM (SELECT sum(part >= ?) pending FROM audit_parts WHERE audit=?
+                                      GROUP BY json_extract(payload,'$.page'))""",
+                            (run["next_part"], run["id"])).fetchone()
+    if progress["pages_in_scope"]:
+        pages_in_scope, pages_processed = progress
+    else:
+        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],)).fetchall()
+        parts, _ = split_thesis(pages, json.loads(run["scope"]), legacy=True)
+        processed = {part["page"] for part in parts[:run["next_part"]]}
+        unfinished = {part["page"] for part in parts[run["next_part"]:]}
+        pages_in_scope = len(processed | unfinished)
+        pages_processed = len(processed - unfinished)
     usage = dict(conn.execute("""SELECT coalesce(sum(input),0) input,coalesce(sum(output),0) output,
-                              coalesce(sum(cost),0.0) cost_usd FROM usage WHERE project=? AND run=?""",
+                              coalesce(sum(cost),0.0) cost_usd, count(*) calls,
+                              count(CASE WHEN status IN ('pending','unknown') THEN 1 END) unconfirmed_calls
+                              FROM usage WHERE project=? AND run=?""",
                               (run["project"], run["id"])).fetchone())
     return {**summary(run), "metrics": metrics(results), "pending_review": sum(
         r["needs_review"] and not r["review"] for r in results
-    ), "pages_processed": len(processed - unfinished), "pages_in_scope": len({part["page"] for part in parts}),
+    ), "pages_processed": pages_processed, "pages_in_scope": pages_in_scope,
         "results": results, "usage": usage,
         "reviewed_metrics": metrics([{"verdict": r["review"]["verdict"]} for r in results if r["review"]])}
 
@@ -356,19 +443,34 @@ def report(conn, run):
 @app.get("/audits/{audit}/results")
 def results(audit: str, user: User):
     with db() as conn:
+        conn.execute("BEGIN")
         return report(conn, audit_for(conn, audit, user))
 
 
 @app.put("/audits/{audit}/results/{claim}/review")
 def review(audit: str, claim: str, request: Review, user: User):
     with db() as conn:
-        audit_for(conn, audit, user)
+        conn.execute("BEGIN IMMEDIATE")
+        run = audit_for(conn, audit, user)
         record = conn.execute("SELECT payload FROM results WHERE audit=? AND claim_id=?", (audit, claim)).fetchone()
         if not record:
             raise HTTPException(404, "Afirmação não encontrada.")
-        if request.verdict != "indeterminada" and not json.loads(record[0])["evidence"]:
+        evidence = request.evidence
+        verified = None
+        if evidence:
+            match = conn.execute("""SELECT d.name,p.text,p.printed,p.review FROM pages p
+                                    JOIN documents d ON d.id=p.document WHERE d.project=? AND d.id=?
+                                    AND d.kind='article' AND d.status='ready' AND p.number=?""",
+                                 (run["project"], evidence.document, evidence.page)).fetchone()
+            if not match or evidence.quote not in match["text"]:
+                raise HTTPException(422, "O trecho literal não foi encontrado nessa página de um artigo do projeto.")
+            start = match["text"].index(evidence.quote)
+            verified = {**evidence.model_dump(), "name": match["name"], "printed": match["printed"],
+                        "start": start, "end": start + len(evidence.quote), "review_required": bool(match["review"])}
+        if request.verdict != "indeterminada" and not (verified or json.loads(record[0])["evidence"]):
             raise HTTPException(422, "Uma classificação conclusiva exige evidência registrada.")
-        reviewed = {**request.model_dump(), "reviewer": user}
+        reviewed = {"verdict": request.verdict, "note": request.note, "evidence": verified,
+                    "reviewer": user, "reviewed_at": datetime.now(UTC).isoformat()}
         conn.execute("UPDATE results SET review=? WHERE audit=? AND claim_id=?", (dump(reviewed), audit, claim))
     return reviewed
 
@@ -376,6 +478,7 @@ def review(audit: str, claim: str, request: Review, user: User):
 @app.get("/audits/{audit}/export/{format}")
 def export(audit: str, format: Literal["csv", "json"], user: User):
     with db() as conn:
+        conn.execute("BEGIN")
         data = report(conn, audit_for(conn, audit, user))
     headers = {"Content-Disposition": f'attachment; filename="thesys-{audit}.{format}"'}
     if format == "json":
@@ -409,38 +512,50 @@ def chat(project: str, request: ChatRequest, user: User):
     def events():
         yield "data: " + dump({"type": "progress"}) + "\n\n"
         response = {"text": "Evidência insuficiente. Informe a referência ou importe o artigo.", "evidence": []}
+        local_evidence = []
         try:
-            rows = retrieve(project, request.question, docs, limit=5)
+            rows = [row for row in retrieve(project, request.question, docs, limit=5, allow_lexical_fallback=True)
+                    if not row["review"] and len(row["text"]) >= 15]
+            local_evidence = literal_evidence([
+                Quote(chunk_id=row["id"], quote=row["text"][:350]) for row in rows
+            ], rows) or []
             if rows and owned["consent"] and model():
-                sent = [{"chunk_id": row["id"], "text": row["text"][:1900]} for row in rows if not row["review"]]
-                available = [row for row in rows if not row["review"]]
-                schema = object_schema(text=STRING, evidence=array(object_schema(chunk_id=STRING, quote=STRING)))
+                aliases = {str(i): {**row, "text": row["text"][:1900]} for i, row in enumerate(rows, 1)}
+                sent = [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]
+                schema = object_schema(text=STRING, evidence=array(object_schema(
+                    chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING
+                )))
+                payload = {"question": request.question, "language": request.language, "excerpts": sent}
+                key, cached = cached_response(project, "chat", PROMPT_VERSION, [payload, aliases])
+                chat_id = identifier()
                 for _ in range(2):
-                    raw = call(project, identifier(), "chat", "Responda no idioma solicitado, apenas com evidência "
+                    raw = cached if cached is not None else call(
+                               project, chat_id, "chat", "Responda no idioma solicitado, apenas com evidência "
                                "recuperada e citações literais. Sem suporte, declare evidência insuficiente. "
-                               "Não calcule indicadores globais.", {"question": request.question,
-                               "language": request.language, "excerpts": sent}, schema)
-                    if not isinstance(raw, dict) or not isinstance(raw.get("text"), str):
+                               "Não calcule indicadores globais.", payload, schema)
+                    if not isinstance(raw, dict) or not isinstance(raw.get("text"), str) or not raw["text"].strip():
                         continue
                     try:
                         quotes = [Quote.model_validate(item) for item in raw.get("evidence", [])]
                     except (ValueError, TypeError):
                         continue
-                    evidence = literal_evidence(quotes, available)
+                    evidence = literal_evidence([
+                        Quote(chunk_id=aliases.get(quote.chunk_id, {}).get("id", ""), quote=quote.quote) for quote in quotes
+                    ], list(aliases.values()))
                     if evidence:
                         response = {"text": raw["text"], "evidence": evidence}
+                        if cached is None:
+                            save_response(project, key, raw)
                         break
             elif rows:
                 response = {"text": "Encontrei trechos para conferência. A avaliação com IA requer consentimento e modelo configurado.",
-                            "evidence": literal_evidence([
-                                Quote(chunk_id=row["id"], quote=row["text"][:350]) for row in rows
-                                if not row["review"] and len(row["text"]) >= 15
-                            ], rows) or []}
+                            "evidence": local_evidence}
         except Paused as reason:
-            response["text"] = str(reason)
+            response = {"text": str(reason), "evidence": local_evidence}
         except Exception:
             response["text"] = "A recuperação está indisponível. Tente novamente após verificar os serviços."
         with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM projects WHERE id=? AND owner=?", (project, user)).fetchone():
                 conn.execute("INSERT INTO chat(project,question,response) VALUES (?,?,?)",
                              (project, request.question, dump(response)))

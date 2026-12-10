@@ -1,11 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, CircleHelp, FileText,
   FolderOpen, LibraryBig, LockKeyhole, LogOut, MessageSquare, Plus, ScanText, Send, Settings2, Upload, X,
 } from 'lucide-react'
 import {
-  ask, classes, json, request, type Conversation, type Document, type Finding, type Project, type Report,
+  ask, classes, json, request, type AuditPreview, type Conversation, type Document, type Finding, type Project, type Report,
   type Run, type Source, type Verdict,
 } from './client'
 import './style.css'
@@ -51,25 +51,33 @@ function App() {
   const [error, setError] = useState('')
   const [newProject, setNewProject] = useState(false)
   const [loading, setLoading] = useState(Boolean(token))
+  const current = useRef({project: '', run: '', documentsRequest: 0, reportRequest: 0})
   const project = projects.find((item) => item.id === projectId)
   const [documentSource, setDocumentSource] = useState<{name: string; text: string; page: number}>()
+  const reportNeedsPolling = !report || ['queued', 'running'].includes(report.status)
 
   const fail = useCallback((failure: unknown) => {
     setError(failure instanceof Error ? failure.message : 'Não foi possível concluir a operação.')
   }, [])
 
   const reload = useCallback(async () => {
-    if (!projectId || !token) return
+    if (!projectId || !token || current.current.project !== projectId) return
+    const sequence = ++current.current.documentsRequest
     const [docs, audits] = await Promise.all([
       json<Document[]>('/projects/' + projectId + '/documents', token),
       json<Run[]>('/projects/' + projectId + '/audits', token),
     ])
-    setDocuments(docs)
-    setRuns(audits)
+    if (current.current.project === projectId && current.current.documentsRequest === sequence) {
+      setDocuments(docs)
+      setRuns(audits)
+    }
   }, [projectId, token])
 
   const reloadReport = useCallback(async () => {
-    if (runId && token) setReport(await json<Report>('/audits/' + runId + '/results', token))
+    if (!runId || !token || current.current.run !== runId) return
+    const sequence = ++current.current.reportRequest
+    const next = await json<Report>('/audits/' + runId + '/results', token)
+    if (current.current.run === runId && current.current.reportRequest === sequence) setReport(next)
   }, [runId, token])
 
   useEffect(() => {
@@ -78,7 +86,9 @@ function App() {
     json<Project[]>('/projects', token).then((items) => {
       if (!active) return
       setProjects(items)
-      setProjectId((id) => items.some((p) => p.id === id) ? id : items[0]?.id ?? '')
+      const selected = items.some((p) => p.id === current.current.project) ? current.current.project : items[0]?.id ?? ''
+      current.current.project = selected
+      setProjectId(selected)
     }).catch((reason) => {
       if (!active) return
       fail(reason)
@@ -91,20 +101,25 @@ function App() {
   useEffect(() => {
     if (!projectId || !token) return
     let active = true
-    const refresh = () => { if (active) void reload().catch(fail) }
+    const refresh = () => { if (active) void reload().catch((reason) => { if (active) fail(reason) }) }
     refresh()
     const interval = window.setInterval(refresh, 3300)
     return () => { active = false; window.clearInterval(interval) }
   }, [reload, projectId, token, fail])
 
   useEffect(() => {
-    if (!runId) return
-    void reloadReport().catch(fail)
-    const interval = window.setInterval(() => { void reloadReport().catch(fail) }, 3800)
-    return () => window.clearInterval(interval)
-  }, [runId, reloadReport, fail])
+    if (!runId || tab !== 'audit') return
+    let active = true
+    const refresh = () => { if (active) void reloadReport().catch((reason) => { if (active) fail(reason) }) }
+    refresh()
+    const interval = reportNeedsPolling ? window.setInterval(refresh, 3800) : undefined
+    return () => { active = false; window.clearInterval(interval) }
+  }, [runId, tab, reportNeedsPolling, reloadReport, fail])
 
   function chooseProject(id: string) {
+    current.current.project = id
+    current.current.run = ''
+    setSource(undefined); setDocumentSource(undefined)
     setProjectId(id); setRunId(''); setReport(undefined); setDocuments([]); setRuns([]); setError(''); setTab('overview')
   }
 
@@ -120,6 +135,8 @@ function App() {
   }
 
   function openRun(id: string) {
+    if (current.current.project !== projectId) return
+    current.current.run = id
     setRunId(id); setReport(undefined); setTab('audit')
   }
 
@@ -131,6 +148,7 @@ function App() {
     }
     try {
       const page = await json<{text: string}>('/documents/' + finding.location.document + '/pages/' + finding.location.page, token)
+      if (current.current.project !== projectId) return
       setDocumentSource({name: doc?.name ?? 'Tese', text: page.text, page: finding.location.page})
     } catch (reason) { fail(reason) }
   }
@@ -180,8 +198,8 @@ function App() {
         : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={setSource}/>
         : tab === 'settings' ? <Settings project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
           remove={() => { const remaining = projects.filter((item) => item.id !== projectId); setProjects(remaining); chooseProject(remaining[0]?.id ?? '') }}/>
-        : <Audits project={project} documents={documents} runs={runs} report={report} runId={runId} token={token}
-          choose={openRun} back={() => { setRunId(''); setReport(undefined) }} refresh={reload} refreshReport={reloadReport}
+        : <Audits key={projectId} project={project} documents={documents} runs={runs} report={report} runId={runId} token={token}
+          choose={openRun} back={() => { current.current.run = ''; setRunId(''); setReport(undefined) }} refresh={reload} refreshReport={reloadReport}
           open={setSource} showThesis={showThesis} fail={fail}/>}
       </div>
     </main>
@@ -305,14 +323,25 @@ function RunList({runs, documents, choose}: {runs: Run[]; documents: Document[];
   </button>)}</div>
 }
 
+function auditPayload(form: HTMLFormElement) {
+  return Object.fromEntries([...new FormData(form)].filter(([, value]) => value !== '').map(([key, value]) =>
+    [key, ['first', 'last', 'paragraph_first', 'paragraph_last'].includes(key) ? Number(value) : value]))
+}
+
 function Audits({project, documents, runs, report, runId, token, choose, back, refresh, refreshReport, open, showThesis, fail}: {
   project: Project; documents: Document[]; runs: Run[]; report?: Report; runId: string; token: string
   choose: (id: string) => void; back: () => void; refresh: () => Promise<void>; refreshReport: () => Promise<void>
   open: (source: Source) => void; showThesis: (finding: Finding) => void; fail: Fail
 }) {
   const [filter, setFilter] = useState<Verdict | ''>('')
+  const [pendingOnly, setPendingOnly] = useState(false)
+  const [scopePreview, setScopePreview] = useState<AuditPreview>()
   const [busy, setBusy] = useState(false)
+  const submission = useRef<{payload: string; id: string} | undefined>(undefined)
   const theses = documents.filter((doc) => doc.kind === 'thesis' && doc.status === 'ready')
+  const articles = documents.filter((doc) => doc.kind === 'article' && doc.status === 'ready')
+  const visibleFindings = report?.results.filter((row) => (!filter || row.verdict === filter) &&
+    (!pendingOnly || (row.needs_review && !row.review))) ?? []
   async function download(format: 'csv' | 'json') {
     const response = await request('/audits/' + runId + '/export/' + format, token)
     const url = URL.createObjectURL(await response.blob())
@@ -322,7 +351,7 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
   }
   if (runId && !report) return <div className="notice" role="status">Carregando auditoria…</div>
   if (report && runId) return <>
-    <button className="text-button back" onClick={() => { setFilter(''); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
+    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
     <div className="page-heading"><div><h1>Relatório de auditoria</h1><p>{documents.find((doc) => doc.id === report.document)?.name} · {report.corpus_size} artigos no corpus</p></div>{status(report.status)}</div>
     <div className="cards">
       <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.verified} afirmações no denominador</small></div>
@@ -333,6 +362,11 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
       <div className="stack progress-panel">
         <progress value={report.next_part} max={report.total || 1} aria-label="Progresso da auditoria"/>
         <p>{report.next_part} de {report.total} trechos processados · Páginas {report.scope.first} a {Math.min(report.scope.last, documents.find((item) => item.id === report.document)?.metadata.pages ?? report.scope.last)}{report.model ? ' · ' + report.model : ''}</p>
+        <p aria-label="Consumo da auditoria">
+          {report.usage.calls} chamadas · {report.usage.input.toLocaleString('pt-BR')} tokens de entrada · {report.usage.output.toLocaleString('pt-BR')} de saída ·
+          {' '}{report.usage.cost_usd.toLocaleString('pt-BR', {style: 'currency', currency: 'USD', maximumFractionDigits: 6})} registrados
+          {report.usage.unconfirmed_calls > 0 && ` · ${report.usage.unconfirmed_calls} chamadas com consumo pendente`}
+        </p>
         {report.error && <p className="notice" role="status">{report.error}</p>}
         <div className="button-row">
           {(['running', 'queued', 'paused', 'failed', 'cancelled'] as string[]).includes(report.status) &&
@@ -349,12 +383,17 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
       <option value="">Todas as classes</option>{classes.map((value) => <option key={value}>{value}</option>)}</select>}>
       <div className="distribution">{classes.map((value) => <button className={filter === value ? 'selected' : ''} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
         {value} <strong>{report.metrics.counts[value]}</strong></button>)}</div>
-      {!report.results.some((row) => !filter || filter === row.verdict) && <div className="empty"><h3>Nenhuma afirmação neste filtro</h3></div>}
-      <div className="findings">{report.results.filter((row) => !filter || row.verdict === filter).map((row) => <div className="finding" key={row.claim_id}>
+      <label className="toggle"><input type="checkbox" checked={pendingOnly} onChange={(event) => setPendingOnly(event.target.checked)}/> Somente pendências de revisão</label>
+      {!visibleFindings.length && <div className="empty"><h3>Nenhuma afirmação neste filtro</h3></div>}
+      <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id}>
         <div className="finding-head"><span className="verdict">{row.verdict}</span><small>{row.assessment} · gravidade {row.severity}</small></div>
         <h3>{row.claim}</h3><p>{row.rationale}</p>
         <button className="text-button" onClick={() => showThesis(row)}>Trecho da tese · p. {row.location.page}<ArrowUpRight size={14}/></button>
         {row.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/></div>)}
+        {row.review?.evidence && <div className="citation">
+          <strong>Evidência da revisão humana</strong>
+          <blockquote>{row.review.evidence.quote}</blockquote><SourceLink source={row.review.evidence} open={open}/>
+        </div>}
         <p><strong>Orientação</strong> {row.recommendation}</p>
         {row.issue_types.length > 0 && <p><strong>Ocorrências</strong> {row.issue_types.join(', ')}</p>}
         {!!row.numbers_to_review?.length && <p><strong>Números a conferir</strong> {row.numbers_to_review.join(', ')}</p>}
@@ -362,11 +401,31 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
         <details><summary>{row.review ? 'Revisado · ' + row.review.verdict : 'Registrar revisão humana'}</summary>
           <form className="stack" onSubmit={async (event) => {
             event.preventDefault(); const data = new FormData(event.currentTarget)
-            try { await json('/audits/' + runId + '/results/' + row.claim_id + '/review', token, 'PUT', Object.fromEntries(data)); await refreshReport() }
+            const document = data.get('document')
+            const page = data.get('page')
+            const quote = data.get('quote')
+            const evidence = (document || page || quote) ? {document, page: Number(page), quote} : null
+            try {
+              await json('/audits/' + runId + '/results/' + row.claim_id + '/review', token, 'PUT',
+                {verdict: data.get('verdict'), note: data.get('note'), evidence})
+              await refreshReport()
+            }
             catch (reason) { fail(reason) }
           }}>
-            <label>Classificação<select name="verdict" defaultValue={row.review?.verdict ?? row.verdict}>{classes.map((value) => <option key={value} disabled={!row.evidence.length && value !== 'indeterminada'}>{value}</option>)}</select></label>
+            <label>Classificação<select name="verdict" defaultValue={row.review?.verdict ?? row.verdict}>{classes.map((value) =>
+              <option key={value}>{value}</option>)}</select></label>
             <label>Nota de revisão<textarea name="note" required maxLength={1000} defaultValue={row.review?.note}/></label>
+            {articles.length > 0 && <details open={!!row.review?.evidence || !row.evidence.length}>
+              <summary>Registrar evidência literal da biblioteca</summary>
+              <div className="stack">
+                <label>Artigo<select name="document" aria-label="Artigo" defaultValue={row.review?.evidence?.document ?? ''}>
+                  <option value="">Selecione um artigo</option>
+                  {articles.map((article) => <option key={article.id} value={article.id}>{article.metadata.title || article.name}</option>)}
+                </select></label>
+                <label>Página física do artigo<input type="number" name="page" min={1} max={1500} defaultValue={row.review?.evidence?.page}/></label>
+                <label>Trecho literal<textarea name="quote" rows={2} maxLength={1800} defaultValue={row.review?.evidence?.quote}/></label>
+              </div>
+            </details>}
             <button className="secondary">Salvar revisão</button>
           </form>
         </details>
@@ -378,16 +437,31 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
     <Panel title="Nova auditoria" description="Selecione a tese e o escopo que deseja verificar.">
       {!project.consent && <p className="notice">Ative o envio de trechos nas configurações do projeto para habilitar auditorias.</p>}
       {!theses.length && <p className="notice">Importe uma tese e aguarde a extração na biblioteca.</p>}
-      <form className="stack" onSubmit={async (e) => {
+      <form className="stack" onChange={() => setScopePreview(undefined)} onSubmit={async (e) => {
         e.preventDefault()
-        const values = new FormData(e.currentTarget)
-        const body = Object.fromEntries([...values].filter(([, value]) => value !== '').map(([key, value]) =>
-          [key, ['first', 'last', 'paragraph_first', 'paragraph_last'].includes(key) ? Number(value) : value]))
+        const form = e.currentTarget
+        const preview = (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'preview'
+        const body = JSON.stringify(auditPayload(form))
+        const path = '/projects/' + project.id + '/audits'
         setBusy(true)
-        try { const run = await json<Run>('/projects/' + project.id + '/audits', token, 'POST', body); choose(run.id); await refresh() }
+        try {
+          if (preview) {
+            const response = await request(path + '/preview', token, {method: 'POST', body})
+            const plan = await response.json() as AuditPreview
+            if (JSON.stringify(auditPayload(form)) === body) setScopePreview(plan)
+          } else {
+            const attempt = submission.current?.payload === body ? submission.current : {payload: body, id: crypto.randomUUID()}
+            submission.current = attempt
+            const response = await request(path, token, {method: 'POST', body, headers: {'Idempotency-Key': attempt.id}})
+            const run = await response.json() as Run
+            submission.current = undefined
+            choose(run.id)
+            await refresh()
+          }
+        }
         catch (reason) { fail(reason) } finally { setBusy(false) }
       }}>
-        <label>Tese<select name="document" required defaultValue=""><option value="" disabled>Selecione uma tese</option>{theses.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+        <label>Tese<select name="document" aria-label="Tese" required defaultValue=""><option value="" disabled>Selecione uma tese</option>{theses.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
         <div className="columns"><label>Página inicial<input type="number" name="first" min={1} max={1500} placeholder="1"/></label>
           <label>Página final<input type="number" name="last" min={1} max={1500} placeholder="Última página"/></label></div>
         <label>Capítulo<input name="chapter" maxLength={120} placeholder="Opcional. Informe o título na tese."/></label>
@@ -395,7 +469,17 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
           <label>Parágrafo final<input type="number" name="paragraph_last" min={1} placeholder="Último parágrafo"/></label></div>
         <label>Referências adicionais<textarea name="bibliography" rows={2} placeholder="Cole a bibliografia quando ela não estiver no documento."/></label>
         <label>Contexto<textarea name="context" rows={2} maxLength={800} placeholder="Descreva o trecho quando as referências estiverem ausentes."/></label>
-        <button className="primary" disabled={busy || !project.consent || !theses.length}><ScanText size={17}/> Iniciar auditoria</button>
+        {scopePreview && <div className="stack notice" role="status">
+          <strong>{scopePreview.parts} {scopePreview.parts === 1 ? 'trecho' : 'trechos'} em {scopePreview.pages} {scopePreview.pages === 1 ? 'página' : 'páginas'} · {scopePreview.corpus_size} no corpus</strong>
+          <span>Sem reaproveitamento, a extração normalmente usa uma chamada por trecho. Julgamentos e novas tentativas podem acrescentar chamadas.</span>
+          {scopePreview.review_pages.length > 0 && <span>Páginas marcadas para revisão da extração: {scopePreview.review_pages.join(', ')}.</span>}
+          {!scopePreview.has_references && <span>Preencha as referências ou informe o contexto antes de iniciar.</span>}
+          {!scopePreview.model && <span>O servidor ainda precisa de um modelo de linguagem configurado.</span>}
+        </div>}
+        <div className="button-row">
+          <button className="primary" disabled={busy || !project.consent || !theses.length}><ScanText size={17}/> Iniciar auditoria</button>
+          <button className="secondary" value="preview" disabled={busy || !theses.length}>Prévia do escopo</button>
+        </div>
       </form>
     </Panel>
     <Panel title="Histórico de auditorias">{runs.length ? <RunList runs={runs} documents={documents} choose={choose}/> : <div className="empty"><h3>Nenhuma auditoria iniciada</h3></div>}</Panel>

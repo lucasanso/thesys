@@ -1,9 +1,13 @@
+import logging
 import os
 import re
 from hashlib import sha256
 from functools import lru_cache
 
 from .db import db, dump
+from .llm import Paused
+
+LOG = logging.getLogger(__name__)
 
 REFERENCES = re.compile(r"(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references|referências(?: bibliográficas)?|bibliografia)\s*$")
 HEADINGS = re.compile(
@@ -117,7 +121,7 @@ def semantic_ids(project, query, documents, limit):
     from qdrant_client import models
     client = vector_client()
     if not client.collection_exists(COLLECTION):
-        return []
+        raise RuntimeError("Índice vetorial indisponível.")
     encoder = embedding()
     vectors = encoder.embed("query: " + query) if EMBEDDING == "intfloat/multilingual-e5-small" else encoder.query_embed(query)
     vector = next(iter(vectors)).tolist()
@@ -134,11 +138,18 @@ def reranker():
     return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
 
 
-def retrieve(project, query, documents, candidate_limit=20, limit=7):
+def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False):
     terms = tokenize(query)[:40]
     if not terms or not documents:
         return []
     expression = " OR ".join(f'"{term}"' for term in terms)
+    try:
+        semantic = semantic_ids(project, query, documents, candidate_limit)
+    except Exception as error:
+        LOG.warning("Semantic retrieval failed project=%s type=%s", project, type(error).__name__)
+        if not allow_lexical_fallback:
+            raise Paused("Busca vetorial indisponível. O progresso foi preservado.") from None
+        semantic = []
     with db() as conn:
         lexical = conn.execute("""
             SELECT lexical.id FROM lexical JOIN chunks c ON c.id=lexical.id
@@ -146,7 +157,7 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7):
             ORDER BY bm25(lexical) LIMIT ?
         """, (expression, project, dump(documents), candidate_limit)).fetchall()
         ranked = {}
-        for ids in ([row[0] for row in lexical], semantic_ids(project, query, documents, candidate_limit)):
+        for ids in ([row[0] for row in lexical], semantic):
             for index, item in enumerate(ids):
                 ranked[item] = ranked.get(item, 0) + 1 / (60 + index)
         ids = sorted(ranked, key=ranked.get, reverse=True)[:candidate_limit]
@@ -159,6 +170,11 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7):
     by_id = {row["id"]: dict(row) for row in rows}
     ordered = [by_id[item] for item in ids if item in by_id]
     if ordered and os.environ.get("RERANKER_MODEL"):
-        scores = reranker().rerank(query, [row["text"] for row in ordered], batch_size=4)
-        ordered = [row for _, row in sorted(zip(scores, ordered), key=lambda pair: pair[0], reverse=True)]
+        try:
+            scores = reranker().rerank(query, [row["text"] for row in ordered], batch_size=4)
+            ordered = [row for _, row in sorted(zip(scores, ordered), key=lambda pair: pair[0], reverse=True)]
+        except Exception as error:
+            LOG.warning("Reranking failed project=%s type=%s", project, type(error).__name__)
+            if not allow_lexical_fallback:
+                raise Paused("O reranqueamento local está indisponível. O progresso foi preservado.") from None
     return ordered[:limit]

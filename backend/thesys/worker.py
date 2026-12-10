@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .audit import audit_claim, draft_claims, split_thesis
 from .db import DATA, db, dump, identifier, initialize, original
-from .llm import PROMPT_VERSION, Paused, model
+from .llm import PROMPT_VERSION, Paused, digest, inference_identity, model
 from .retrieval import chunks, clear_vectors, index_vectors
 from .structure import enrich
 
@@ -64,37 +64,77 @@ def ingest(doc):
                      (dump(extracted["metadata"]), doc_id))
 
 
+def running(conn, run_id):
+    return conn.execute("SELECT 1 FROM audits WHERE id=? AND status='running'", (run_id,)).fetchone()
+
+
 def audit(run):
-    if run["prompt"] != PROMPT_VERSION or run["model"] != model():
+    run_id = run["id"]
+    if run["prompt"] != PROMPT_VERSION or (run["model"] and run["model"] != model()):
         raise Paused("A configuração do modelo ou do prompt mudou. Use a configuração original ou crie nova auditoria.")
+    if not model():
+        raise Paused("Configure um modelo de linguagem no servidor para executar esta auditoria.")
     for field in ("scope", "corpus"):
         run[field] = json.loads(run[field])
+    run["model"] = model()
+    # Older runs predate stored scope plans. Reconstruct only once using their original scope rules.
     with db() as conn:
-        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],)).fetchall()
-    parts, detected = split_thesis(pages, run["scope"])
-    run["bibliography"] = "\n".join([run["bibliography"], detected]).strip()
-    if not parts:
-        raise Paused("Nenhum trecho extraível encontrado no escopo. Confira o capítulo, páginas ou OCR.")
-    with db() as conn:
-        conn.execute("UPDATE audits SET total=? WHERE id=?", (len(parts), run["id"]))
-    for index in range(run["next_part"], len(parts)):
+        conn.execute("BEGIN IMMEDIATE")
+        if not running(conn, run_id):
+            return
+        if not conn.execute("SELECT consent FROM projects WHERE id=?", (run["project"],)).fetchone()[0]:
+            raise Paused("Autorize o uso do modelo nas configurações do projeto para retomar.")
+        if os.environ.get("LLM_BASE_URL"):
+            configured = digest(inference_identity())
+            bound = conn.execute("SELECT fingerprint FROM audit_inference WHERE audit=?", (run_id,)).fetchone()
+            if bound and bound[0] != configured:
+                raise Paused("A configuração de inferência mudou. Use a configuração original ou crie nova auditoria.")
+            conn.execute("INSERT OR IGNORE INTO audit_inference VALUES (?,?)", (run_id, configured))
+        parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
+        if not parts:
+            pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],)).fetchall()
+            legacy, detected = split_thesis(pages, run["scope"], legacy=True)
+            if not legacy:
+                raise Paused("Nenhum trecho extraível encontrado no escopo. Confira o capítulo, páginas ou OCR.")
+            run["bibliography"] = "\n".join(filter(None, (run["bibliography"], detected))).strip()
+            conn.executemany("INSERT INTO audit_parts(audit,part,payload) VALUES (?,?,?)",
+                             [(run_id, index, dump(part)) for index, part in enumerate(legacy)])
+            conn.execute("UPDATE audits SET bibliography=?,total=? WHERE id=?",
+                         (run["bibliography"], len(legacy), run_id))
+            parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
+        conn.execute("UPDATE audits SET model=? WHERE id=?", (run["model"], run_id))
+    for entry in parts[run["next_part"]:]:
+        index = entry["part"]
         with db() as conn:
-            state = conn.execute("SELECT status FROM audits WHERE id=?", (run["id"],)).fetchone()
-            if not state or state[0] != "running":
+            if not running(conn, run_id):
                 return
-        part = parts[index]
-        results = [audit_claim(run, claim) for claim in draft_claims(run, part)]
+            saved = {row[0] for row in conn.execute("SELECT claim_id FROM results WHERE audit=? AND part=?",
+                                                     (run_id, index))}
+        if entry["drafts"] is not None:
+            drafts = json.loads(entry["drafts"])
+        else:
+            drafts = draft_claims(run, json.loads(entry["payload"]))
+            with db() as conn:
+                conn.execute("""UPDATE audit_parts SET drafts=? WHERE audit=? AND part=?
+                                AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
+                             (dump(drafts), run_id, index, run_id))
+        for claim in drafts:
+            if claim["claim_id"] in saved:
+                continue
+            with db() as conn:
+                if not running(conn, run_id):
+                    return
+            result = audit_claim(run, claim)
+            with db() as conn:
+                conn.execute("""INSERT OR IGNORE INTO results(audit,claim_id,part,payload)
+                                SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
+                             (run_id, result["claim_id"], index, dump(result), run_id))
         with db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            state = conn.execute("SELECT status FROM audits WHERE id=?", (run["id"],)).fetchone()
-            if not state or state[0] != "running":
-                return
-            conn.executemany("INSERT OR IGNORE INTO results(audit,claim_id,part,payload) VALUES (?,?,?,?)",
-                             [(run["id"], result["claim_id"], index, dump(result)) for result in results])
-            conn.execute("UPDATE audits SET next_part=?,updated=CURRENT_TIMESTAMP WHERE id=?", (index + 1, run["id"]))
+            conn.execute("""UPDATE audits SET next_part=?,updated=CURRENT_TIMESTAMP
+                            WHERE id=? AND status='running'""", (index + 1, run_id))
     with db() as conn:
         conn.execute("UPDATE audits SET status='completed',updated=CURRENT_TIMESTAMP WHERE id=? AND status='running'",
-                     (run["id"],))
+                     (run_id,))
 
 
 def process_once():

@@ -10,16 +10,19 @@ export type Run = {
   id: string; status: string; scope: {first: number; last: number; chapter: string; paragraph_first: number; paragraph_last: number}
   document: string; next_part: number; total: number; error?: string; created: string; model: string; corpus_size: number
 }
+export type AuditPreview = {
+  parts: number; pages: number; review_pages: number[]; corpus_size: number; has_references: boolean; model: string
+}
 export type Finding = {
   claim_id: string; claim: string; quote: string; verdict: Verdict; rationale: string; location: {page: number; document: string}
   issue_types: string[]; recommendation: string; evidence: Source[]; citation: string; complementary: Source[]
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]
-  review?: {verdict: Verdict; note: string}; missing_information: string[]
+  review?: {verdict: Verdict; note: string; evidence?: Source | null}; missing_information: string[]
 }
 export type Report = Run & {
   metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
-  usage: {input: number; output: number; cost_usd: number}
+  usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}
 }
 export type Answer = {text: string; evidence: Source[]}
 export type Conversation = {question: string; response: Answer}
@@ -35,7 +38,9 @@ export async function request(path: string, token: string, init?: RequestInit) {
   const response = await fetch('/api' + path, {...init, headers})
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
-    throw new Error(typeof data.detail === 'string' ? data.detail : 'Não foi possível concluir a operação.')
+    const validation = Array.isArray(data.detail) ? data.detail
+      .map((item: {msg?: string}) => item.msg?.replace(/^Value error, /, '')).filter(Boolean).join(' ') : ''
+    throw new Error(typeof data.detail === 'string' ? data.detail : validation || 'Não foi possível concluir a operação.')
   }
   return response
 }

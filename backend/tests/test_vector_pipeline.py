@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from thesys import db, retrieval
 from thesys.api import app
+from thesys.reindex import rebuild
 from thesys.worker import process_once
 
 THESYS_TEST_QDRANT_URL = os.environ.get("THESYS_TEST_QDRANT_URL")
@@ -38,6 +39,12 @@ def test_pdf_to_semantic_chat(tmp_path, monkeypatch):
             assert client.get(path + "/documents").json()[0]["status"] == "ready"
             collection = retrieval.vector_client().get_collection(retrieval.COLLECTION)
             assert collection.config.params.vectors.size == 1024
+            before = retrieval.semantic_ids(project, query, [document], 10)
+            assert before
+            retrieval.clear_vectors(project)
+            assert retrieval.semantic_ids(project, query, [document], 10) == []
+            assert rebuild(project) == (1, 1)
+            assert retrieval.semantic_ids(project, query, [document], 10) == before
             expression = " OR ".join(f'"{term}"' for term in retrieval.tokenize(query))
             with db.db() as conn:
                 matches = conn.execute("SELECT count(*) FROM lexical WHERE lexical MATCH ? AND project=?",

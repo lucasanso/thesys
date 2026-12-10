@@ -53,6 +53,9 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         if "thesis_excerpt" in payload:
             result = {"claims": [{"quote": CLAIM, "claim": "O grupo treinado apresentou ganho de 12%.",
                                   "citation": "(Silva, 2023)"}]}
+        elif "excerpts" in payload:
+            result = {"text": "A fonte registra ganho de 12%.",
+                      "evidence": [{"chunk_id": payload["excerpts"][0]["chunk_id"], "quote": ARTICLE}]}
         else:
             rows = payload["cited_evidence"]
             quote = "Trecho inventado que não existe." if len(calls) == 2 else ARTICLE
@@ -94,9 +97,16 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         thesis = client.post(path + "/text", headers=ALICE, json={"name": "Tese", "text": text}).json()["id"]
         assert process_once()
         scope = {"document": thesis}
+        preview = client.post(path + "/audits/preview", headers=ALICE, json=scope)
+        assert preview.json()["parts"] == preview.json()["pages"] == 1
+        assert preview.json()["has_references"] and not preview.json()["consent"]
+        assert client.post(path + "/audits/preview", headers=BOB, json=scope).status_code == 404
         assert client.post(path + "/audits", headers=ALICE, json=scope).status_code == 409
         assert client.patch(path, headers=ALICE, json={"consent": True}).status_code == 200
-        audit = client.post(path + "/audits", headers=ALICE, json=scope).json()["id"]
+        key = {**ALICE, "Idempotency-Key": "premiere-audit"}
+        audit = client.post(path + "/audits", headers=key, json=scope).json()["id"]
+        assert client.post(path + "/audits", headers=key, json=scope).json()["id"] == audit
+        assert client.post(path + "/audits", headers=key, json={**scope, "context": "other"}).status_code == 409
         run = f"/audits/{audit}"
         assert client.get(run + "/results", headers=BOB).status_code == 404
         assert client.post(run + "/cancel", headers=ALICE).json()["status"] == "cancelled"
@@ -116,14 +126,31 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         assert finding["evidence"][0]["quote"] == ARTICLE
         assert finding["evidence"][0]["page"] == 1
         assert len(calls) == 3
+        repeat = client.post(path + "/audits", headers=ALICE, json=scope).json()["id"]
+        assert process_once()
+        reused = client.get("/audits/" + repeat + "/results", headers=ALICE).json()
+        assert reused["usage"]["calls"] == 0 and reused["results"] == report["results"]
+        assert len(calls) == 3
         assert client.get(run + "/export/csv", headers=ALICE).text.startswith("claim,citation,")
         assert client.get(run + "/export/json", headers=BOB).status_code == 404
         assert client.put(run + "/results/" + finding["claim_id"] + "/review", headers=ALICE,
                           json={"note": "Página conferida", "verdict": "sustentada"}).status_code == 200
+        review_url = run + "/results/" + finding["claim_id"] + "/review"
+        reviewed = {"note": "Trecho conferido", "verdict": "sustentada",
+                    "evidence": {"document": article, "page": 1, "quote": ARTICLE}}
+        assert client.put(review_url, headers=BOB, json=reviewed).status_code == 404
+        assert client.put(review_url, headers=ALICE,
+                          json={**reviewed, "evidence": {**reviewed["evidence"], "page": 2}}).status_code == 422
+        assert client.put(review_url, headers=ALICE, json=reviewed).json()["evidence"]["quote"] == ARTICLE
+        question = {"question": "grupo treinado"}
+        first_chat = client.post(path + "/chat", headers=ALICE, json=question).text
+        second_chat = client.post(path + "/chat", headers=ALICE, json=question).text
+        assert "A fonte registra ganho de 12%" in first_chat and first_chat == second_chat
+        assert len(calls) == 4
         assert client.patch(path, headers=ALICE, json={"consent": False}).status_code == 200
-        answer = client.post(path + "/chat", headers=ALICE, json={"question": "grupo treinado"}).text
+        answer = client.post(path + "/chat", headers=ALICE, json=question).text
         assert re.search(r'"type":"answer"', answer) and article in answer
-        assert len(calls) == 3
+        assert len(calls) == 4
         assert client.get(path + "/chat", headers=BOB).status_code == 404
         assert client.delete(path, headers=ALICE).status_code == 204
         assert client.get(run, headers=ALICE).status_code == 404

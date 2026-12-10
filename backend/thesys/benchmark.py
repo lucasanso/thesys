@@ -52,9 +52,14 @@ def aggregate(items):
 
 def run_benchmark(project, annotation):
     with db() as conn:
-        document_ids = {row[0] for row in conn.execute(
-            "SELECT id FROM documents WHERE project=? AND kind='article' AND status='ready'", (project,)
-        )}
+        run = conn.execute("SELECT corpus,status FROM audits WHERE id=? AND project=?",
+                           (annotation["audit"], project)).fetchone()
+        if not run or run["status"] != "completed":
+            raise ValueError("Selecione uma auditoria concluída deste projeto.")
+        document_ids = {item["id"] for item in json.loads(run["corpus"])}
+        existing_pages = {(row[0], row[1]) for row in conn.execute("""
+            SELECT p.document,p.number FROM pages p JOIN documents d ON d.id=p.document WHERE d.project=?
+        """, (project,))}
         predictions = {row[0]: json.loads(row[1])["verdict"] for row in conn.execute("""
             SELECT r.claim_id,r.payload FROM results r JOIN audits a ON a.id=r.audit
             WHERE a.id=? AND a.project=?
@@ -67,6 +72,8 @@ def run_benchmark(project, annotation):
         expected = {(page["document"], page["page"]) for page in item["evidence"]}
         if set(docs) - document_ids or any(doc not in docs for doc, _ in expected):
             raise ValueError("A anotação referencia documento fora do corpus citado ou do projeto.")
+        if expected - existing_pages:
+            raise ValueError("A anotação contém uma página inexistente.")
         candidates = retrieve(project, item["claim"], docs, candidate_limit=20, limit=20) if expected else []
         locations = {(row["document"], row["page"]) for row in candidates}
         cases.append({**item, "recall": len(locations & expected) / len(expected) if expected else None,

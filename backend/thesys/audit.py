@@ -1,11 +1,10 @@
-import json
 import re
 import unicodedata
 
 from pydantic import BaseModel, ValidationError
 
 from .db import db, dump
-from .llm import BOOLEAN, STRING, Paused, array, call, digest, model, object_schema
+from .llm import BOOLEAN, STRING, Paused, array, cached_response, call, digest, object_schema, save_response
 from .retrieval import REFERENCES, retrieve, tokenize
 
 CLASSES = ("sustentada", "parcial", "contraditória", "não sustentada", "indeterminada")
@@ -56,8 +55,11 @@ def metrics(results):
             "coverage": 100 * verified / total if total else None, "verified": verified, "total": total}
 
 
-def split_thesis(pages, scope):
-    started = not scope.get("chapter")
+def split_thesis(pages, scope, *, legacy=False):
+    chapter = (scope.get("chapter") or "").strip()
+    started = not chapter
+    ended = False
+    chapter_number = ()
     done = False
     bibliography = []
     parts = []
@@ -72,17 +74,23 @@ def split_thesis(pages, scope):
             bibliography.append(text[heading.end():])
             done = True
             text = text[:heading.start()]
-        if not (scope.get("first", 1) <= page["number"] <= scope.get("last", 1500)):
+        in_range = scope.get("first", 1) <= page["number"] <= scope.get("last", 1500)
+        if (legacy and not in_range) or ended:
             continue
         for match in re.finditer(r"\S[^\n]*(?:\n(?![^\S\n]*\n)[^\n]+)*", text):
             paragraph = match[0]
             first_line = paragraph.splitlines()[0].strip()
-            chapter = scope.get("chapter")
-            if chapter and normalize(chapter.strip()) in normalize(first_line):
+            if chapter and (normalize(chapter) in normalize(first_line) if legacy
+                            else chapter_matches(first_line, chapter)):
                 started = True
-            elif chapter and started and re.match(r"(?i)^\s*(?:capítulo\s+|chapter\s+|\d+\s+[A-Z])", first_line):
+                chapter_number = heading_number(first_line)
+            elif chapter and started and (re.match(r"(?i)^\s*(?:capítulo\s+|chapter\s+|\d+\s+[A-Z])", first_line)
+                                          if legacy else closes_chapter(first_line, chapter_number)):
+                if not legacy:
+                    ended = True
+                    break
                 started = False
-            if not started:
+            if not started or not in_range:
                 continue
             selected_paragraphs += 1
             if not scope.get("paragraph_first", 1) <= selected_paragraphs <= scope.get("paragraph_last", 50000):
@@ -100,12 +108,46 @@ def split_thesis(pages, scope):
     return parts, "\n".join(bibliography)
 
 
+def chapter_matches(line, title):
+    prefix = r"^(?:(?:capitulo|chapter)\s+)?\d+(?:[.\-–—:]\d+)*[.\s:\-–—]+"
+    normalized_line, normalized_title = normalize(line), normalize(title)
+    return (normalized_line == normalized_title
+            or re.sub(prefix, "", normalized_line) == re.sub(prefix, "", normalized_title))
+
+
+def heading_number(line):
+    match = re.match(r"^(?:(?:capitulo|chapter)\s+)?(\d+(?:\.\d+)*)[.\s:\-–—]+\s*[a-z]", normalize(line))
+    return tuple(map(int, match[1].split("."))) if match else ()
+
+
+def closes_chapter(line, selected):
+    if re.match(r"^(?:capitulo|chapter)\s+", normalize(line)):
+        return True
+    number = heading_number(line)
+    return bool(number) and (len(number) == 1 or bool(selected) and len(number) <= len(selected)) and number != selected
+
+
+def citation_indices(citation):
+    if not re.fullmatch(r"\s*\[[\d,;\s\-–]+\]\s*", citation):
+        return set()
+    indices = set()
+    for item in re.split(r"[,;]", citation.strip()[1:-1]):
+        bounds = re.fullmatch(r"\s*(\d{1,5})(?:\s*[-–]\s*(\d{1,5}))?\s*", item)
+        if not bounds:
+            return set()
+        first, last = int(bounds[1]), int(bounds[2] or bounds[1])
+        if not first <= last <= first + 30:
+            return set()
+        indices.update(str(number) for number in range(first, last + 1))
+    return indices
+
+
 def references(citation, bibliography):
     doi = DOI.search(citation)
     if doi:
         return [doi[0]]
     numbered = list(NUMBERED.finditer(bibliography))
-    indices = re.findall(r"\d+", citation) if re.fullmatch(r"\s*\[[\d,;\s]+\]\s*", citation) else []
+    indices = citation_indices(citation)
     if indices:
         return [bibliography[match.end():numbered[i + 1].start() if i + 1 < len(numbered) else len(bibliography)]
                 for i, match in enumerate(numbered) if (match[1] or match[2]) in indices]
@@ -169,12 +211,14 @@ def indeterminate(claim, reason):
 def draft_claims(run, part):
     if not part["text"].strip():
         return []
+    payload = {"thesis_excerpt": part["text"], "context": run["scope"].get("context", "")}
+    cache_key, cached = cached_response(run["project"], "claims", run["prompt"], payload)
     for _ in range(2):
-        raw = call(run["project"], run["id"], "claims",
+        raw = cached if cached is not None else call(run["project"], run["id"], "claims",
                    "Extraia apenas afirmações factuais atômicas verificáveis. Retorne quote literal, claim sem adicionar "
                    "fatos e citation literal presente no trecho, ou vazio. Separe resultados de terceiros de hipóteses "
                    "próprias e não audite hipóteses como resultados. Inclua o trecho literal suficiente para localizar "
-                   "a afirmação.", {"thesis_excerpt": part["text"], "context": run["scope"].get("context", "")}, EXTRACT)
+                   "a afirmação.", payload, EXTRACT)
         try:
             drafts = Drafts.model_validate(raw).claims
         except ValidationError:
@@ -190,6 +234,8 @@ def draft_claims(run, part):
                            "location": {"document": run["document"], "page": part["page"], "start": start,
                                         "end": start + len(draft.quote)}, "extraction_review": bool(part["review"])}
         else:
+            if cached is None:
+                save_response(run["project"], cache_key, {"claims": [draft.model_dump() for draft in drafts]})
             return list(claims.values())
     raise Paused("A extração de afirmações retornou localizações inválidas. Revise o trecho e retome a auditoria.")
 
@@ -200,12 +246,10 @@ def judge(run, claim, rows, expanded):
         {"chunk_id": str(index), "section": row["section"], "text": row["text"]}
         for index, row in enumerate(rows, 1)
     ], "expanded": expanded}
-    cache_key = digest([run["project"], claim["claim"], claim["citation"], run["corpus"], run["model"],
-                        run["prompt"], references, payload])
-    with db() as conn:
-        cached = conn.execute("SELECT payload FROM cache WHERE key=? AND project=?", (cache_key, run["project"])).fetchone()
-    if cached:
-        return json.loads(cached[0])
+    cache_key, cached = cached_response(run["project"], "judgment", run["prompt"],
+                                       [claim["citation"], run["corpus"], references, payload])
+    if cached is not None:
+        return cached
 
     schema = object_schema(
         verdict={"type": "string", "enum": list(CLASSES)}, issue_types=array(STRING), rationale=STRING,
@@ -234,8 +278,7 @@ def judge(run, claim, rows, expanded):
                 and (evidence or result.verdict == "indeterminada")):
             answer = result.model_dump()
             answer["evidence"] = evidence
-            with db() as conn:
-                conn.execute("INSERT OR IGNORE INTO cache VALUES (?,?,?)", (cache_key, run["project"], dump(answer)))
+            save_response(run["project"], cache_key, answer)
             return answer
     return None
 
