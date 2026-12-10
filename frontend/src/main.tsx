@@ -15,6 +15,7 @@ import { RevisionComparison } from './RevisionComparison'
 import { DoiCheck } from './DoiCheck'
 import { ChatSourceList, ChatSources, chatTextLimit } from './ChatSources'
 import { Tutorial } from './Tutorial'
+import { AnalysisLegend, VerdictBadge, plagiarismRisk, quotedOverlap } from './AnalysisLegend'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -58,8 +59,9 @@ function LiteralRisk({overlap, open, showThesis}: {
   overlap: LiteralOverlap; open: (source: Source) => void; showThesis?: (finding: ThesisLocation) => void
 }) {
   const location = overlap.location
-  return <div className="literal-risk">
-    <strong>{overlap.quoted ? 'Coincidência literal entre aspas' : 'Risco de plágio'}</strong>
+  const label = overlap.quoted ? quotedOverlap : plagiarismRisk
+  return <div className="literal-risk" data-analysis={label}>
+    <strong>{label}</strong>
     <p>{overlap.words} palavras consecutivas coincidem com um artigo da biblioteca. Confira a atribuição no original.</p>
     <blockquote>{overlap.source.quote}</blockquote>
     <SourceLink source={overlap.source} open={open}/>
@@ -239,6 +241,7 @@ function App() {
               onClick={() => navigate(key)}><Icon size={17}/><span>{label}</span></button>)}
         </details>
       </nav>
+      <AnalysisLegend/>
       <div className="sidebar-bottom">
         <button className={tab === 'settings' ? 'nav-active' : ''} aria-current={tab === 'settings' ? 'page' : undefined}
           onClick={() => navigate('settings')}><Settings2 size={17}/> Configurações</button>
@@ -499,12 +502,12 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
     </Panel>}
     <Panel title="Afirmações" action={<select aria-label="Filtrar por classe" value={filter} onChange={(e) => setFilter(e.target.value as Verdict | '')}>
       <option value="">Todas as classes</option>{classes.map((value) => <option key={value}>{value}</option>)}</select>}>
-      <div className="distribution">{classes.map((value) => <button className={filter === value ? 'selected' : ''} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
+      <div className="distribution">{classes.map((value) => <button data-analysis={value} aria-pressed={filter === value} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
         {value} <strong>{report.metrics.counts[value]}</strong></button>)}</div>
       <label className="toggle"><input type="checkbox" checked={pendingOnly} onChange={(event) => setPendingOnly(event.target.checked)}/> Somente pendências de revisão</label>
       {!visibleFindings.length && <div className="empty"><h3>Nenhuma afirmação neste filtro</h3></div>}
-      <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id}>
-        <div className="finding-head"><span className="verdict">{row.verdict}</span><small>{row.assessment} · gravidade {row.severity}</small></div>
+      <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
+        <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
         <h3>{row.claim}</h3><p><strong>Justificativa</strong> {row.rationale}</p>
         {row.confidence && <ConfidenceNote confidence={row.confidence}/>}
         <button className="text-button" onClick={() => showThesis(row)}>Trecho da tese · p. {row.location.page}<ArrowUpRight size={14}/></button>
@@ -517,7 +520,7 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
         {row.issue_types.length > 0 && <p><strong>Ocorrências</strong> {row.issue_types.join(', ')}</p>}
         {!!row.numbers_to_review?.length && <p><strong>Números a conferir</strong> {row.numbers_to_review.join(', ')}</p>}
         {row.complementary.length > 0 && <div className="support"><strong>Leituras complementares</strong>{row.complementary.map((item) => <SourceLink key={item.document} source={item} open={open}/>)}</div>}
-        <details><summary>{row.review ? 'Revisado · ' + row.review.verdict : 'Registrar revisão humana'}</summary>
+        <details><summary>{row.review ? <>Revisado · <VerdictBadge verdict={row.review.verdict}/></> : 'Registrar revisão humana'}</summary>
           <form className="stack" onSubmit={async (event) => {
             event.preventDefault(); const data = new FormData(event.currentTarget)
             const document = data.get('document')
@@ -626,8 +629,8 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
 function ChatTurns({items, open}: {items: Conversation[]; open: (source: Source) => void}) {
   return items.map((item, i) => <div className="turn" key={i}>
     <div className="question">{item.question}</div>
-    <div className="answer">
-      {item.response.analysis && <span className="verdict">{item.response.analysis.verdict}</span>}
+    <div className="answer" data-analysis={item.response.analysis?.verdict}>
+      {item.response.analysis && <VerdictBadge verdict={item.response.analysis.verdict}/>}
       <p>{item.response.analysis && <><strong>Justificativa</strong>{' '}</>}{item.response.text}</p>
       {item.response.analysis && <ConfidenceNote confidence={item.response.analysis.confidence}/>}
       {item.response.analysis?.literal_overlap && <LiteralRisk overlap={item.response.analysis.literal_overlap} open={open}/>}
@@ -837,6 +840,9 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
           <button type="button" aria-pressed={mode === 'question'} onClick={() => setMode('question')}>Perguntar</button>
           <button type="button" aria-pressed={mode === 'analysis'} onClick={() => setMode('analysis')}>Analisar afirmação</button>
         </div>
+        {mode === 'analysis' && <p className="analysis-mode-help" id="analysis-mode-help">
+          Envie uma frase verificável. A resposta traz classificação, justificativa e confiança estimada a partir das fontes.
+        </p>}
         {sendError && <p className="notice error" role="alert">{sendError}</p>}
         {pasteNotice && <p className="notice" role="status">{pasteNotice}</p>}
         {pendingSources && <p className="chat-status" role="status">Aguardando a indexação das fontes.</p>}
@@ -866,7 +872,8 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
               }} open={open}/>}
           </div>
           <form className="composer-message" onSubmit={submit}>
-            <textarea ref={composerInput} aria-label="Pergunta" enterKeyHint="send" value={question}
+            <textarea ref={composerInput} aria-label="Pergunta" aria-describedby={mode === 'analysis' ? 'analysis-mode-help' : undefined}
+              enterKeyHint="send" value={question}
               onChange={(event) => { setQuestion(event.target.value); setPasteNotice('') }} maxLength={chatTextLimit}
               placeholder={mode === 'analysis' ? 'Escreva a afirmação que deseja verificar…' : 'Escreva uma pergunta…'} rows={2}
               onPaste={(event) => {

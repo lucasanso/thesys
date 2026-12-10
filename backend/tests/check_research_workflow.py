@@ -110,9 +110,21 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(page.get_by_text("Trecho adicionado à fila.", exact=True)).to_be_visible()
         page.get_by_role("button", name="Tutorial", exact=True).click()
         expect(page.get_by_role("heading", name="Tutorial", exact=True)).to_be_visible()
-        expect(page.get_by_text("Risco de plágio", exact=True)).to_be_visible()
+        expect(page.get_by_role("main").get_by_text("Risco de plágio", exact=True)).to_be_visible()
+        legend = page.locator(".sidebar .analysis-legend")
+        expect(legend.locator("dt")).to_have_text([
+            "sustentada", "parcial", "contraditória", "não sustentada", "indeterminada",
+            "Risco de plágio", "Coincidência literal entre aspas",
+        ])
+        expect(legend.get_by_text("As fontes confirmam a afirmação.", exact=True)).to_be_visible()
         page.get_by_role("button", name="Chat", exact=True).click()
         question_field = page.get_by_role("textbox", name="Pergunta", exact=True)
+        page.get_by_role("button", name="Analisar afirmação", exact=True).click()
+        expect(question_field).to_have_accessible_description(
+            "Envie uma frase verificável. A resposta traz classificação, justificativa e confiança estimada a partir das fontes."
+        )
+        expect(page.locator(".question")).to_have_count(0)
+        page.get_by_role("button", name="Perguntar", exact=True).click()
         sources = page.get_by_role("button", name="Fontes", exact=True)
         source_field = page.get_by_role("textbox", name="Texto como fonte", exact=True)
         expect(sources).to_have_attribute("aria-expanded", "false")
