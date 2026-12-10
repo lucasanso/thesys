@@ -12,6 +12,10 @@ export type Run = {
 }
 export type AuditPreview = {
   parts: number; pages: number; review_pages: number[]; corpus_size: number; has_references: boolean; model: string
+  citation_check: {
+    counts: {located: number; missing: number; ambiguous: number}; truncated: boolean
+    pending: {citation: string; pages: number[]; status: 'missing' | 'ambiguous'}[]
+  }
 }
 export type Finding = {
   claim_id: string; claim: string; quote: string; verdict: Verdict; rationale: string; location: {page: number; document: string}

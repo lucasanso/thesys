@@ -1,0 +1,139 @@
+"""Exercise the local researcher UI with synthetic documents and an optional public DOI."""
+import argparse
+import json
+import os
+import secrets
+from pathlib import Path
+
+import pymupdf
+from playwright.sync_api import expect, sync_playwright
+
+INTRODUCTION = "Os instrumentos desta tese foram calibrados durante o estudo piloto."
+RESULT = "No piloto, o grupo obteve ganho de {percent}% na métrica principal (Silva, 2026)."
+STYLE_SAMPLE = " ".join([
+    "Nesse sentido, o protocolo estabeleceu critérios de coleta e manteve as mesmas etapas durante todo o ensaio experimental."
+] * 8)
+
+
+def make_pdf(path, pages):
+    with pymupdf.open() as pdf:
+        for content in pages:
+            pdf.new_page().insert_text((48, 72), content)
+        pdf.save(path)
+
+
+def upload(page, kind, paths, expected_pdf_buttons):
+    page.get_by_label("Tipo de documento").select_option(kind)
+    page.get_by_label("Arquivos PDF", exact=True).set_input_files(paths)
+    page.get_by_role("button", name="Importar PDFs", exact=True).click()
+    expect(page.get_by_role("button", name="Abrir PDF", exact=False)).to_have_count(expected_pdf_buttons, timeout=90_000)
+
+
+def check(url, token, folder, chromium, verify_crossref):
+    before, after, article = (folder / name for name in ("tese-v1.pdf", "tese-v2.pdf", "artigo-doi.pdf"))
+    make_pdf(before, [INTRODUCTION, RESULT.format(percent=12)])
+    make_pdf(after, [INTRODUCTION, RESULT.format(percent=18)])
+    make_pdf(article, ["Measured measurement — artigo bibliográfico público. 10.1038/nphys1170"])
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=chromium)
+        page = browser.new_page(viewport={"width": 1280, "height": 850}, accept_downloads=True)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(url)
+        page.get_by_label("Token de acesso").fill(token)
+        page.get_by_role("button", name="Entrar", exact=True).click()
+        page.get_by_role("button", name="Novo projeto", exact=True).click()
+        title = "Pesquisa local " + secrets.token_hex(4)
+        page.get_by_label("Nome do projeto").fill(title)
+        page.get_by_role("button", name="Criar projeto", exact=True).first.click()
+        expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
+
+        page.get_by_role("button", name="Importar documentos", exact=True).click()
+        upload(page, "thesis", [before, after], 2)
+        page.get_by_role("button", name="Comparar versões", exact=True).click()
+        page.get_by_role("combobox", name="Versão original", exact=True).select_option(label=before.name)
+        page.get_by_role("combobox", name="Versão revisada", exact=True).select_option(label=after.name)
+        page.get_by_role("button", name="Comparar documentos", exact=True).click()
+        result = page.get_by_role("region", name="Resultado da comparação")
+        expect(result.locator("del")).to_have_text("12")
+        expect(result.locator("ins")).to_have_text("18")
+        page.screenshot(path=str(folder / "comparacao-desktop.png"))
+        with page.expect_download() as download:
+            result.get_by_role("button", name="Exportar JSON", exact=True).click()
+        export_path = folder / "comparacao.json"
+        download.value.save_as(export_path)
+        comparison = json.loads(export_path.read_text())
+        assert comparison["data"]["counts"]["modified"] == 1
+        result.get_by_role("button", name="Revisada · p. 2").click()
+        expect(page.get_by_role("dialog", name="Visualizador de evidência").get_by_label("Página 2 do PDF")).to_be_visible()
+        page.keyboard.press("Escape")
+        page.get_by_role("combobox", name="Tipo de alteração").select_option("added")
+        expect(page.get_by_text("Nenhum parágrafo neste filtro.")).to_be_visible()
+
+        page.get_by_role("button", name="Biblioteca", exact=True).click()
+        page.get_by_role("button", name="Colar texto da tese", exact=True).click()
+        page.get_by_label("Título", exact=True).fill("Versão colada")
+        page.get_by_label("Texto", exact=True).fill(STYLE_SAMPLE)
+        page.get_by_role("button", name="Adicionar à biblioteca").click()
+        expect(page.get_by_text("Trecho adicionado à fila.", exact=True)).to_be_visible()
+        if verify_crossref:
+            page.get_by_role("button", name="Arquivos PDF", exact=True).click()
+            upload(page, "article", [article], 3)
+            page.get_by_role("combobox", name="Filtrar por tipo").select_option("article")
+            expect(page.get_by_text(before.name, exact=True)).to_have_count(0)
+            page.get_by_role("textbox", name="Pesquisar documentos").fill("publico")
+            expect(page.get_by_text("Consultar DOI no Crossref", exact=True)).to_be_visible()
+            page.get_by_role("textbox", name="Pesquisar documentos").clear()
+            page.get_by_text("Consultar DOI no Crossref", exact=True).click()
+            assert page.get_by_text("Markus Aspelmeyer", exact=False).count() == 0
+            page.get_by_role("button", name="Consultar registro", exact=True).click()
+            expect(page.get_by_text("Markus Aspelmeyer", exact=False)).to_be_visible()
+            page.get_by_role("button", name="Chat", exact=True).click()
+            question = "Qual artigo menciona Measured measurement e o DOI 10.1038/nphys1170?"
+            page.get_by_role("textbox", name="Pergunta", exact=True).fill(question)
+            page.get_by_role("button", name="Enviar", exact=True).click()
+            expect(page.get_by_text("Encontrei trechos para conferência.", exact=False)).to_be_visible(timeout=30_000)
+            page.get_by_role("button", name="artigo-doi.pdf · p. 1", exact=True).click()
+            expect(page.get_by_role("dialog", name="Visualizador de evidência").get_by_label("Página 1 do PDF")).to_be_visible()
+            page.keyboard.press("Escape")
+
+        page.locator(".nav-tools summary").click()
+        page.get_by_role("button", name="Análise de estilo", exact=True).click()
+        page.get_by_label("Trecho para análise").fill(STYLE_SAMPLE)
+        page.get_by_role("button", name="Analisar estilo", exact=True).click()
+        expect(page.get_by_text("Índice estilístico", exact=False)).to_be_visible()
+        page.get_by_role("button", name="Auditorias", exact=True).click()
+        page.get_by_role("combobox", name="Tese", exact=True).select_option(label=before.name)
+        assert not page.get_by_label("Referências adicionais").is_visible()
+        page.get_by_label("Página inicial").fill("2")
+        page.get_by_label("Página inicial").press("Enter")
+        expect(page.get_by_text("1 trecho em 1 página", exact=False)).to_be_visible()
+        page.get_by_text("Citações identificadas na prévia", exact=True).click()
+        expect(page.get_by_text("Silva, 2026 · p. 2 · sem correspondência", exact=True)).to_be_visible()
+        expect(page.get_by_text("Nenhuma auditoria iniciada", exact=True)).to_be_visible()
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.screenshot(path=str(folder / "auditoria-movel.png"))
+        assert not errors, errors
+        browser.close()
+    print("Biblioteca, comparação, PDF.js, exportação, estilo, prévia por teclado e layout móvel validados.")
+    if verify_crossref:
+        print("Consulta ao Crossref e recuperação local de evidência no chat validadas.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--artifacts", type=Path, required=True)
+    parser.add_argument("--chromium")
+    parser.add_argument("--verify-crossref", action="store_true", help="Consulta um DOI público e recupera a evidência no chat sem enviar trechos ao modelo.")
+    args = parser.parse_args()
+    token = os.environ.get("THESYS_TEST_APP_TOKEN")
+    if not token:
+        parser.error("Set THESYS_TEST_APP_TOKEN for a dedicated test instance.")
+    args.artifacts.mkdir(parents=True)
+    check(args.url, token, args.artifacts, args.chromium, args.verify_crossref)
+
+
+if __name__ == "__main__":
+    main()

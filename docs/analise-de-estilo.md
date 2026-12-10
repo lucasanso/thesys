@@ -1,6 +1,6 @@
 # Análise de estilo
 
-Abra **Análise de estilo** no projeto e cole um texto ou selecione até dez páginas de um documento da biblioteca. O servidor analisa os trechos localmente e mostra as métricas de cada um. A ferramenta não envia texto a uma API de LLM e não registra os trechos colados no banco. Páginas cuja extração está marcada para revisão e trechos com menos de 120 palavras ou cinco frases ficam sem pontuação.
+Abra **Ferramentas → Análise de estilo** no projeto e cole um texto ou selecione até dez páginas de um documento da biblioteca. O servidor analisa os trechos localmente e mostra as métricas de cada um. A ferramenta não envia texto a uma API de LLM e não registra os trechos colados no banco. Páginas cuja extração está marcada para revisão e trechos com menos de 120 palavras ou cinco frases ficam sem pontuação.
 
 O índice de 0 a 100 combina regularidade do comprimento das frases, repetição de aberturas, proporção de conectores usuais e repetição de sequências de três palavras. Um índice alto indica maior presença desses padrões. Escrita acadêmica padronizada, revisão editorial, traduções e diferenças de área produzem os mesmos sinais. Use o resultado como apoio à revisão humana.
 

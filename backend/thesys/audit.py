@@ -11,6 +11,9 @@ CLASSES = ("sustentada", "parcial", "contraditória", "não sustentada", "indete
 DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
 YEAR = re.compile(r"\b(?:19|20)\d{2}[a-z]?\b", re.I)
 NUMBERED = re.compile(r"(?m)^\s*(?:\[(\d+)\]|(\d+)[.)])\s+")
+NUMBERED_MARKER = re.compile(r"\[[\d,;\s\-–]{1,60}\]")
+PARENTHESIS = re.compile(r"\(([^()\n]{2,160})\)")
+AUTHOR_YEAR = re.compile(r"[^\W\d_][\w .,'’&–-]{1,100},\s*(?:19|20)\d{2}[a-z]?(?:,\s*pp?\.\s*\d+(?:[-–]\d+)?)?", re.I)
 NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
 EXTRACT = object_schema(claims=array(object_schema(quote=STRING, claim=STRING, citation=STRING)))
 
@@ -162,26 +165,69 @@ def references(citation, bibliography):
 
 def resolve(citation, bibliography, corpus):
     found = set()
+    numbered = bool(citation_indices(citation))
+    citation_names = set(tokenize(normalize(YEAR.sub("", citation)))) - {"and", "apud"}
     for entry in references(citation, bibliography):
         doi = DOI.search(entry)
+        candidates = corpus
         if doi:
             query = doi[0].casefold().rstrip(".,;)")
-            found.update(item["id"] for item in corpus
-                         if (item["metadata"].get("doi") or "").casefold() == query)
+            exact = {item["id"] for item in corpus if (item["metadata"].get("doi") or "").casefold() == query}
+            if exact:
+                found.update(exact)
+                continue
+            candidates = [item for item in corpus if not item["metadata"].get("doi")]
+        normalized_entry = " ".join(normalize(entry).split())
+        titled = set()
+        for item in candidates:
+            title = " ".join(normalize(item["metadata"].get("title") or "").split())
+            if len(title) >= 12 and title in normalized_entry:
+                titled.add(item["id"])
+        if titled:
+            found.update(titled)
             continue
-        normalized_entry = normalize(entry)
         years = {year[:4] for year in YEAR.findall(entry)}
-        for item in corpus:
+        entry_tokens = set(tokenize(normalized_entry))
+        for item in candidates:
             meta = item["metadata"]
-            title = normalize(meta.get("title") or "")
             author = set(tokenize(normalize(meta.get("authors") or "")))
             same_year = str(meta.get("year")) in years
-            if (len(title) >= 12 and title in normalized_entry) or (
-                same_year and author.intersection(tokenize(normalized_entry))
-                and author.intersection(tokenize(normalize(citation)))
-            ):
+            if same_year and author & entry_tokens and (numbered or author & citation_names):
                 found.add(item["id"])
-    return list(found)
+    return sorted(found)
+
+
+def citation_preview(parts, bibliography, corpus):
+    """Check locally recognizable citation markers before invoking the language model."""
+    markers = {}
+    truncated = False
+    for part in parts:
+        if part["review"]:
+            continue
+        text = part["text"]
+        citations = [item.group().rstrip(".,;)") for item in DOI.finditer(text)]
+        for mark in NUMBERED_MARKER.finditer(text):
+            citations.extend(f"[{index}]" for index in sorted(citation_indices(mark.group()), key=int))
+        for mark in PARENTHESIS.finditer(text):
+            citations.extend(value for entry in mark[1].split(";") if AUTHOR_YEAR.fullmatch(value := entry.strip()))
+        for citation in citations:
+            key = normalize(" ".join(citation.split()))
+            if key not in markers:
+                if len(markers) >= 200:
+                    truncated = True
+                    continue
+                markers[key] = {"citation": citation, "pages": set()}
+            markers[key]["pages"].add(part["page"])
+
+    counts = {"located": 0, "missing": 0, "ambiguous": 0}
+    pending = []
+    for item in markers.values():
+        matches = resolve(item["citation"], bibliography, corpus)
+        state = "located" if len(matches) == 1 else "missing" if not matches else "ambiguous"
+        counts[state] += 1
+        if state != "located" and len(pending) < 20:
+            pending.append({**item, "pages": sorted(item["pages"])[:10], "status": state})
+    return {"counts": counts, "pending": pending, "truncated": truncated}
 
 
 def literal_evidence(quotes, rows):

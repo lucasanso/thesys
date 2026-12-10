@@ -17,11 +17,13 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator, model
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
-from .audit import CLASSES, Quote, literal_evidence, metrics, split_thesis
+from .audit import CLASSES, Quote, citation_preview, literal_evidence, metrics, split_thesis
+from .crossref import CrossrefUnavailable, lookup as lookup_crossref
 from .db import db, dump, identifier, initialize, original
 from .llm import (PROMPT_VERSION, STRING, Paused, array, cached_response, call, digest,
                   inference_identity, model, object_schema, save_response)
 from .retrieval import clear_vectors, retrieve
+from .revision import MAX_CHARACTERS as MAX_REVISION_CHARACTERS, compare as compare_revisions
 from .style_analysis import MIN_SENTENCES, MIN_WORDS, VERSION as STYLE_VERSION, configured_calibration, inspect_excerpt, windows
 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
@@ -162,6 +164,23 @@ class Review(BaseModel):
     evidence: ReviewEvidence | None = None
 
 
+class RevisionRange(BaseModel):
+    document: str = Field(min_length=1, max_length=100)
+    first: int = Field(default=1, ge=1, le=1500)
+    last: int | None = Field(default=None, ge=1, le=1500)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.last is not None and self.first > self.last:
+            raise ValueError("A página inicial deve preceder a página final.")
+        return self
+
+
+class RevisionComparison(BaseModel):
+    before: RevisionRange
+    after: RevisionRange
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -218,7 +237,7 @@ def documents(project: str, user: User):
     with db() as conn:
         project_for(conn, project, user)
         return [doc_json(row) for row in conn.execute(
-            "SELECT * FROM documents WHERE project=? ORDER BY created DESC", (project,)
+            "SELECT * FROM documents WHERE project=? ORDER BY created DESC,rowid DESC", (project,)
         )]
 
 
@@ -297,6 +316,24 @@ def update_metadata(document: str, request: Metadata, user: User):
         return merged
 
 
+@app.post("/documents/{document}/verify-doi")
+def verify_doi(document: str, user: User):
+    with db() as conn:
+        record = document_for(conn, document, user)
+        if record["status"] != "ready" or record["kind"] != "article":
+            raise HTTPException(422, "Selecione um artigo com a extração concluída.")
+        metadata = json.loads(record["metadata"])
+    doi = metadata.get("doi")
+    if not isinstance(doi, str):
+        raise HTTPException(422, "Cadastre um DOI válido antes de consultar.")
+    try:
+        return lookup_crossref(doi, metadata)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    except CrossrefUnavailable as error:
+        raise HTTPException(503, str(error)) from None
+
+
 @app.post("/documents/{document}/reprocess", status_code=202)
 def reprocess(document: str, user: User):
     with db() as conn:
@@ -325,6 +362,43 @@ def page_preview(document: str, page: int, user: User):
         if not page_data:
             raise HTTPException(404, "Página indisponível.")
         return dict(page_data)
+
+
+def revision_pages(conn, project, user, selection):
+    version = document_for(conn, selection.document, user)
+    if version["project"] != project:
+        raise HTTPException(404, "Versão não encontrada neste projeto.")
+    if version["kind"] != "thesis" or version["status"] != "ready":
+        raise HTTPException(422, "Selecione duas versões da tese com extração concluída.")
+    last = selection.last or conn.execute("SELECT max(number) FROM pages WHERE document=?",
+                                          (selection.document,)).fetchone()[0]
+    if last is None or last < selection.first:
+        raise HTTPException(422, "O intervalo está fora do documento.")
+    # Limit the extracted text read from SQLite before performing alignment.
+    amount, size = conn.execute("""SELECT count(*),coalesce(sum(length(text)),0) FROM pages
+                                   WHERE document=? AND number BETWEEN ? AND ?""",
+                                (selection.document, selection.first, last)).fetchone()
+    if amount != last - selection.first + 1:
+        raise HTTPException(422, "O intervalo contém páginas fora do documento.")
+    if size > MAX_REVISION_CHARACTERS:
+        raise HTTPException(413, "Reduza o intervalo para até 150 mil caracteres em cada versão.")
+    return conn.execute("""SELECT number,text,review FROM pages WHERE document=? AND number BETWEEN ? AND ?
+                           ORDER BY number""", (selection.document, selection.first, last)).fetchall()
+
+
+@app.post("/projects/{project}/compare-revisions")
+def compare_project_revisions(project: str, request: RevisionComparison, user: User):
+    if request.before.document == request.after.document:
+        raise HTTPException(422, "Selecione dois documentos diferentes.")
+    with db() as conn:
+        conn.execute("BEGIN")
+        project_for(conn, project, user)
+        before = revision_pages(conn, project, user, request.before)
+        after = revision_pages(conn, project, user, request.after)
+    try:
+        return compare_revisions(before, after)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
 
 
 @app.post("/projects/{project}/style-analysis")
@@ -372,7 +446,7 @@ def audits(project: str, user: User):
     with db() as conn:
         project_for(conn, project, user)
         return [summary(dict(row)) for row in conn.execute(
-            "SELECT * FROM audits WHERE project=? ORDER BY created DESC,id", (project,)
+            "SELECT * FROM audits WHERE project=? ORDER BY created DESC,rowid DESC", (project,)
         )]
 
 
@@ -396,15 +470,22 @@ def scope_plan(conn, project, user, scope):
     return own, fields, parts, bibliography
 
 
+def corpus_for(conn, project):
+    return [doc_json(row) for row in conn.execute(
+        "SELECT id,sha,metadata FROM documents WHERE project=? AND kind='article' AND status='ready' ORDER BY id",
+        (project,)
+    )]
+
+
 @app.post("/projects/{project}/audits/preview")
 def preview_audit(project: str, scope: Scope, user: User):
     with db() as conn:
         own, _, parts, bibliography = scope_plan(conn, project, user, scope)
-        corpus_size = conn.execute("""SELECT count(*) FROM documents
-                                       WHERE project=? AND kind='article' AND status='ready'""", (project,)).fetchone()[0]
+        corpus = corpus_for(conn, project)
     return {"parts": len(parts), "pages": len({part["page"] for part in parts}),
             "review_pages": sorted({part["page"] for part in parts if part["review"]}),
-            "corpus_size": corpus_size, "has_references": bool(bibliography),
+            "corpus_size": len(corpus), "has_references": bool(bibliography),
+            "citation_check": citation_preview(parts, bibliography, corpus),
             "consent": bool(own["consent"]), "model": model()}
 
 
@@ -428,10 +509,7 @@ def queue(project: str, scope: Scope, user: User,
         _, fields, parts, bibliography = scope_plan(conn, project, user, scope)
         if not bibliography and not scope.context.strip():
             raise HTTPException(422, "Informe as referências bibliográficas ou descreva o contexto do trecho.")
-        corpus = [doc_json(row) for row in conn.execute(
-            "SELECT id,sha,metadata FROM documents WHERE project=? AND kind='article' AND status='ready' ORDER BY id",
-            (project,)
-        )]
+        corpus = corpus_for(conn, project)
         run = identifier()
         conn.execute("""INSERT INTO audits(id,project,document,scope,corpus,bibliography,model,prompt,total)
                         VALUES (?,?,?,?,?,?,?,?,?)""",

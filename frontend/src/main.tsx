@@ -1,8 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, CircleHelp, FileText,
-  FolderOpen, LibraryBig, LockKeyhole, LogOut, MessageSquare, Plus, ScanText, Send, Settings2, Upload, X,
+  Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, FileText,
+  FolderOpen, GitCompareArrows, LibraryBig, LockKeyhole, LogOut, MessageSquare, Plus, ScanText, Send, Settings2, Upload, Wrench, X,
 } from 'lucide-react'
 import {
   ask, classes, json, request, type AuditPreview, type Conversation, type Document, type Finding, type Project, type Report,
@@ -10,21 +10,25 @@ import {
 } from './client'
 import './style.css'
 import { StyleAnalysis } from './StyleAnalysis'
+import { RevisionComparison } from './RevisionComparison'
+import { DoiCheck } from './DoiCheck'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
   queued: 'Na fila', running: 'Em andamento', ready: 'Disponível', completed: 'Concluída',
   cancelled: 'Cancelada', paused: 'Pausada', failed: 'Falhou',
 }
-const tabs = [
+const primaryTabs = [
   {key: 'overview', label: 'Visão geral', icon: FolderOpen},
   {key: 'library', label: 'Biblioteca', icon: LibraryBig},
   {key: 'audit', label: 'Auditorias', icon: ScanText},
-  {key: 'style', label: 'Análise de estilo', icon: Activity},
   {key: 'chat', label: 'Chat', icon: MessageSquare},
-  {key: 'settings', label: 'Configurações', icon: Settings2},
 ] as const
-type Tab = typeof tabs[number]['key']
+const toolTabs = [
+  {key: 'revisions', label: 'Comparar versões', icon: GitCompareArrows},
+  {key: 'style', label: 'Análise de estilo', icon: Activity},
+] as const
+type Tab = typeof primaryTabs[number]['key'] | typeof toolTabs[number]['key'] | 'settings'
 
 function Mark() { return <div className="mark"><BookOpen size={22} strokeWidth={1.8}/></div> }
 function percent(value: number | null | undefined) {
@@ -57,6 +61,7 @@ function App() {
   const project = projects.find((item) => item.id === projectId)
   const [documentSource, setDocumentSource] = useState<{name: string; text: string; page: number}>()
   const reportNeedsPolling = !report || ['queued', 'running'].includes(report.status)
+  const projectHasWork = [...documents, ...runs].some((item) => item.status === 'queued' || item.status === 'running')
 
   const fail = useCallback((failure: unknown) => {
     setError(failure instanceof Error ? failure.message : 'Não foi possível concluir a operação.')
@@ -105,9 +110,9 @@ function App() {
     let active = true
     const refresh = () => { if (active) void reload().catch((reason) => { if (active) fail(reason) }) }
     refresh()
-    const interval = window.setInterval(refresh, 3300)
+    const interval = window.setInterval(refresh, projectHasWork ? 3300 : 12000)
     return () => { active = false; window.clearInterval(interval) }
-  }, [reload, projectId, token, fail])
+  }, [reload, projectId, token, projectHasWork, fail])
 
   useEffect(() => {
     if (!runId || tab !== 'audit') return
@@ -142,6 +147,12 @@ function App() {
     setRunId(id); setReport(undefined); setTab('audit')
   }
 
+  function closeRun() {
+    current.current.run = ''
+    setRunId('')
+    setReport(undefined)
+  }
+
   async function showThesis(finding: Finding) {
     const doc = documents.find((item) => item.id === finding.location.document)
     if (doc?.format === 'pdf') {
@@ -168,10 +179,11 @@ function App() {
     </form>
   </div></main>
 
-  const active = tabs.find((item) => item.key === tab)!
+  const onTool = toolTabs.some((item) => item.key === tab)
+  function navigate(target: Tab) { setTab(target); setError('') }
   return <div className="workspace">
     <aside className="sidebar">
-      <div className="brand"><Mark/><div><strong>Thesys</strong><span>Orientador acadêmico</span></div></div>
+      <div className="brand"><Mark/><strong>Thesys</strong></div>
       <div className="project-select">
         <label htmlFor="project">Projeto</label>
         <div className="select-wrap"><select id="project" value={projectId} onChange={(event) => chooseProject(event.target.value)}>
@@ -180,30 +192,41 @@ function App() {
         </select><ChevronDown size={16}/></div>
         <button className="new-project" onClick={() => setNewProject(true)}><Plus size={16}/> Novo projeto</button>
       </div>
-      <nav aria-label="Área de trabalho">{tabs.map(({key, label, icon: Icon}) =>
+      <nav aria-label="Área de trabalho">{primaryTabs.map(({key, label, icon: Icon}) =>
         <button key={key} className={key === tab ? 'nav-active' : ''} aria-current={key === tab ? 'page' : undefined}
-          onClick={() => { setTab(key); setError('') }}><Icon size={19}/><span>{label}</span></button>)}</nav>
-      <div className="sidebar-bottom"><span><LockKeyhole size={15}/> Biblioteca local</span>
+          onClick={() => navigate(key)}><Icon size={19}/><span>{label}</span></button>)}
+        <details className="nav-tools" open={onTool || undefined}>
+          <summary><Wrench size={18}/><span>Ferramentas</span><ChevronDown size={14}/></summary>
+          {toolTabs.map(({key, label, icon: Icon}) =>
+            <button key={key} className={key === tab ? 'nav-active' : ''} aria-current={key === tab ? 'page' : undefined}
+              onClick={() => navigate(key)}><Icon size={17}/><span>{label}</span></button>)}
+        </details>
+      </nav>
+      <div className="sidebar-bottom">
+        <button className={tab === 'settings' ? 'nav-active' : ''} aria-current={tab === 'settings' ? 'page' : undefined}
+          onClick={() => navigate('settings')}><Settings2 size={17}/> Configurações</button>
         <button onClick={() => { sessionStorage.removeItem('thesys-token'); setToken(''); chooseProject(''); setProjects([]) }}><LogOut size={17}/> Sair</button>
       </div>
     </aside>
     <main className="main">
-      <header className="top"><span><active.icon size={16}/> {active.label}</span>{project && <span className="top-project">{project.name}</span>}</header>
       <div className="content">
         {error && <div className="notice error" role="alert">{error}<button className="icon" onClick={() => setError('')} aria-label="Fechar aviso"><X size={16}/></button></div>}
         {newProject && <Panel title="Novo projeto" action={<button className="icon" onClick={() => setNewProject(false)} aria-label="Fechar"><X size={18}/></button>}>
           <form className="inline-form" onSubmit={makeProject}><label>Nome do projeto<input name="name" maxLength={100} required autoFocus/></label><button className="primary">Criar projeto</button></form>
         </Panel>}
         {!project ? <section className="empty large"><Mark/><h1>Seu espaço de pesquisa</h1><p>Crie um projeto para organizar suas fontes e auditar a tese.</p><button className="primary" onClick={() => setNewProject(true)}><Plus size={17}/> Criar projeto</button></section>
-        : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={setTab} openRun={openRun}/>
-        : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}/>
+        : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={navigate} openRun={openRun}
+          startAudit={() => { closeRun(); navigate('audit') }}/>
+        : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}
+          compare={() => navigate('revisions')}/>
         : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={setSource}/>
         : tab === 'style' ? <StyleAnalysis key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
+        : tab === 'revisions' ? <RevisionComparison key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : tab === 'settings' ? <Settings project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
           remove={() => { const remaining = projects.filter((item) => item.id !== projectId); setProjects(remaining); chooseProject(remaining[0]?.id ?? '') }}/>
         : <Audits key={projectId} project={project} documents={documents} runs={runs} report={report} runId={runId} token={token}
-          choose={openRun} back={() => { current.current.run = ''; setRunId(''); setReport(undefined) }} refresh={reload} refreshReport={reloadReport}
-          open={setSource} showThesis={showThesis} fail={fail}/>}
+          choose={openRun} back={closeRun} refresh={reload} refreshReport={reloadReport}
+          open={setSource} showThesis={showThesis} fail={fail} consentSettings={() => navigate('settings')}/>}
       </div>
     </main>
     {source && <Suspense fallback={<div className="loading-toast" role="status">Abrindo evidência…</div>}>
@@ -216,35 +239,47 @@ function App() {
   </div>
 }
 
-function Overview({project, documents, runs, go, openRun}: {
-  project: Project; documents: Document[]; runs: Run[]; go: (tab: Tab) => void; openRun: (id: string) => void
+function Overview({project, documents, runs, go, openRun, startAudit}: {
+  project: Project; documents: Document[]; runs: Run[]; go: (tab: Tab) => void; openRun: (id: string) => void; startAudit: () => void
 }) {
+  const theses = documents.filter((item) => item.kind === 'thesis' && item.status === 'ready').length
+  const next = theses ? project.consent ? 'audit' : 'settings' : 'library'
   return <>
-    <div className="page-heading"><div><h1>{project.name}</h1><p>Acompanhe suas fontes, auditorias e revisões em um só lugar.</p></div>
-      <button className="primary" onClick={() => go('library')}><Upload size={17}/> Importar documentos</button></div>
+    <div className="page-heading project-heading"><div><h1>{project.name}</h1>
+      <p>{theses ? project.consent ? 'Selecione uma tese e delimite o escopo da auditoria.' : 'Autorize o envio de trechos para iniciar uma auditoria.'
+        : 'Importe a tese e os artigos que servirão de evidência.'}</p></div>
+      <button className="primary" onClick={next === 'audit' ? startAudit : () => go(next)}>
+        {next === 'library' ? <Upload size={17}/> : next === 'settings' ? <LockKeyhole size={17}/> : <ScanText size={17}/>}
+        {next === 'library' ? 'Importar documentos' : next === 'settings' ? 'Revisar consentimento' : 'Nova auditoria'}
+      </button></div>
     <div className="cards">
       <div className="metric"><LibraryBig size={21}/><span>Artigos disponíveis</span><strong>{documents.filter((d) => d.kind === 'article' && d.status === 'ready').length}</strong></div>
-      <div className="metric"><FileText size={21}/><span>Teses disponíveis</span><strong>{documents.filter((d) => d.kind === 'thesis' && d.status === 'ready').length}</strong></div>
+      <div className="metric"><FileText size={21}/><span>Versões da tese</span><strong>{theses}</strong></div>
       <div className="metric"><ScanText size={21}/><span>Auditorias concluídas</span><strong>{runs.filter((run) => run.status === 'completed').length}</strong></div>
     </div>
     <Panel title="Auditorias recentes" action={<button className="secondary" onClick={() => go('audit')}>Abrir auditorias <ArrowRight size={15}/></button>}>
       {runs.length ? <RunList runs={runs.slice(0, 5)} documents={documents} choose={openRun}/> : <div className="empty"><ScanText size={30}/><h3>Nenhuma auditoria iniciada</h3><p>Importe sua tese e os artigos que deseja conferir.</p></div>}
     </Panel>
-    <div className="notice"><CircleHelp size={19}/> Use os resultados para revisão assistida e confira as citações no documento original.</div>
   </>
 }
 
 type Fail = (reason: unknown) => void
-function Library({project, documents, token, refresh, fail, open}: {
+const searchForm = (value: string) => value.toLocaleLowerCase('pt-BR').normalize('NFD').replace(/\p{M}/gu, '')
+
+function Library({project, documents, token, refresh, fail, open, compare}: {
   project: Project; documents: Document[]; token: string; refresh: () => Promise<void>; fail: Fail; open: (source: Source) => void
+  compare: () => void
 }) {
   const [filter, setFilter] = useState('')
   const [kind, setKind] = useState('article')
   const [message, setMessage] = useState('')
+  const [entryMode, setEntryMode] = useState<'pdf' | 'text'>('pdf')
+  const [shownKind, setShownKind] = useState<'all' | 'article' | 'thesis'>('all')
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState<string>()
-  const options = documents.filter((doc) => [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, doc.metadata.year]
-    .join(' ').toLocaleLowerCase().includes(filter.toLocaleLowerCase()))
+  const query = searchForm(filter.trim())
+  const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
+    searchForm([doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, doc.metadata.year].join(' ')).includes(query))
 
   async function importDocs(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -262,30 +297,46 @@ function Library({project, documents, token, refresh, fail, open}: {
   }
 
   return <>
-    <div className="page-heading"><div><h1>Biblioteca</h1><p>Importe os artigos e as versões da tese do projeto.</p></div></div>
-    <div className="columns">
-      <Panel title="Importar PDFs" description="Até 10 arquivos por lote.">
+    <div className="page-heading"><div><h1>Biblioteca</h1></div>
+      {documents.filter((item) => item.kind === 'thesis' && item.status === 'ready').length >= 2 &&
+        <button className="secondary" onClick={compare}><GitCompareArrows size={17}/> Comparar versões</button>}
+    </div>
+    <Panel title="Adicionar documentos">
+      <div className="mode-select" role="group" aria-label="Forma de importação">
+        <button className="secondary" aria-pressed={entryMode === 'pdf'} disabled={busy} onClick={() => setEntryMode('pdf')}>Arquivos PDF</button>
+        <button className="secondary" aria-pressed={entryMode === 'text'} disabled={busy} onClick={() => setEntryMode('text')}>Colar texto da tese</button>
+      </div>
+      {entryMode === 'pdf' ?
         <form className="stack" onSubmit={importDocs}>
           <label>Tipo de documento<select name="kind" value={kind} onChange={(e) => setKind(e.target.value)}><option value="article">Artigos científicos</option><option value="thesis">Tese</option></select></label>
-          <label>Arquivos PDF<input type="file" name="files" accept=".pdf,application/pdf" multiple required/></label>
+          <label>Arquivos PDF<input type="file" name="files" accept=".pdf,application/pdf" multiple required aria-describedby="upload-limit"/></label>
+          <small id="upload-limit">Até 10 PDFs por lote.</small>
           <button className="primary" disabled={busy}><Upload size={16}/>{busy ? 'Enviando…' : 'Importar PDFs'}</button>
         </form>
-        {message && <p className="notice upload-message" role="status">{message}</p>}
-      </Panel>
-      <Panel title="Colar trecho da tese" description="Adicione um capítulo, parágrafo ou versão em texto.">
+      :
         <form className="stack" onSubmit={async (e) => {
           e.preventDefault(); const form = e.currentTarget; const data = new FormData(form)
-          try { await json('/projects/' + project.id + '/text', token, 'POST', Object.fromEntries(data)); form.reset(); await refresh() }
+          setBusy(true); setMessage('')
+          try {
+            const saved = await json<Document & {duplicate?: boolean}>('/projects/' + project.id + '/text', token, 'POST', Object.fromEntries(data))
+            setMessage(saved.duplicate ? 'Este trecho já está na biblioteca.' : 'Trecho adicionado à fila.')
+            form.reset(); await refresh()
+          }
           catch (reason) { fail(reason) }
+          finally { setBusy(false) }
         }}>
           <label>Título<input name="name" maxLength={180} required/></label>
           <label>Texto<textarea name="text" rows={3} maxLength={300000} required/></label>
-          <button className="secondary"><Plus size={16}/> Adicionar à biblioteca</button>
+          <button className="secondary" disabled={busy}><Plus size={16}/> Adicionar à biblioteca</button>
         </form>
-      </Panel>
-    </div>
-    <Panel title="Documentos" action={<input aria-label="Pesquisar documentos" placeholder="Pesquisar documentos" value={filter} onChange={(e) => setFilter(e.target.value)}/>}>
-      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{filter ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
+      }
+      {message && <p className="notice upload-message" role="status">{message}</p>}
+    </Panel>
+    <Panel title="Documentos" action={<div className="library-filters"><select aria-label="Filtrar por tipo" value={shownKind}
+      onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
+      <option value="all">Todos</option><option value="article">Artigos</option><option value="thesis">Teses</option>
+    </select><input aria-label="Pesquisar documentos" placeholder="Pesquisar documentos" value={filter} onChange={(e) => setFilter(e.target.value)}/></div>}>
+      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{filter || shownKind !== 'all' ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
         : <div className="list">{options.map((doc) => <div className="entry" key={doc.id}>
           <div className="entry-row"><FileText size={19}/><div className="entry-content"><strong>{doc.metadata.title || doc.name}</strong>
             <p>{doc.kind === 'article' ? 'Artigo' : 'Tese'}{doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
@@ -300,6 +351,8 @@ function Library({project, documents, token, refresh, fail, open}: {
               try { await json('/documents/' + doc.id + '/reprocess', token, 'POST'); await refresh() } catch (reason) { fail(reason) }
             }}>Reprocessar</button>}
           </div>
+          {doc.status === 'ready' && doc.kind === 'article' && doc.metadata.doi &&
+            <DoiCheck key={doc.metadata.doi} documentId={doc.id} doi={doc.metadata.doi} token={token}/>}
           {editing === doc.id && <form className="stack metadata" onSubmit={async (e) => {
             e.preventDefault(); const values = new FormData(e.currentTarget)
             try {
@@ -331,10 +384,10 @@ function auditPayload(form: HTMLFormElement) {
     [key, ['first', 'last', 'paragraph_first', 'paragraph_last'].includes(key) ? Number(value) : value]))
 }
 
-function Audits({project, documents, runs, report, runId, token, choose, back, refresh, refreshReport, open, showThesis, fail}: {
+function Audits({project, documents, runs, report, runId, token, choose, back, refresh, refreshReport, open, showThesis, fail, consentSettings}: {
   project: Project; documents: Document[]; runs: Run[]; report?: Report; runId: string; token: string
   choose: (id: string) => void; back: () => void; refresh: () => Promise<void>; refreshReport: () => Promise<void>
-  open: (source: Source) => void; showThesis: (finding: Finding) => void; fail: Fail
+  open: (source: Source) => void; showThesis: (finding: Finding) => void; fail: Fail; consentSettings: () => void
 }) {
   const [filter, setFilter] = useState<Verdict | ''>('')
   const [pendingOnly, setPendingOnly] = useState(false)
@@ -438,7 +491,10 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
   return <>
     <div className="page-heading"><div><h1>Auditorias</h1><p>Compare as afirmações da tese com as fontes citadas.</p></div></div>
     <Panel title="Nova auditoria" description="Selecione a tese e o escopo que deseja verificar.">
-      {!project.consent && <p className="notice">Ative o envio de trechos nas configurações do projeto para habilitar auditorias.</p>}
+      {!project.consent && <div className="notice button-row">
+        <span>Autorize o envio de trechos para auditar.</span>
+        <button className="text-button" onClick={consentSettings}>Revisar consentimento <ArrowRight size={15}/></button>
+      </div>}
       {!theses.length && <p className="notice">Importe uma tese e aguarde a extração na biblioteca.</p>}
       <form className="stack" onChange={() => setScopePreview(undefined)} onSubmit={async (e) => {
         e.preventDefault()
@@ -467,21 +523,36 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
         <label>Tese<select name="document" aria-label="Tese" required defaultValue=""><option value="" disabled>Selecione uma tese</option>{theses.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
         <div className="columns"><label>Página inicial<input type="number" name="first" min={1} max={1500} placeholder="1"/></label>
           <label>Página final<input type="number" name="last" min={1} max={1500} placeholder="Última página"/></label></div>
-        <label>Capítulo<input name="chapter" maxLength={120} placeholder="Opcional. Informe o título na tese."/></label>
-        <div className="columns"><label>Parágrafo inicial<input type="number" name="paragraph_first" min={1} placeholder="1"/></label>
-          <label>Parágrafo final<input type="number" name="paragraph_last" min={1} placeholder="Último parágrafo"/></label></div>
-        <label>Referências adicionais<textarea name="bibliography" rows={2} placeholder="Cole a bibliografia quando ela não estiver no documento."/></label>
-        <label>Contexto<textarea name="context" rows={2} maxLength={800} placeholder="Descreva o trecho quando as referências estiverem ausentes."/></label>
+        <details>
+          <summary>Mais opções de escopo</summary>
+          <div className="stack">
+            <label>Capítulo<input name="chapter" maxLength={120} placeholder="Título na tese"/></label>
+            <div className="columns"><label>Parágrafo inicial<input type="number" name="paragraph_first" min={1} placeholder="1"/></label>
+              <label>Parágrafo final<input type="number" name="paragraph_last" min={1} placeholder="Último parágrafo"/></label></div>
+            <label>Referências adicionais<textarea name="bibliography" rows={2} placeholder="Cole a bibliografia quando ela não estiver no documento."/></label>
+            <label>Contexto<textarea name="context" rows={2} maxLength={800} placeholder="Descreva o trecho quando as referências estiverem ausentes."/></label>
+          </div>
+        </details>
         {scopePreview && <div className="stack notice" role="status">
           <strong>{scopePreview.parts} {scopePreview.parts === 1 ? 'trecho' : 'trechos'} em {scopePreview.pages} {scopePreview.pages === 1 ? 'página' : 'páginas'} · {scopePreview.corpus_size} no corpus</strong>
           <span>Sem reaproveitamento, a extração normalmente usa uma chamada por trecho. Julgamentos e novas tentativas podem acrescentar chamadas.</span>
           {scopePreview.review_pages.length > 0 && <span>Páginas marcadas para revisão da extração: {scopePreview.review_pages.join(', ')}.</span>}
           {!scopePreview.has_references && <span>Preencha as referências ou informe o contexto antes de iniciar.</span>}
           {!scopePreview.model && <span>O servidor ainda precisa de um modelo de linguagem configurado.</span>}
+          {scopePreview.citation_check && <details>
+            <summary>Citações identificadas na prévia</summary>
+            <div className="stack">
+              <span>{scopePreview.citation_check.counts.located} localizadas · {scopePreview.citation_check.counts.missing} sem correspondência no corpus · {scopePreview.citation_check.counts.ambiguous} ambíguas</span>
+              <small>Triagem local de formatos reconhecidos. Confira outras citações no documento.</small>
+              {scopePreview.citation_check.truncated && <small>A prévia analisa até 200 citações distintas.</small>}
+              {scopePreview.citation_check.pending.length > 0 && <ul>{scopePreview.citation_check.pending.map((item) =>
+                <li key={item.citation}>{item.citation} · p. {item.pages.join(', ')} · {item.status === 'missing' ? 'sem correspondência' : 'ambígua'}</li>)}</ul>}
+            </div>
+          </details>}
         </div>}
         <div className="button-row">
-          <button className="primary" disabled={busy || !project.consent || !theses.length}><ScanText size={17}/> Iniciar auditoria</button>
           <button className="secondary" value="preview" disabled={busy || !theses.length}>Prévia do escopo</button>
+          <button className="primary" disabled={busy || !project.consent || !theses.length}><ScanText size={17}/> Iniciar auditoria</button>
         </div>
       </form>
     </Panel>

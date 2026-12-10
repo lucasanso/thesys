@@ -35,11 +35,17 @@ Abra `http://127.0.0.1:8080`, entre com o token e crie um projeto.
 2. Aguarde o estado **Disponível**. Com `QDRANT_URL=http://qdrant:6333`, o worker extrai o texto, divide por página e seção, calcula os embeddings localmente e grava os vetores no Qdrant. No primeiro uso, o ambiente baixa os pesos do modelo. A indexação dos artigos funciona sem chave de API de LLM.
 3. Confira os metadados extraídos. Ajuste título, autores, ano ou DOI quando necessário para resolver as citações da tese. Se a importação falhar, confira se o PDF é válido e use **Reprocessar**. Páginas digitalizadas ficam marcadas para revisão. Abra o **Chat** e faça uma pergunta sobre um artigo para conferir a página de uma evidência recuperada.
 
-Envie o documento a ser auditado como **Tese** ou cole o texto na biblioteca. As teses passam pela extração de texto, e os documentos classificados como artigos compõem a base de evidências. Para auditar, ative o consentimento do projeto e selecione a tese e o escopo. Use **Prévia do escopo** para conferir páginas, trechos e artigos disponíveis antes de qualquer chamada ao modelo. No relatório, acompanhe chamadas, tokens e custo, filtre pendências, revise as classificações e exporte CSV ou JSON. A revisão humana pode acrescentar um trecho literal validado de um artigo da biblioteca.
+Envie o documento a ser auditado como **Tese** ou cole o texto na biblioteca. As teses passam pela extração de texto, e os documentos classificados como artigos compõem a base de evidências. Abra **Auditorias** e selecione a tese e o escopo. A **Prévia do escopo** mostra páginas, trechos e citações reconhecidas antes de qualquer chamada ao modelo. Pressionar Enter enquanto preenche o formulário abre a prévia. Para iniciar a auditoria, autorize o envio no projeto e use **Iniciar auditoria**. No relatório, acompanhe chamadas, tokens e custo, filtre pendências, revise as classificações e exporte CSV ou JSON. A revisão humana pode acrescentar um trecho literal validado de um artigo da biblioteca.
+
+### Comparar versões e conferir referências
+
+- Em **Ferramentas → Comparar versões**, escolha a versão original e a revisada da tese no mesmo projeto. A comparação local mostra parágrafos alterados, incluídos, excluídos e deslocados. Abra as páginas dos PDFs pelos links de cada alteração ou exporte o resultado em JSON. Espaçamento e quebras de linha são normalizados para o alinhamento. Páginas com extração marcada para revisão exigem ajustar o intervalo ou usar uma transcrição conferida.
+- Na **Biblioteca**, abra **Consultar DOI no Crossref** em um artigo com DOI e confirme a consulta. O servidor envia apenas o DOI e mostra título, autores e ano registrados ao lado da informação local. Atualize os metadados manualmente depois de conferir a comparação.
+- Na **Prévia do escopo**, confira as citações reconhecidas que estão ambíguas ou sem correspondência na biblioteca. A triagem cobre DOI, referências numeradas e citações entre parênteses no formato autor e ano. Uma referência sem correspondência continua disponível para conferência no original.
 
 ### Analisar padrões de escrita
 
-Em **Análise de estilo**, cole um trecho ou selecione páginas da biblioteca. A análise local apresenta sinais estilísticos e um índice por trecho. O percentual fica disponível quando o operador instala uma calibração validada para um corpus comparável. [Método e configuração](docs/analise-de-estilo.md)
+Em **Ferramentas → Análise de estilo**, cole um trecho ou selecione páginas da biblioteca. A análise local apresenta sinais estilísticos e um índice por trecho. O percentual fica disponível quando o operador instala uma calibração validada para um corpus comparável. [Método e configuração](docs/analise-de-estilo.md)
 
 ### Controlar o custo do modelo
 

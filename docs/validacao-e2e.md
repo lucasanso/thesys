@@ -40,4 +40,23 @@ Na rodada de revisão, a primeira execução com o mesmo modelo real registrou 6
 
 Os testes exercitaram retomada após pausa, validação de trechos literais, isolamento entre usuários, resposta atrasada após trocar de projeto, índice vetorial, reconstrução do Qdrant e OCR de um PDF rasterizado. Um backup sintético criptografado foi restaurado em uma pasta separada, com verificação dos hashes dos PDFs, igualdade do relatório e recuperação após reconstruir os vetores em uma instância vazia do Qdrant.
 
-Os critérios de qualidade científica, latência e consumo de memória em produção dependem do corpus anotado, do provedor escolhido e do notebook de destino. A [análise de estilo](analise-de-estilo.md) tem avaliação separada. As funções evolutivas de consulta bibliográfica externa, análise metodológica e comparação entre versões ainda estão pendentes.
+Os critérios de qualidade científica, latência e consumo de memória em produção dependem do corpus anotado, do provedor escolhido e do notebook de destino. A [análise de estilo](analise-de-estilo.md) tem avaliação separada. A validação metodológica e a reavaliação automática apenas das dependências afetadas por uma nova versão continuam como evolução.
+
+## Verificar o fluxo de pesquisa do navegador
+
+O teste local usa PDFs pequenos gerados para o ensaio. Ele verifica a biblioteca, o alinhamento do texto entre versões, as páginas no PDF.js, a exportação de alterações, a análise de estilo, o layout móvel e a triagem de citações por teclado, sem criar uma auditoria.
+
+```sh
+read -rs THESYS_TEST_APP_TOKEN
+export THESYS_TEST_APP_TOKEN
+python backend/tests/check_research_workflow.py \
+  --url http://127.0.0.1:8080 \
+  --artifacts /tmp/thesys-fluxo-pesquisa
+unset THESYS_TEST_APP_TOKEN
+```
+
+Use o token de um pesquisador de teste e um diretório de saída inexistente. O argumento opcional `--verify-crossref` inclui uma consulta ao Crossref por um DOI público de teste e confere a recuperação de evidência no chat local, com abertura do artigo original. O alinhamento por parágrafo pode apresentar uma reescrita extensa como remoção seguida de inclusão.
+
+O fluxo passou no Chromium contra a imagem Docker e, com a consulta real ao Crossref, contra a execução local. A suíte do backend passou em 17 testes com Qdrant real.
+
+Em uma auditoria adicional, o processo do Qwen local ficou indisponível após o primeiro trecho. A execução pausou com o resultado salvo. Após a recuperação do processo, o teste retomou a mesma auditoria pelo navegador, conferiu a fonte no PDF original e exportou JSON e CSV. Permaneceram registradas seis respostas do modelo e três tentativas com consumo não confirmado. A reexecução no mesmo escopo devolveu as mesmas classificações e evidências com zero novas chamadas.
