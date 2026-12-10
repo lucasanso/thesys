@@ -62,7 +62,7 @@ Em **Ferramentas → Análise de estilo**, cole um trecho ou selecione páginas 
 
 ### Consultar documentos no chat
 
-Abra **Fontes** ao lado do campo de mensagem para importar PDF, DOCX ou texto colado. Uma colagem longa na caixa de pergunta é encaminhada para esse painel. Depois da indexação, o chat pesquisa as fontes da conversa e os artigos da biblioteca do projeto. O envio confirma a entrada na fila, e a interface consulta o resultado enquanto o worker prepara a resposta. As respostas geradas usam citações literais verificáveis. Quando a busca não sustenta a pergunta, o chat indica evidência insuficiente.
+Passe o mouse sobre **Fontes** ao lado do campo de mensagem, ou acione o botão por toque ou teclado. PDFs e DOCX ficam disponíveis para toda a conversa. Um texto adicionado pelo painel serve de fonte para a próxima mensagem e sai da lista ao enviar. As citações da resposta continuam consultáveis no histórico. Uma colagem longa na caixa de pergunta é encaminhada para esse painel. Depois da indexação, o chat consulta as fontes disponíveis e os artigos da biblioteca do projeto. Quando a busca não sustenta a pergunta, o chat indica evidência insuficiente.
 
 Cada mensagem e cada fonte colada aceita até 3.000 caracteres. O campo de mensagem é limpo ao enviar e o painel **Fontes** fecha após uma importação aceita. Use **Analisar afirmação** para ver a classificação, a justificativa e a confiança estimada em uma escala heurística de 0 a 100. A aba **Tutorial** descreve o fluxo de uso e os critérios de cada ferramenta.
 

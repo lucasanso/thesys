@@ -122,7 +122,7 @@ async function waitForChat(path: string, token: string, job: string, signal?: Ab
   throw new Error('A pergunta continua na fila ou em processamento. Consulte o histórico em instantes.')
 }
 
-export async function ask(path: string, token: string, question: string, session: string, mode: ChatMode, signal?: AbortSignal) {
+export async function ask(path: string, token: string, question: string, session: string, mode: ChatMode, accepted: () => void, signal?: AbortSignal) {
   const requestKey = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16)).join('-')
   const headers = new Headers({Accept: 'application/json', Prefer: 'respond-async', 'Idempotency-Key': requestKey})
   if (session) headers.set(chatSessionHeader, session)
@@ -133,6 +133,7 @@ export async function ask(path: string, token: string, question: string, session
   })
   if (response.status === 202) {
     const {job} = await response.json() as {job: string}
+    accepted()
     return waitForChat(path, token, job, signal)
   }
   const content = await response.text().catch((error) => {
@@ -154,5 +155,6 @@ export async function ask(path: string, token: string, question: string, session
     !('evidence' in data) || !Array.isArray(data.evidence)) {
     throw new Error('O chat recebeu uma resposta incompleta ou em formato inesperado.')
   }
+  accepted()
   return data as Answer
 }

@@ -707,6 +707,8 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
   const [pasteNotice, setPasteNotice] = useState('')
   const transcript = useRef<HTMLDivElement>(null)
   const composerInput = useRef<HTMLTextAreaElement>(null)
+  const sourceMenu = useRef<HTMLDivElement>(null)
+  const sourceButton = useRef<HTMLButtonElement>(null)
   const followLatest = useRef(true)
   const answerRequest = useRef<AbortController>(null)
   const busy = Boolean(pendingQuestion)
@@ -735,6 +737,23 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
     const poll = window.setInterval(load, pendingSources ? 1500 : 12000)
     return () => { active = false; window.clearInterval(poll) }
   }, [session, readSources, pendingSources])
+  useEffect(() => {
+    if (!showSources) return
+    function dismissOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !sourceMenu.current?.contains(event.target)) setShowSources(false)
+    }
+    function dismissOnEscape(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (sourceMenu.current?.contains(document.activeElement)) sourceButton.current?.focus()
+      setShowSources(false)
+    }
+    document.addEventListener('pointerdown', dismissOutside)
+    document.addEventListener('keydown', dismissOnEscape)
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside)
+      document.removeEventListener('keydown', dismissOnEscape)
+    }
+  }, [showSources])
   useLayoutEffect(() => {
     const node = transcript.current
     if (node && followLatest.current) node.scrollTop = node.scrollHeight
@@ -769,7 +788,9 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
     setSendError('')
     composerInput.current?.focus()
     try {
-      const response = await ask(path, token, sent, session, mode, controller.signal)
+      const response = await ask(path, token, sent, session, mode, () => {
+        void readSources().then(setSources).catch(() => undefined)
+      }, controller.signal)
       setItems((old) => [...old, {question: sent, response}])
     } catch (reason) {
       if (controller.signal.aborted) return
@@ -811,17 +832,7 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
       </div>
     </div>
     <footer className="chat-footer">
-      {showSources && <ChatSources key={session} path={path} token={token} session={session} sources={sources}
-        text={sourceText} setText={setSourceText} disabled={!session || archiving} busy={importing} setBusy={setImporting}
-        changed={async (close) => {
-          if (close) {
-            setShowSources(false)
-            setPasteNotice('')
-            composerInput.current?.focus()
-          }
-          setSources(await readSources())
-        }} open={open}/>}
-      <form className="composer" onSubmit={submit}>
+      <div className="composer">
         <div className="composer-modes" role="group" aria-label="Modo da mensagem">
           <button type="button" aria-pressed={mode === 'question'} onClick={() => setMode('question')}>Perguntar</button>
           <button type="button" aria-pressed={mode === 'analysis'} onClick={() => setMode('analysis')}>Analisar afirmação</button>
@@ -830,35 +841,59 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
         {pasteNotice && <p className="notice" role="status">{pasteNotice}</p>}
         {pendingSources && <p className="chat-status" role="status">Aguardando a indexação das fontes.</p>}
         <div className="composer-box">
-          <button className="secondary composer-sources" type="button" onClick={() => setShowSources(!showSources)}
-            aria-expanded={showSources} aria-controls="chat-sources"><Paperclip size={16}/> Fontes</button>
-          <textarea ref={composerInput} aria-label="Pergunta" enterKeyHint="send" value={question}
-            onChange={(event) => { setQuestion(event.target.value); setPasteNotice('') }} maxLength={chatTextLimit}
-            placeholder={mode === 'analysis' ? 'Escreva a afirmação que deseja verificar…' : 'Escreva uma pergunta…'} rows={2}
-            onPaste={(event) => {
-              const pasted = event.clipboardData.getData('text/plain')
-              const {selectionStart, selectionEnd} = event.currentTarget
-              if (question.length - (selectionEnd - selectionStart) + pasted.length <= chatTextLimit) return
-              event.preventDefault()
-              const next = sourceText ? `${sourceText}\n\n${pasted}` : pasted
-              if (next.length > chatTextLimit) {
-                setPasteNotice('O limite é de 3.000 caracteres por mensagem ou fonte colada. Divida o trecho antes de enviar.')
-                return
-              }
-              setSourceText(next)
-              setShowSources(true)
-              setPasteNotice('A colagem foi para Fontes. Adicione o texto e escreva a pergunta aqui.')
+          <div className="source-menu" ref={sourceMenu}
+            onPointerEnter={(event) => { if (event.pointerType === 'mouse') setShowSources(true) }}
+            onPointerLeave={(event) => {
+              const focus = document.activeElement
+              if (event.pointerType === 'mouse' && (focus === sourceButton.current || !event.currentTarget.contains(focus))) setShowSources(false)
             }}
-            onKeyDown={(event) => {
-              if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-              event.preventDefault()
-              if (canSend && !event.repeat) event.currentTarget.form?.requestSubmit()
-            }}/>
-          <button className="primary composer-send" aria-label="Enviar" title="Enviar" disabled={!canSend}><Send size={18}/></button>
+            onBlur={(event) => {
+              if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setShowSources(false)
+            }}>
+            <button ref={sourceButton} className="secondary composer-sources" type="button" onClick={(event) => {
+              const pointer = event.nativeEvent instanceof PointerEvent ? event.nativeEvent.pointerType : ''
+              setShowSources((visible) => pointer === 'mouse' || !visible)
+            }} aria-expanded={showSources} aria-controls="chat-sources"><Paperclip size={16}/> Fontes</button>
+            {showSources && <ChatSources key={session} path={path} token={token} session={session} sources={sources}
+              text={sourceText} setText={setSourceText} disabled={!session || archiving} busy={importing} setBusy={setImporting}
+              changed={async (close) => {
+                if (close) {
+                  setShowSources(false)
+                  setPasteNotice('')
+                  composerInput.current?.focus()
+                }
+                setSources(await readSources())
+              }} open={open}/>}
+          </div>
+          <form className="composer-message" onSubmit={submit}>
+            <textarea ref={composerInput} aria-label="Pergunta" enterKeyHint="send" value={question}
+              onChange={(event) => { setQuestion(event.target.value); setPasteNotice('') }} maxLength={chatTextLimit}
+              placeholder={mode === 'analysis' ? 'Escreva a afirmação que deseja verificar…' : 'Escreva uma pergunta…'} rows={2}
+              onPaste={(event) => {
+                const pasted = event.clipboardData.getData('text/plain')
+                const {selectionStart, selectionEnd} = event.currentTarget
+                if (question.length - (selectionEnd - selectionStart) + pasted.length <= chatTextLimit) return
+                event.preventDefault()
+                const next = sourceText ? `${sourceText}\n\n${pasted}` : pasted
+                if (next.length > chatTextLimit) {
+                  setPasteNotice('O limite é de 3.000 caracteres por mensagem ou fonte colada. Divida o trecho antes de enviar.')
+                  return
+                }
+                setSourceText(next)
+                setShowSources(true)
+                setPasteNotice('A colagem foi para Fontes. Adicione o texto e escreva a pergunta aqui.')
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+                event.preventDefault()
+                if (canSend && !event.repeat) event.currentTarget.form?.requestSubmit()
+              }}/>
+            <button className="primary composer-send" aria-label="Enviar" title="Enviar" disabled={!canSend}><Send size={18}/></button>
+          </form>
         </div>
         <small className="composer-hint"><span>Enter para enviar · Shift+Enter para nova linha</span>
           <span>{question.length.toLocaleString('pt-BR')}/{chatTextLimit.toLocaleString('pt-BR')}</span></small>
-      </form>
+      </div>
     </footer>
     </>}
   </section>

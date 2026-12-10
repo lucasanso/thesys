@@ -53,7 +53,7 @@ export function ChatSources({path, token, session, sources, text, setText, disab
   }
 
   return <section className="chat-sources" id="chat-sources" aria-label="Fontes desta conversa">
-    <p>As fontes importadas aqui ficam nesta conversa. A biblioteca de artigos do projeto também é consultada.</p>
+    <p>O texto colado vale para a próxima mensagem. PDFs e DOCX ficam nesta conversa.</p>
     <form className="chat-source-import" onSubmit={(event) => void submit(event, 'files')}>
       <label>Arquivos PDF ou DOCX<input name="files" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple required disabled={disabled || busy}/></label>
       <button className="secondary" disabled={disabled || busy}><Upload size={15}/> Importar arquivos</button>

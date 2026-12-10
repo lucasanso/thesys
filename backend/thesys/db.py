@@ -79,6 +79,7 @@ def initialize():
             kind TEXT NOT NULL, format TEXT NOT NULL, name TEXT NOT NULL, sha TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'queued', metadata TEXT NOT NULL DEFAULT '{}', error TEXT,
             created TEXT DEFAULT CURRENT_TIMESTAMP, chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE,
+            chat_consumed INTEGER NOT NULL DEFAULT 0,
             UNIQUE(project, kind, sha)
         );
         CREATE TABLE IF NOT EXISTS pages (
@@ -169,10 +170,20 @@ def initialize():
         CREATE INDEX IF NOT EXISTS usage_run ON usage(project, run);
         """)
         conn.execute("BEGIN IMMEDIATE")
-        if "chat_session" not in {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}:
+        document_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
+        if "chat_session" not in document_columns:
             conn.execute("ALTER TABLE documents ADD COLUMN chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE")
         if "session" not in {row["name"] for row in conn.execute("PRAGMA table_info(chat)")}:
             conn.execute("ALTER TABLE chat ADD COLUMN session TEXT REFERENCES chat_sessions ON DELETE CASCADE")
+        if "chat_consumed" not in document_columns:
+            conn.execute("ALTER TABLE documents ADD COLUMN chat_consumed INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""UPDATE documents AS d SET chat_consumed=1
+                WHERE d.chat_session IS NOT NULL AND d.format='txt' AND (
+                    EXISTS(SELECT 1 FROM chat_jobs j, json_each(j.payload,'$.documents') doc
+                           WHERE j.session=d.chat_session AND doc.value=d.id)
+                    OR EXISTS(SELECT 1 FROM chat c, json_each(c.response,'$.evidence') evidence
+                              WHERE c.session=d.chat_session AND json_extract(evidence.value,'$.document')=d.id)
+                )""")
         if "chat_session" not in {row["name"] for row in conn.execute("PRAGMA table_info(cache)")}:
             conn.execute("PRAGMA secure_delete=ON")
             conn.execute("ALTER TABLE cache ADD COLUMN chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE")

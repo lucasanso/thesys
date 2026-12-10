@@ -48,8 +48,8 @@ def test_sources_and_history_stay_in_their_session_and_expire(tmp_path, monkeypa
             ("files", ("fonte.docx", docx(word_text), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
         ])
         assert upload.status_code == 202
-        pasted = client.post(path + "/sources/text", headers=headers,
-                             json={"name": "Trecho", "text": "Uma nota privada sobre o tratamento estatístico."})
+        note = {"name": "Trecho", "text": "Uma nota privada sobre o tratamento estatístico de Cedrom."}
+        pasted = client.post(path + "/sources/text", headers=headers, json=note)
         assert pasted.status_code == 202
         assert client.get(f"/projects/{project}/documents").json() == []
         assert client.post(path, headers=headers, json={"question": "Cedrom"}).status_code == 409
@@ -57,11 +57,13 @@ def test_sources_and_history_stay_in_their_session_and_expire(tmp_path, monkeypa
             assert worker.process_once()
         sources = client.get(path + "/sources", headers=headers).json()
         assert {row["format"] for row in sources if row["status"] == "ready"} == {"pdf", "txt", "docx"}
+        text_id = pasted.json()["id"]
         word_id = next(source["id"] for source in sources if source["format"] == "docx")
         submit_headers = {**headers, "Accept": "application/json", "Prefer": "respond-async", "Idempotency-Key": "retry-502"}
         queued = client.post(path, headers=submit_headers, json={"question": "Cedrom"})
         assert queued.status_code == 202
         job = queued.json()["job"]
+        assert {row["format"] for row in client.get(path + "/sources", headers=headers).json()} == {"pdf", "docx"}
         assert client.post(path, headers=submit_headers, json={"question": "Cedrom"}).json()["job"] == job
         assert client.post(path, headers=submit_headers, json={"question": "Pergunta diferente"}).status_code == 409
         detail_job = path + "/jobs/" + job
@@ -72,6 +74,22 @@ def test_sources_and_history_stay_in_their_session_and_expire(tmp_path, monkeypa
         assert processed["status"] == "completed"
         grounded = processed["response"]
         assert any(word_text == quote["quote"] and quote["format"] == "docx" for quote in grounded["evidence"])
+        assert any(quote["document"] == text_id for quote in grounded["evidence"])
+        assert client.get(f"/documents/{text_id}/pages/1").json()["text"] == note["text"]
+        with db.db() as conn:
+            conn.execute("ALTER TABLE documents DROP COLUMN chat_consumed")
+        db.initialize()
+        assert {row["format"] for row in client.get(path + "/sources", headers=headers).json()} == {"pdf", "docx"}
+        second = client.post(path, headers={**headers, "Accept": "application/json"}, json={"question": "Cedrom"}).json()
+        assert {quote["document"] for quote in second["evidence"]} == {word_id}
+        reused = client.post(path + "/sources/text", headers=headers, json=note).json()
+        assert reused["id"] == text_id and not reused.get("duplicate")
+        assert client.post(path, headers=submit_headers, json={"question": "Cedrom"}).json()["job"] == job
+        db.initialize()
+        assert any(row["id"] == text_id for row in client.get(path + "/sources", headers=headers).json())
+        third = client.post(path, headers={**headers, "Accept": "application/json"}, json={"question": "Cedrom"}).json()
+        assert any(quote["document"] == text_id for quote in third["evidence"])
+        assert {row["format"] for row in client.get(path + "/sources", headers=headers).json()} == {"pdf", "docx"}
         assert client.get(f"/documents/{word_id}/pages/1").json()["text"] == word_text
         assert client.patch(f"/projects/{project}", json={"consent": True}).is_success
         save_response(project, "chat-cache", {"text": "Resposta privada", "evidence": []}, session=active)
@@ -88,7 +106,9 @@ def test_sources_and_history_stay_in_their_session_and_expire(tmp_path, monkeypa
         summaries = client.get(path + "/archive").json()
         assert len(summaries) == 1 and summaries[0]["title"] == "Cedrom"
         detail = path + "/archive/" + active
-        assert client.get(detail).json()["messages"] == [{"question": "Cedrom", "response": grounded}]
+        archive = client.get(detail).json()
+        assert [turn["response"] for turn in archive["messages"]] == [grounded, second, third]
+        assert {row["format"] for row in archive["sources"]} == {"pdf", "docx"}
         assert client.get(detail, headers=OTHER).status_code == 404
         assert client.get(f"/documents/{word_id}/pages/1", headers=OTHER).status_code == 404
 

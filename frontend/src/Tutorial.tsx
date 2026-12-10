@@ -13,7 +13,7 @@ export function Tutorial() {
     <section className="panel tutorial">
       <h2>O que cada ferramenta verifica</h2>
       <dl>
-        <dt>Chat com fontes</dt><dd>Em Fontes, adicione PDF, DOCX ou texto à conversa. Use Perguntar para consultar o material ou Analisar afirmação para classificar uma frase verificável. As respostas citam trechos recuperados. Novo chat arquiva a conversa e seus anexos por 30 dias.</dd>
+        <dt>Chat com fontes</dt><dd>Passe o mouse sobre Fontes ou acione o botão por toque ou teclado. PDFs e DOCX ficam na conversa. Um texto colado serve de fonte para a próxima mensagem. Use Perguntar para consultar o material ou Analisar afirmação para classificar uma frase verificável. Novo chat arquiva a conversa e suas evidências por 30 dias.</dd>
         <dt>Auditoria factual</dt><dd>Compara cada afirmação com a referência indicada e pode apontar sustentação, apoio parcial, contradição ou falta de sustentação. Uma referência ausente ou evidência inconclusiva gera indeterminada.</dd>
         <dt>Confiança estimada</dt><dd>O índice de 0 a 100 leva em conta a evidência literal, a identificação da referência, a confirmação em segunda leitura quando disponível e as pendências. Ele orienta a revisão e ainda carece de calibração com teses reais.</dd>
         <dt>Risco de plágio</dt><dd>Mostra coincidências de pelo menos 15 palavras consecutivas com artigos indexados no projeto. Trechos entre aspas recebem uma indicação própria. Confira o crédito e o contexto no original.</dd>

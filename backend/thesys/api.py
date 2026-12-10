@@ -271,7 +271,10 @@ def delete_project(project: str, user: User):
 
 
 def doc_json(row):
-    return {**dict(row), "metadata": json.loads(row["metadata"])}
+    data = dict(row)
+    data.pop("chat_consumed", None)
+    data["metadata"] = json.loads(row["metadata"])
+    return data
 
 
 @app.get("/projects/{project}/documents")
@@ -296,6 +299,9 @@ def save(conn, project, kind, format, name, content, *, session=None):
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
                                 (project, kind, sha)).fetchone()
     if existing:
+        if session is not None and format == "txt" and existing["chat_consumed"]:
+            conn.execute("UPDATE documents SET chat_consumed=0 WHERE id=?", (existing["id"],))
+            return doc_json(existing)
         return {**doc_json(existing), "duplicate": True}
     doc = identifier()
     destination = original(project, doc, format)
@@ -811,7 +817,8 @@ def archive_chat(project: str, user: User, expected: ChatSessionHeader = None):
 
 
 def chat_sources(conn, session):
-    return [doc_json(row) for row in conn.execute("SELECT * FROM documents WHERE chat_session=? ORDER BY rowid DESC", (session,))]
+    return [doc_json(row) for row in conn.execute("""SELECT * FROM documents WHERE chat_session=?
+                    AND chat_consumed=0 ORDER BY rowid DESC""", (session,))]
 
 
 def project_chat(project, user, expected):
@@ -849,7 +856,7 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
          idempotency_key: Annotated[str | None, Header(min_length=1, max_length=100)] = None):
     asynchronous = prefer.strip().lower() == "respond-async"
     with db() as conn:
-        conn.execute("BEGIN IMMEDIATE" if asynchronous else "BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
         owned = project_for(conn, project, user)
         session = active_chat(conn, project, expected)
         if asynchronous and idempotency_key:
@@ -862,13 +869,17 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
                 ):
                     raise HTTPException(409, "Esta solicitação já foi usada com outra pergunta.")
                 return JSONResponse({"job": previous["id"]}, status_code=202)
-        if conn.execute("SELECT 1 FROM documents WHERE chat_session=? AND status IN ('queued','running') LIMIT 1",
+        if conn.execute("""SELECT 1 FROM documents WHERE chat_session=? AND chat_consumed=0
+                          AND status IN ('queued','running') LIMIT 1""",
                         (session,)).fetchone():
             raise HTTPException(409, "Aguarde a indexação das fontes desta conversa antes de enviar a pergunta.")
         docs = [row[0] for row in conn.execute(
             """SELECT id FROM documents WHERE project=? AND status='ready'
-               AND (kind='article' OR chat_session=?)""", (project, session)
+               AND (kind='article' OR (chat_session=? AND chat_consumed=0))""", (project, session)
         )]
+        # Keep the saved source IDs readable for this answer and its history only.
+        conn.execute("""UPDATE documents SET chat_consumed=1 WHERE chat_session=? AND format='txt'
+                        AND status='ready' AND chat_consumed=0""", (session,))
         if asynchronous:
             job = identifier()
             payload = {"question": request.question, "language": request.language, "documents": docs, "mode": request.mode}
