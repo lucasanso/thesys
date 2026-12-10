@@ -4,6 +4,12 @@ O MVP apoia um pesquisador. A biblioteca, os documentos originais e os relatóri
 
 O fluxo começa pela importação da biblioteca e da tese. O pesquisador seleciona o escopo, inicia uma auditoria e revisa as afirmações, classificações e evidências no PDF. O índice de fidelidade usa as classes sustentada, parcial, contraditória e não sustentada. A cobertura inclui também os casos indeterminados no denominador.
 
+Para revisar um trecho colado da tese, importe os artigos citados na Biblioteca e forneça as referências em **Mais opções de escopo** quando estiverem fora do trecho. A auditoria confronta afirmações verificáveis com passagens da fonte citada. Uma citação ausente, ambígua ou sem fonte disponível fica indeterminada. Alertas de contradição e falta de sustentação exigem evidência para revisão humana.
+
+A [análise de estilo](analise-de-estilo.md) pode ser executada sobre o mesmo trecho em **Ferramentas**. O índice estilístico sinaliza padrões de escrita. Percentuais dependem de uma calibração validada para um corpus comparável, e a autoria continua a exigir avaliação humana.
+
+A fidelidade às referências cobre afirmações localizadas nas fontes. A coerência interna entre passagens da tese e a aderência dos conceitos, hipóteses e métodos ao referencial teórico completo seguem como critérios de revisão humana.
+
 A validação científica requer pelo menos 100 afirmações anotadas por especialistas. As metas iniciais são Recall@20 de 95%, macro-F1 de 0,85 e precisão de 95% nos alertas de contradição. A equipe deve também validar isolamento entre projetos, restauração de backup e desempenho na máquina de implantação. O resultado serve à revisão assistida por um orientador humano.
 
 A [especificação v1.2](requisitos_orientador_academico_v1_2.docx) detalha os requisitos, a arquitetura e os critérios de liberação.

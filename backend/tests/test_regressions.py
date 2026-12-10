@@ -1,7 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import pytest
 from fastapi.testclient import TestClient
+from starlette.concurrency import run_in_threadpool
 
-from thesys import db, worker
+from thesys import api, db, worker
 from thesys.api import app
 from thesys.audit import indeterminate, references, split_thesis
 from thesys.llm import Paused
@@ -39,9 +43,101 @@ def test_upload_limits_validation_and_private_http_responses(project):
     wrong = client.post(path + "/documents", headers={"Authorization": "Bearer wrong"},
                         files={"files": ("artigo.pdf", b"", "application/pdf")})
     assert wrong.status_code == 401 and wrong.headers["Cache-Control"] == "no-store"
-    files = [("files", (f"text-{i}.pdf", b"", "application/pdf")) for i in range(11)]
-    assert client.post(path + "/documents", files=files).status_code == 400
+    files = [("files", (f"text-{i}.pdf", b"", "application/pdf")) for i in range(101)]
+    excess = client.post(path + "/documents", files=files)
+    assert excess.status_code == 400 and "100" in excess.json()["detail"]
     assert client.get(path + "/documents").json() == []
+
+
+def test_pdf_batch_waits_for_every_file(project):
+    client, path = project
+    endpoint = path + "/documents"
+    files = [("files", (f"{i}.pdf", f"%PDF-1.7\n% {i}".encode(), "application/pdf")) for i in range(100)]
+    upload = client.post(endpoint, files=files)
+    assert upload.status_code == 202
+    assert len(upload.json()["documents"]) == 100
+    following = {"files": ("seguinte.pdf", b"%PDF-1.7\n% seguinte", "application/pdf")}
+    assert client.post(endpoint, files=following).status_code == 409
+
+    project_id = path.rsplit("/", 1)[-1]
+    last = upload.json()["documents"][-1]["id"]
+    with db.db() as conn:
+        conn.execute("UPDATE documents SET status='ready' WHERE project=?", (project_id,))
+        conn.execute("UPDATE documents SET status='running' WHERE id=?", (last,))
+    assert client.post(endpoint, files=following).status_code == 409
+    with db.db() as conn:
+        conn.execute("UPDATE documents SET status='failed' WHERE id=?", (last,))
+    assert client.post(endpoint, files=following).status_code == 202
+    assert len(client.get(endpoint).json()) == 101
+
+
+def test_simultaneous_pdf_batches_are_isolated_by_project(project, monkeypatch):
+    client, path = project
+    started, finish = Event(), Event()
+    parse = api.MultiPartParser.parse
+
+    async def delayed(parser):
+        if parser.headers.get("x-test-upload") == "slow":
+            started.set()
+            assert await run_in_threadpool(finish.wait, 8)
+        return await parse(parser)
+
+    monkeypatch.setattr(api.MultiPartParser, "parse", delayed)
+    files = {"files": ("amostra.pdf", b"%PDF-1.7\n", "application/pdf")}
+    other = client.post("/projects", json={"name": "Outro"}).json()["id"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(client.post, path + "/documents", files=files, headers={"x-test-upload": "slow"})
+        try:
+            assert started.wait(5)
+            assert client.post(path + "/documents", files=files).status_code == 409
+            assert client.post(f"/projects/{other}/documents", files=files).status_code == 202
+        finally:
+            finish.set()
+        assert first.result(timeout=5).status_code == 202
+
+
+def test_chunked_pdf_upload_enforces_total_body_limit(project, monkeypatch):
+    client, path = project
+    monkeypatch.setattr(api, "MAX_UPLOAD", 32)
+    endpoint = path + "/documents"
+    header = b'--fixture\r\nContent-Disposition: form-data; name="files"; filename="test.pdf"\r\n\r\n%PDF-1.7\n'
+    body = iter((header, b"x" * (1024 * 1024 + 4000), b"\r\n--fixture--\r\n"))
+    oversized = client.post(endpoint, content=body, headers={"Content-Type": "multipart/form-data; boundary=fixture"})
+    assert oversized.status_code == 413
+    assert client.get(endpoint).json() == []
+    retry = client.post(endpoint, files={"files": ("test.pdf", b"%PDF-1.7\n", "application/pdf")})
+    assert retry.status_code == 202
+
+
+def test_duplicate_pdf_is_identified_by_contents_across_document_types(project):
+    client, path = project
+    endpoint = path + "/documents"
+    content = b"%PDF-1.7\n% Mesmo arquivo."
+    batch = [("files", (name, content, "application/pdf")) for name in ("original.pdf", "renomeado.pdf")]
+    first, duplicate = client.post(endpoint, files=batch, data={"kind": "thesis"}).json()["documents"]
+    assert not first.get("duplicate") and duplicate["duplicate"]
+    assert duplicate["id"] == first["id"]
+    with db.db() as conn:
+        conn.execute("UPDATE documents SET status='ready' WHERE id=?", (first["id"],))
+    retry = client.post(endpoint, files=batch[:1], data={"kind": "article"}).json()["documents"][0]
+    assert retry["duplicate"] and retry["id"] == first["id"] and retry["kind"] == "thesis"
+    assert len(client.get(endpoint).json()) == 1
+
+
+def test_legacy_copies_of_the_thesis_do_not_enter_its_evidence_corpus(project):
+    client, path = project
+    thesis = client.post(path + "/text", json={"name": "Trecho", "text": "A afirmação (Silva, 2024)."}).json()["id"]
+    assert worker.process_once()
+    with db.db() as conn:
+        conn.execute("""INSERT INTO documents(id,project,kind,format,name,sha,status)
+                        SELECT 'legacy-copy',project,'article','pdf','cópia',sha,'ready' FROM documents WHERE id=?""", (thesis,))
+        conn.execute("""INSERT INTO documents(id,project,kind,format,name,sha,status)
+                        SELECT 'reference',project,'article','pdf','fonte','different','ready' FROM documents WHERE id=?""", (thesis,))
+    scope = {"document": thesis, "bibliography": "Silva, 2024. Referência."}
+    assert client.post(path + "/audits/preview", json=scope).json()["corpus_size"] == 1
+    assert client.patch(path, json={"consent": True}).is_success
+    run = client.post(path + "/audits", json=scope).json()["id"]
+    assert client.get('/audits/' + run).json()["corpus_size"] == 1
 
 
 @pytest.mark.parametrize("configuration", ['{"teste":', '[]'])

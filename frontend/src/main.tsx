@@ -265,6 +265,7 @@ function Overview({project, documents, runs, go, openRun, startAudit}: {
 }
 
 type Fail = (reason: unknown) => void
+const maxBatchPdfs = 100
 const searchForm = (value: string) => value.toLocaleLowerCase('pt-BR').normalize('NFD').replace(/\p{M}/gu, '')
 
 function Library({project, documents, token, refresh, fail, open, compare}: {
@@ -277,23 +278,33 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [entryMode, setEntryMode] = useState<'pdf' | 'text'>('pdf')
   const [shownKind, setShownKind] = useState<'all' | 'article' | 'thesis'>('all')
   const [busy, setBusy] = useState(false)
+  const [fileCount, setFileCount] = useState(0)
   const [editing, setEditing] = useState<string>()
+  const pendingPdfs = documents.filter((doc) => doc.format === 'pdf' && ['queued', 'running'].includes(doc.status)).length
+  const tooManyFiles = fileCount > maxBatchPdfs
   const query = searchForm(filter.trim())
   const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
     searchForm([doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, doc.metadata.year].join(' ')).includes(query))
 
   async function importDocs(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (busy || pendingPdfs || tooManyFiles) return
     const form = event.currentTarget
     const data = new FormData(form)
     setBusy(true); setMessage('')
     try {
       const response = await request('/projects/' + project.id + '/documents', token, {method: 'POST', body: data})
       const result = await response.json() as {documents: {name: string; error?: string; duplicate?: boolean}[]}
-      setMessage(result.documents.map((doc) => doc.name + ' · ' + (doc.error ?? (doc.duplicate ? 'Duplicado' : 'Adicionado à fila'))).join('\n'))
+      const failures = result.documents.filter((doc) => doc.error)
+      const duplicates = result.documents.filter((doc) => doc.duplicate).length
+      const accepted = result.documents.length - failures.length - duplicates
+      const summary = `${accepted} na fila · ${duplicates} ${duplicates === 1 ? 'duplicado' : 'duplicados'} · `
+        + `${failures.length} ${failures.length === 1 ? 'recusado' : 'recusados'}`
+      setMessage([summary, ...failures.map((doc) => doc.name + ' · ' + doc.error)].join('\n'))
       form.reset()
+      setFileCount(0)
       await refresh()
-    } catch (reason) { fail(reason) }
+    } catch (reason) { fail(reason); await refresh().catch(() => undefined) }
     finally { setBusy(false) }
   }
 
@@ -305,14 +316,22 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
     <Panel title="Adicionar documentos">
       <div className="mode-select" role="group" aria-label="Forma de importação">
         <button className="secondary" aria-pressed={entryMode === 'pdf'} disabled={busy} onClick={() => setEntryMode('pdf')}>Arquivos PDF</button>
-        <button className="secondary" aria-pressed={entryMode === 'text'} disabled={busy} onClick={() => setEntryMode('text')}>Colar texto da tese</button>
+        <button className="secondary" aria-pressed={entryMode === 'text'} disabled={busy} onClick={() => { setEntryMode('text'); setFileCount(0) }}>Colar texto da tese</button>
       </div>
       {entryMode === 'pdf' ?
         <form className="stack" onSubmit={importDocs}>
-          <label>Tipo de documento<select name="kind" value={kind} onChange={(e) => setKind(e.target.value)}><option value="article">Artigos científicos</option><option value="thesis">Tese</option></select></label>
-          <label>Arquivos PDF<input type="file" name="files" accept=".pdf,application/pdf" multiple required aria-describedby="upload-limit"/></label>
-          <small id="upload-limit">Até 10 PDFs por lote.</small>
-          <button className="primary" disabled={busy}><Upload size={16}/>{busy ? 'Enviando…' : 'Importar PDFs'}</button>
+          <label>Tipo de documento<select name="kind" value={kind} disabled={busy || pendingPdfs > 0} onChange={(e) => setKind(e.target.value)}><option value="article">Artigos científicos</option><option value="thesis">Tese</option></select></label>
+          <label>Arquivos PDF<input type="file" name="files" accept=".pdf,application/pdf" multiple required
+            disabled={busy || pendingPdfs > 0} aria-invalid={tooManyFiles} aria-describedby="upload-limit"
+            onChange={(event) => setFileCount(event.currentTarget.files?.length ?? 0)}/></label>
+          <small id="upload-limit">Até {maxBatchPdfs} PDFs por lote.</small>
+          {tooManyFiles && <p className="notice error" role="alert">Selecione até {maxBatchPdfs} PDFs. Você selecionou {fileCount}.</p>}
+          {pendingPdfs > 0 && <p className="notice" role="status">
+            {pendingPdfs} {pendingPdfs === 1 ? 'PDF pendente' : 'PDFs pendentes'}. Aguarde o processamento para enviar outro lote.
+          </p>}
+          <button className="primary" disabled={busy || pendingPdfs > 0 || tooManyFiles}>
+            <Upload size={16}/>{busy ? 'Enviando…' : 'Importar PDFs'}
+          </button>
         </form>
       :
         <form className="stack" onSubmit={async (e) => {

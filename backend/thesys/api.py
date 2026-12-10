@@ -1,11 +1,12 @@
 import csv
+import fcntl
 import hashlib
 import hmac
 import io
 import json
 import os
 import shutil
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,6 +17,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .audit import CLASSES, Quote, citation_preview, literal_evidence, metrics, split_thesis
 from .crossref import CrossrefUnavailable, lookup as lookup_crossref
@@ -27,7 +29,8 @@ from .revision import MAX_CHARACTERS as MAX_REVISION_CHARACTERS, compare as comp
 from .style_analysis import MIN_SENTENCES, MIN_WORDS, VERSION as STYLE_VERSION, configured_calibration, inspect_excerpt, windows
 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
-MAX_FILES = 10
+MAX_FILES = 100
+PDF_BATCH_BUSY = "Aguarde a conclusão do lote de PDFs deste projeto para enviar outro."
 TRIMMED = Annotated[str, StringConstraints(strip_whitespace=True)]
 
 
@@ -248,21 +251,26 @@ def documents(project: str, user: User):
 
 def save(conn, project, kind, format, name, content):
     sha = hashlib.sha256(content).hexdigest()
-    existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
-                            (project, kind, sha)).fetchone()
+    if format == "pdf":
+        existing = conn.execute("""SELECT * FROM documents WHERE project=? AND format='pdf' AND sha=?
+                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, kind)).fetchone()
+    else:
+        existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
+                                (project, kind, sha)).fetchone()
     if existing:
         return {**doc_json(existing), "duplicate": True}
     doc = identifier()
     destination = original(project, doc, format)
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with destination.open("xb") as stream:
-        stream.write(content)
-    destination.chmod(0o600)
+    stream = destination.open("xb")
     try:
+        with stream:
+            stream.write(content)
+        destination.chmod(0o600)
         conn.execute("INSERT INTO documents(id,project,kind,format,name,sha) VALUES (?,?,?,?,?,?)",
                      (doc, project, kind, format, name, sha))
     except Exception:
-        destination.unlink()
+        destination.unlink(missing_ok=True)
         raise
     return doc_json(conn.execute("SELECT * FROM documents WHERE id=?", (doc,)).fetchone())
 
@@ -271,20 +279,63 @@ def save(conn, project, kind, format, name, content):
 async def upload(project: str, user: User, request: Request):
     await run_in_threadpool(check_project, project, user)
     limit = MAX_FILES * MAX_UPLOAD + 1024 * 1024
+    too_large = "O lote excede o limite de upload."
     content_length = request.headers.get("content-length", "")
     if content_length.isdecimal() and int(content_length) > limit:
-        raise HTTPException(413, "O lote excede o limite de upload.")
-    async with request.form(max_files=MAX_FILES, max_fields=1, max_part_size=1024) as form:
-        files = form.getlist("files")
-        kind = form.get("kind", "article")
-        if kind not in ("article", "thesis") or not files or not all(isinstance(file, UploadFile) for file in files):
-            raise HTTPException(422, "Envie até 10 PDFs e selecione um tipo de documento válido.")
-        return {"documents": await run_in_threadpool(save_uploads, project, user, files, kind)}
+        raise HTTPException(413, too_large)
+    invalid = f"Envie de 1 a {MAX_FILES} PDFs e selecione um tipo de documento válido."
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(422, invalid)
+
+    async def limited_body():
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > limit:
+                raise HTTPException(413, too_large)
+            yield chunk
+
+    with pdf_upload_lock(project):
+        await run_in_threadpool(check_pdf_queue, project, user)
+        parser = MultiPartParser(request.headers, limited_body(), max_files=MAX_FILES, max_fields=1, max_part_size=1024)
+        try:
+            form = await parser.parse()
+        except MultiPartException:
+            raise HTTPException(400, invalid) from None
+        try:
+            files = form.getlist("files")
+            kind = form.get("kind", "article")
+            if kind not in ("article", "thesis") or not files or not all(isinstance(file, UploadFile) for file in files):
+                raise HTTPException(422, invalid)
+            return {"documents": await run_in_threadpool(save_uploads, project, user, files, kind)}
+        finally:
+            await form.close()
 
 
 def check_project(project, user):
     with db() as conn:
         project_for(conn, project, user)
+
+
+@contextmanager
+def pdf_upload_lock(project):
+    # Keep the lock inode outside the project folder, including if the project is deleted.
+    folder = original(project, "", "pdf").parents[1] / ".upload-locks"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (folder / (project + ".lock")).open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HTTPException(409, PDF_BATCH_BUSY) from None
+        yield
+
+
+def check_pdf_queue(project, user):
+    with db() as conn:
+        project_for(conn, project, user)
+        if conn.execute("""SELECT 1 FROM documents WHERE project=? AND format='pdf'
+                           AND status IN ('queued','running') LIMIT 1""", (project,)).fetchone():
+            raise HTTPException(409, PDF_BATCH_BUSY)
 
 
 def save_uploads(project, user, files, kind):
@@ -475,10 +526,11 @@ def scope_plan(conn, project, user, scope):
     return own, fields, parts, bibliography
 
 
-def corpus_for(conn, project):
+def corpus_for(conn, project, thesis):
     return [doc_json(row) for row in conn.execute(
-        "SELECT id,sha,metadata FROM documents WHERE project=? AND kind='article' AND status='ready' ORDER BY id",
-        (project,)
+        """SELECT id,sha,metadata FROM documents WHERE project=? AND kind='article' AND status='ready'
+           AND sha <> (SELECT sha FROM documents WHERE id=?) ORDER BY id""",
+        (project, thesis),
     )]
 
 
@@ -486,7 +538,7 @@ def corpus_for(conn, project):
 def preview_audit(project: str, scope: Scope, user: User):
     with db() as conn:
         own, _, parts, bibliography = scope_plan(conn, project, user, scope)
-        corpus = corpus_for(conn, project)
+        corpus = corpus_for(conn, project, scope.document)
     return {"parts": len(parts), "pages": len({part["page"] for part in parts}),
             "review_pages": sorted({part["page"] for part in parts if part["review"]}),
             "corpus_size": len(corpus), "has_references": bool(bibliography),
@@ -514,7 +566,7 @@ def queue(project: str, scope: Scope, user: User,
         _, fields, parts, bibliography = scope_plan(conn, project, user, scope)
         if not bibliography and not scope.context.strip():
             raise HTTPException(422, "Informe as referências bibliográficas ou descreva o contexto do trecho.")
-        corpus = corpus_for(conn, project)
+        corpus = corpus_for(conn, project, scope.document)
         run = identifier()
         conn.execute("""INSERT INTO audits(id,project,document,scope,corpus,bibliography,model,prompt,total)
                         VALUES (?,?,?,?,?,?,?,?,?)""",
