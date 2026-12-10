@@ -162,7 +162,7 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
                 ranked[item] = ranked.get(item, 0) + 1 / (60 + index)
         ids = sorted(ranked, key=ranked.get, reverse=True)[:candidate_limit]
         rows = conn.execute("""
-            SELECT c.*, d.name, p.printed, p.review FROM chunks c JOIN documents d ON d.id=c.document
+            SELECT c.*, d.name, d.format, p.printed, p.review FROM chunks c JOIN documents d ON d.id=c.document
             JOIN pages p ON p.document=c.document AND p.number=c.page
             WHERE d.project=? AND d.status='ready' AND c.id IN (SELECT value FROM json_each(?))
                   AND d.id IN (SELECT value FROM json_each(?))

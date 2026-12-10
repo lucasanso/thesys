@@ -100,7 +100,20 @@ def check(url, token, folder, chromium, verify_crossref):
         page.get_by_label("Texto", exact=True).fill(STYLE_SAMPLE)
         page.get_by_role("button", name="Adicionar à biblioteca").click()
         expect(page.get_by_text("Trecho adicionado à fila.", exact=True)).to_be_visible()
+        page.get_by_role("button", name="Chat", exact=True).click()
+        question_field = page.get_by_role("textbox", name="Pergunta", exact=True)
+        long_source = "Trecho de teste para a biblioteca desta conversa. " * 48
+        question_field.evaluate("""(field, text) => {
+            const data = new DataTransfer()
+            data.setData('text/plain', text)
+            field.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}))
+        }""", long_source)
+        expect(page.get_by_role("textbox", name="Texto como fonte", exact=True)).to_have_value(long_source)
+        expect(question_field).to_have_value("")
+        question_field.press_sequentially("Qual é a conclusão?")
+        expect(question_field).to_have_value("Qual é a conclusão?")
         if verify_crossref:
+            page.get_by_role("button", name="Biblioteca", exact=True).click()
             page.get_by_role("button", name="Arquivos PDF", exact=True).click()
             upload(page, "article", [article], 3)
             page.get_by_role("combobox", name="Filtrar por tipo").select_option("article")
@@ -148,7 +161,7 @@ def check(url, token, folder, chromium, verify_crossref):
 
             with page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/chat")) as answer:
                 send.click()
-            assert answer.value.ok and answer.value.headers["content-type"].startswith("application/json")
+            assert answer.value.status == 202 and answer.value.headers["content-type"].startswith("application/json")
             expect(page.get_by_role("alert")).to_have_count(0)
             expect(page.get_by_text("Encontrei trechos para conferência.", exact=False)).to_be_visible(timeout=30_000)
             page.get_by_role("button", name="artigo-doi.pdf · p. 1", exact=True).click()

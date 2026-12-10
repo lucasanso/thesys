@@ -1,12 +1,15 @@
+import asyncio
 import csv
 import fcntl
 import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import shutil
-from contextlib import asynccontextmanager, contextmanager
+import sqlite3
+from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -19,25 +22,46 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from .audit import CLASSES, Quote, citation_preview, literal_evidence, metrics, split_thesis
+from .audit import CLASSES, citation_preview, metrics, split_thesis
+from .chat_answers import answer_chat, record_chat
+from .chat_sources import clean_chat_archives
 from .crossref import CrossrefUnavailable, lookup as lookup_crossref
-from .db import db, dump, identifier, initialize, original
-from .llm import (PROMPT_VERSION, STRING, Paused, array, cached_response, call, digest,
-                  inference_identity, model, object_schema, save_response)
-from .retrieval import clear_vectors, retrieve
+from .db import CHAT_RETENTION, create_chat_session, db, dump, identifier, initialize, original
+from .llm import PROMPT_VERSION, digest, inference_identity, model
+from .retrieval import clear_vectors
 from .revision import MAX_CHARACTERS as MAX_REVISION_CHARACTERS, compare as compare_revisions
 from .style_analysis import MIN_SENTENCES, MIN_WORDS, VERSION as STYLE_VERSION, configured_calibration, inspect_excerpt, windows
 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
 MAX_FILES = 100
 PDF_BATCH_BUSY = "Aguarde a conclusão do lote de PDFs deste projeto para enviar outro."
+CHAT_SESSION_HEADER = "X-Thesys-Chat-Session"
+CHAT_PURGE_INTERVAL = 60
 TRIMMED = Annotated[str, StringConstraints(strip_whitespace=True)]
+ChatSessionHeader = Annotated[str | None, Header(alias=CHAT_SESSION_HEADER, max_length=64)]
+LOG = logging.getLogger(__name__)
+
+
+async def purge_chat_archives():
+    while True:
+        await asyncio.sleep(CHAT_PURGE_INTERVAL)
+        try:
+            await run_in_threadpool(clean_chat_archives)
+        except sqlite3.Error:
+            LOG.exception("Falha ao expurgar conversas arquivadas")
 
 
 @asynccontextmanager
 async def lifespan(_):
     initialize()
-    yield
+    await run_in_threadpool(clean_chat_archives)
+    cleanup = asyncio.create_task(purge_chat_archives())
+    try:
+        yield
+    finally:
+        cleanup.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup
 
 
 app = FastAPI(title="Thesys", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -79,7 +103,10 @@ def project_for(conn, project, user):
 
 def document_for(conn, document, user):
     row = conn.execute("""SELECT d.* FROM documents d JOIN projects p ON p.id=d.project
-                          WHERE d.id=? AND p.owner=?""", (document, user)).fetchone()
+                          WHERE d.id=? AND p.owner=? AND (d.chat_session IS NULL OR EXISTS
+                            (SELECT 1 FROM chat_sessions s WHERE s.id=d.chat_session AND
+                             (s.archived_at IS NULL OR s.archived_at > datetime('now', ?))))""",
+                       (document, user, CHAT_RETENTION)).fetchone()
     if not row:
         raise HTTPException(404, "Documento não encontrado.")
     return dict(row)
@@ -205,6 +232,7 @@ def create_project(request: Project, user: User):
     project = identifier()
     with db() as conn:
         conn.execute("INSERT INTO projects(id,owner,name) VALUES (?,?,?)", (project, user, request.name.strip()))
+        create_chat_session(conn, project)
         return project_for(conn, project, user)
 
 
@@ -245,14 +273,18 @@ def documents(project: str, user: User):
     with db() as conn:
         project_for(conn, project, user)
         return [doc_json(row) for row in conn.execute(
-            "SELECT * FROM documents WHERE project=? ORDER BY created DESC,rowid DESC", (project,)
+            "SELECT * FROM documents WHERE project=? AND chat_session IS NULL ORDER BY created DESC,rowid DESC", (project,)
         )]
 
 
-def save(conn, project, kind, format, name, content):
+def save(conn, project, kind, format, name, content, *, session=None):
     sha = hashlib.sha256(content).hexdigest()
-    if format == "pdf":
-        existing = conn.execute("""SELECT * FROM documents WHERE project=? AND format='pdf' AND sha=?
+    if session is not None:
+        sha = digest([session, sha])
+        existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind='chat' AND sha=?",
+                                (project, sha)).fetchone()
+    elif format == "pdf":
+        existing = conn.execute("""SELECT * FROM documents WHERE project=? AND chat_session IS NULL AND format='pdf' AND sha=?
                                    ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, kind)).fetchone()
     else:
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
@@ -267,8 +299,8 @@ def save(conn, project, kind, format, name, content):
         with stream:
             stream.write(content)
         destination.chmod(0o600)
-        conn.execute("INSERT INTO documents(id,project,kind,format,name,sha) VALUES (?,?,?,?,?,?)",
-                     (doc, project, kind, format, name, sha))
+        conn.execute("INSERT INTO documents(id,project,kind,format,name,sha,chat_session) VALUES (?,?,?,?,?,?,?)",
+                     (doc, project, kind, format, name, sha, session))
     except Exception:
         destination.unlink(missing_ok=True)
         raise
@@ -278,12 +310,17 @@ def save(conn, project, kind, format, name, content):
 @app.post("/projects/{project}/documents", status_code=202)
 async def upload(project: str, user: User, request: Request):
     await run_in_threadpool(check_project, project, user)
+    return await receive_documents(project, user, request)
+
+
+async def receive_documents(project, user, request, session=None):
     limit = MAX_FILES * MAX_UPLOAD + 1024 * 1024
     too_large = "O lote excede o limite de upload."
     content_length = request.headers.get("content-length", "")
     if content_length.isdecimal() and int(content_length) > limit:
         raise HTTPException(413, too_large)
-    invalid = f"Envie de 1 a {MAX_FILES} PDFs e selecione um tipo de documento válido."
+    invalid = (f"Envie de 1 a {MAX_FILES} PDFs ou DOCX." if session else
+               f"Envie de 1 a {MAX_FILES} PDFs e selecione um tipo de documento válido.")
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
         raise HTTPException(422, invalid)
 
@@ -307,7 +344,7 @@ async def upload(project: str, user: User, request: Request):
             kind = form.get("kind", "article")
             if kind not in ("article", "thesis") or not files or not all(isinstance(file, UploadFile) for file in files):
                 raise HTTPException(422, invalid)
-            return {"documents": await run_in_threadpool(save_uploads, project, user, files, kind)}
+            return {"documents": await run_in_threadpool(save_uploads, project, user, files, kind, session)}
         finally:
             await form.close()
 
@@ -338,18 +375,23 @@ def check_pdf_queue(project, user):
             raise HTTPException(409, PDF_BATCH_BUSY)
 
 
-def save_uploads(project, user, files, kind):
+def save_uploads(project, user, files, kind, session=None):
     results = []
     for uploaded in files:
         name = Path(uploaded.filename or "documento.pdf").name[:180]
         content = uploaded.file.read(MAX_UPLOAD + 1)
-        if len(content) > MAX_UPLOAD or not content.startswith(b"%PDF-"):
-            results.append({"name": name, "error": "Arquivo acima do limite ou com assinatura PDF inválida."})
+        word = bool(session and name.casefold().endswith(".docx"))
+        signature = b"PK\x03\x04" if word else b"%PDF-"
+        if len(content) > MAX_UPLOAD or not content.startswith(signature):
+            results.append({"name": name, "error": "Arquivo acima do limite ou com formato inválido."})
             continue
         with db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             project_for(conn, project, user)
-            results.append(save(conn, project, kind, "pdf", name, content))
+            if session:
+                active_chat(conn, project, session)
+            results.append(save(conn, project, "chat" if session else kind, "docx" if word else "pdf",
+                                name, content, session=session))
     return results
 
 
@@ -688,71 +730,138 @@ def export(audit: str, format: Literal["csv", "json"], user: User):
 
 
 @app.get("/projects/{project}/chat")
-def history(project: str, user: User):
+def history(project: str, user: User, response: Response):
+    with db() as conn:
+        conn.execute("BEGIN")
+        project_for(conn, project, user)
+        session = active_chat(conn, project)
+        response.headers[CHAT_SESSION_HEADER] = session
+        rows = conn.execute("SELECT question,response FROM chat WHERE session=? ORDER BY id DESC LIMIT 100", (session,))
+        return list(reversed(chat_turns(rows)))
+
+
+def active_chat(conn, project, expected=None):
+    session = conn.execute("SELECT id FROM chat_sessions WHERE project=? AND archived_at IS NULL", (project,)).fetchone()
+    if session is None or (expected is not None and expected != session["id"]):
+        raise HTTPException(409, "A conversa atual mudou. Atualize o chat e tente novamente.")
+    return session["id"]
+
+
+def chat_turns(rows):
+    return [{"question": row["question"], "response": json.loads(row["response"])} for row in rows]
+
+
+ARCHIVE_COLUMNS = """s.id,strftime('%Y-%m-%dT%H:%M:%SZ',s.archived_at) AS archived_at,
+                     strftime('%Y-%m-%dT%H:%M:%SZ',s.archived_at,'+30 days') AS expires_at,
+                     (SELECT substr(question,1,100) FROM chat WHERE session=s.id ORDER BY id LIMIT 1) AS title"""
+
+
+@app.get("/projects/{project}/chat/archive")
+def chat_archive(project: str, user: User):
     with db() as conn:
         project_for(conn, project, user)
-        rows = conn.execute("SELECT * FROM chat WHERE project=? ORDER BY id DESC LIMIT 100", (project,)).fetchall()
-        return [{"question": row["question"], "response": json.loads(row["response"])} for row in reversed(rows)]
+        return [dict(row) for row in conn.execute(f"""SELECT {ARCHIVE_COLUMNS} FROM chat_sessions s
+                    WHERE s.project=? AND s.archived_at > datetime('now', ?) ORDER BY s.archived_at DESC,s.rowid DESC""",
+                                                   (project, CHAT_RETENTION))]
+
+
+@app.get("/projects/{project}/chat/archive/{session}")
+def archived_chat(project: str, session: str, user: User):
+    with db() as conn:
+        conn.execute("BEGIN")
+        project_for(conn, project, user)
+        archived = conn.execute(f"""SELECT {ARCHIVE_COLUMNS} FROM chat_sessions s
+                      WHERE s.project=? AND s.id=? AND s.archived_at > datetime('now', ?)""",
+                                (project, session, CHAT_RETENTION)).fetchone()
+        if archived is None:
+            raise HTTPException(404, "Conversa arquivada indisponível ou expirada.")
+        messages = chat_turns(conn.execute("SELECT question,response FROM chat WHERE session=? ORDER BY id", (session,)))
+        return {**dict(archived), "messages": messages, "sources": chat_sources(conn, session)}
+
+
+@app.post("/projects/{project}/chat/archive", status_code=201)
+def archive_chat(project: str, user: User, expected: ChatSessionHeader = None):
+    check_project(project, user)
+    with pdf_upload_lock(project), db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project_for(conn, project, user)
+        session = active_chat(conn, project, expected)
+        if not conn.execute("SELECT 1 FROM chat WHERE session=? UNION ALL SELECT 1 FROM documents WHERE chat_session=? LIMIT 1",
+                            (session, session)).fetchone():
+            raise HTTPException(409, "A conversa atual ainda está vazia.")
+        conn.execute("UPDATE chat_sessions SET archived_at=CURRENT_TIMESTAMP WHERE id=?", (session,))
+        return {"session": create_chat_session(conn, project)}
+
+
+def chat_sources(conn, session):
+    return [doc_json(row) for row in conn.execute("SELECT * FROM documents WHERE chat_session=? ORDER BY rowid DESC", (session,))]
+
+
+def project_chat(project, user, expected):
+    with db() as conn:
+        project_for(conn, project, user)
+        return active_chat(conn, project, expected)
+
+
+@app.get("/projects/{project}/chat/sources")
+def current_chat_sources(project: str, user: User, expected: ChatSessionHeader = None):
+    with db() as conn:
+        conn.execute("BEGIN")
+        project_for(conn, project, user)
+        return chat_sources(conn, active_chat(conn, project, expected))
+
+
+@app.post("/projects/{project}/chat/sources/files", status_code=202)
+async def attach_chat_files(project: str, user: User, request: Request, expected: ChatSessionHeader = None):
+    session = await run_in_threadpool(project_chat, project, user, expected)
+    return await receive_documents(project, user, request, session)
+
+
+@app.post("/projects/{project}/chat/sources/text", status_code=202)
+def attach_chat_text(project: str, user: User, request: AuditableText, expected: ChatSessionHeader = None):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project_for(conn, project, user)
+        session = active_chat(conn, project, expected)
+        return save(conn, project, "chat", "txt", request.name, request.text.encode(), session=session)
 
 
 @app.post("/projects/{project}/chat")
-def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, Header()] = ""):
+def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, Header()] = "",
+         expected: ChatSessionHeader = None, prefer: Annotated[str, Header()] = "",
+         idempotency_key: Annotated[str | None, Header(min_length=1, max_length=100)] = None):
+    asynchronous = prefer.strip().lower() == "respond-async"
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE" if asynchronous else "BEGIN")
         owned = project_for(conn, project, user)
+        session = active_chat(conn, project, expected)
+        if asynchronous and idempotency_key:
+            previous = conn.execute("SELECT id,payload FROM chat_jobs WHERE session=? AND request_key=?",
+                                    (session, idempotency_key)).fetchone()
+            if previous:
+                saved = json.loads(previous["payload"])
+                if (saved["question"], saved["language"]) != (request.question, request.language):
+                    raise HTTPException(409, "Esta solicitação já foi usada com outra pergunta.")
+                return JSONResponse({"job": previous["id"]}, status_code=202)
+        if conn.execute("SELECT 1 FROM documents WHERE chat_session=? AND status IN ('queued','running') LIMIT 1",
+                        (session,)).fetchone():
+            raise HTTPException(409, "Aguarde a indexação das fontes desta conversa antes de enviar a pergunta.")
         docs = [row[0] for row in conn.execute(
-            "SELECT id FROM documents WHERE project=? AND kind='article' AND status='ready'", (project,)
+            """SELECT id FROM documents WHERE project=? AND status='ready'
+               AND (kind='article' OR chat_session=?)""", (project, session)
         )]
+        if asynchronous:
+            job = identifier()
+            payload = {"question": request.question, "language": request.language, "documents": docs}
+            conn.execute("INSERT INTO chat_jobs(id,project,session,request_key,payload) VALUES (?,?,?,?,?)",
+                         (job, project, session, idempotency_key or job, dump(payload)))
+            return JSONResponse({"job": job}, status_code=202)
 
     def answer():
-        response = {"text": "Evidência insuficiente. Informe a referência ou importe o artigo.", "evidence": []}
-        local_evidence = []
-        try:
-            rows = [row for row in retrieve(project, request.question, docs, limit=5, allow_lexical_fallback=True)
-                    if not row["review"] and len(row["text"]) >= 15]
-            local_evidence = literal_evidence([
-                Quote(chunk_id=row["id"], quote=row["text"][:350]) for row in rows
-            ], rows) or []
-            if rows and owned["consent"] and model():
-                aliases = {str(i): {**row, "text": row["text"][:1900]} for i, row in enumerate(rows, 1)}
-                sent = [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]
-                schema = object_schema(text=STRING, evidence=array(object_schema(
-                    chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING
-                )))
-                payload = {"question": request.question, "language": request.language, "excerpts": sent}
-                key, cached = cached_response(project, "chat", PROMPT_VERSION, [payload, aliases])
-                chat_id = identifier()
-                for _ in range(2):
-                    raw = cached if cached is not None else call(
-                               project, chat_id, "chat", "Responda no idioma solicitado, apenas com evidência "
-                               "recuperada e citações literais. Sem suporte, declare evidência insuficiente. "
-                               "Não calcule indicadores globais.", payload, schema)
-                    if not isinstance(raw, dict) or not isinstance(raw.get("text"), str) or not raw["text"].strip():
-                        continue
-                    try:
-                        quotes = [Quote.model_validate(item) for item in raw.get("evidence", [])]
-                    except (ValueError, TypeError):
-                        continue
-                    evidence = literal_evidence([
-                        Quote(chunk_id=aliases.get(quote.chunk_id, {}).get("id", ""), quote=quote.quote) for quote in quotes
-                    ], list(aliases.values()))
-                    if evidence:
-                        response = {"text": raw["text"], "evidence": evidence}
-                        if cached is None:
-                            save_response(project, key, raw)
-                        break
-            elif rows:
-                response = {"text": "Encontrei trechos para conferência. A avaliação com IA requer consentimento e modelo configurado.",
-                            "evidence": local_evidence}
-        except Paused as reason:
-            response = {"text": str(reason), "evidence": local_evidence}
-        except Exception:
-            response["text"] = "A recuperação está indisponível. Tente novamente após verificar os serviços."
+        result = answer_chat(project, session, request.question, request.language, docs, bool(owned["consent"]), identifier())
         with db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("SELECT 1 FROM projects WHERE id=? AND owner=?", (project, user)).fetchone():
-                conn.execute("INSERT INTO chat(project,question,response) VALUES (?,?,?)",
-                             (project, request.question, dump(response)))
-        return response
+            record_chat(conn, project, session, request.question, result)
+        return result
 
     if accept.strip().lower() == "application/json":
         return answer()
@@ -763,3 +872,17 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/projects/{project}/chat/jobs/{job}")
+def chat_job(project: str, job: str, user: User):
+    with db() as conn:
+        project_for(conn, project, user)
+        row = conn.execute("""SELECT j.status,j.error,c.response FROM chat_jobs j JOIN chat_sessions s ON s.id=j.session
+                            LEFT JOIN chat c ON c.id=j.turn WHERE j.id=? AND j.project=?
+                            AND (s.archived_at IS NULL OR s.archived_at > datetime('now', ?))""",
+                           (job, project, CHAT_RETENTION)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Pergunta indisponível ou expirada.")
+        return {"status": row["status"], "error": row["error"],
+                "response": json.loads(row["response"]) if row["response"] is not None else None}

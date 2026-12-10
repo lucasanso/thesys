@@ -60,6 +60,12 @@ Envie o documento a ser auditado como **Tese** ou cole o texto na biblioteca. As
 
 Em **Ferramentas → Análise de estilo**, cole um trecho ou selecione páginas da biblioteca. A análise local apresenta sinais estilísticos e um índice por trecho. O percentual fica disponível quando o operador instala uma calibração validada para um corpus comparável. [Método e configuração](docs/analise-de-estilo.md)
 
+### Consultar documentos no chat
+
+Abra **Fontes** ao lado do campo de mensagem para importar PDF, DOCX ou texto colado. Uma colagem longa na caixa de pergunta é encaminhada para esse painel. Depois da indexação, o chat pesquisa as fontes da conversa e os artigos da biblioteca do projeto. O envio confirma a entrada na fila, e a interface consulta o resultado enquanto o worker prepara a resposta. As respostas geradas usam citações literais verificáveis. Quando a busca não sustenta a pergunta, o chat indica evidência insuficiente.
+
+**Novo chat** arquiva a conversa atual. Abra **Conversas anteriores** para consultar as mensagens e as fontes enquanto estiverem disponíveis. Após 30 dias do arquivamento, o servidor expurga mensagens, anexos, cache e vetores da conversa no armazenamento ativo. A exclusão de vetores é repetida quando o Qdrant volta a responder. Aplique o mesmo prazo a cópias de conversas mantidas em backups externos.
+
 ### Controlar o custo do modelo
 
 O Thesys registra o consumo efetivo informado pelo provedor. O orçamento reserva capacidade antes de iniciar cada chamada e distingue consumo registrado de solicitações sem confirmação. A retomada reaproveita as afirmações já extraídas e os julgamentos gravados. Em reexecuções idênticas, o cache reutiliza extrações e respostas validadas dentro do mesmo projeto. Mudanças em texto, evidências, provedor ou modelo invalidam as entradas correspondentes. Se o provedor atualizar um modelo sob o mesmo identificador, altere `LLM_MODEL_REVISION` em `.env`. Para escolher um modelo mais econômico, compare a qualidade e o custo no mesmo [benchmark](docs/benchmark.md).

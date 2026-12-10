@@ -2,16 +2,18 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { createRoot } from 'react-dom/client'
 import {
   Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, FileText,
-  FolderOpen, GitCompareArrows, LibraryBig, LockKeyhole, LogOut, MessageSquare, Plus, ScanText, Send, Settings2, Upload, Wrench, X,
+  FolderOpen, GitCompareArrows, LibraryBig, LockKeyhole, LogOut, MessageSquare, Paperclip, Plus, ScanText, Send, Settings2, Upload, Wrench, X,
 } from 'lucide-react'
 import {
-  ask, classes, json, request, type AuditPreview, type Conversation, type Document, type Finding, type Project, type Report,
+  ask, chatSessionHeader, classes, json, request, type ArchiveDetails, type ArchivedConversation, type AuditPreview,
+  type Conversation, type Document, type Finding, type Project, type Report,
   type Run, type Source, type Verdict,
 } from './client'
 import './style.css'
 import { StyleAnalysis } from './StyleAnalysis'
 import { RevisionComparison } from './RevisionComparison'
 import { DoiCheck } from './DoiCheck'
+import { ChatSourceList, ChatSources, chatSourceMaxLength } from './ChatSources'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -38,7 +40,8 @@ function status(value: string) {
   return <span className={'status status-' + value}><i/>{stateLabels[value] ?? value}</span>
 }
 function SourceLink({source, open}: {source: Source; open: (source: Source) => void}) {
-  return <button className="source" onClick={() => open(source)}><FileText size={15}/><span>{source.name} · p. {source.page}</span><ArrowUpRight size={14}/></button>
+  return <button className="source" onClick={() => open(source)}><FileText size={15}/>
+    <span>{source.name} · {source.format && source.format !== 'pdf' ? 'trecho' : 'p.'} {source.page}</span><ArrowUpRight size={14}/></button>
 }
 function Panel({children, title, description, action}: {children: ReactNode; title: string; description?: string; action?: ReactNode}) {
   return <section className="panel"><div className="panel-head"><div><h2>{title}</h2>{description && <p>{description}</p>}</div>{action}</div>{children}</section>
@@ -59,7 +62,7 @@ function App() {
   const [loading, setLoading] = useState(Boolean(token))
   const current = useRef({project: '', run: '', documentsRequest: 0, reportRequest: 0})
   const project = projects.find((item) => item.id === projectId)
-  const [documentSource, setDocumentSource] = useState<{name: string; text: string; page: number}>()
+  const [documentSource, setDocumentSource] = useState<{name: string; text: string; page: number; chat?: boolean}>()
   const reportNeedsPolling = !report || ['queued', 'running'].includes(report.status)
   const projectHasWork = [...documents, ...runs].some((item) => item.status === 'queued' || item.status === 'running')
 
@@ -166,6 +169,14 @@ function App() {
     } catch (reason) { fail(reason) }
   }
 
+  async function openChatSource(item: Source) {
+    if (!item.format || item.format === 'pdf') { setSource(item); return }
+    try {
+      const page = await json<{text: string}>('/documents/' + item.document + '/pages/' + item.page, token)
+      if (current.current.project === projectId) setDocumentSource({name: item.name, text: page.text, page: item.page, chat: true})
+    } catch (reason) { fail(reason) }
+  }
+
   if (!token || loading) return <main className="signin-page"><div className="signin panel">
     <Mark/><h1>Thesys</h1><p>Entre no seu espaço de pesquisa.</p>
     {error && <p className="notice error" role="alert">{error}</p>}
@@ -220,7 +231,7 @@ function App() {
           startAudit={() => { closeRun(); navigate('audit') }}/>
         : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}
           compare={() => navigate('revisions')}/>
-        : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={setSource}/>
+        : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}/>
         : tab === 'style' ? <StyleAnalysis key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : tab === 'revisions' ? <RevisionComparison key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : tab === 'settings' ? <Settings project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
@@ -232,8 +243,8 @@ function App() {
     </main>
     {source && <Suspense fallback={<div className="loading-toast" role="status">Abrindo evidência…</div>}>
       <PdfViewer source={source} token={token} close={() => setSource(undefined)}/></Suspense>}
-    {documentSource && <dialog ref={(element) => { if (element && !element.open) element.showModal() }} onCancel={() => setDocumentSource(undefined)} aria-label="Trecho da tese">
-      <div className="dialog-header"><div><h2>{documentSource.name}</h2><p>Página {documentSource.page}</p></div>
+    {documentSource && <dialog ref={(element) => { if (element && !element.open) element.showModal() }} onCancel={() => setDocumentSource(undefined)} aria-label={documentSource.chat ? 'Trecho da fonte' : 'Trecho da tese'}>
+      <div className="dialog-header"><div><h2>{documentSource.name}</h2><p>{documentSource.chat ? 'Trecho' : 'Página'} {documentSource.page}</p></div>
       <button className="icon" aria-label="Fechar" onClick={() => setDocumentSource(undefined)}><X size={20}/></button></div>
       <pre className="text-preview">{documentSource.text}</pre>
     </dialog>}
@@ -580,47 +591,171 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
   </>
 }
 
+function ChatTurns({items, open}: {items: Conversation[]; open: (source: Source) => void}) {
+  return items.map((item, i) => <div className="turn" key={i}>
+    <div className="question">{item.question}</div>
+    <div className="answer"><p>{item.response.text}</p>
+      {item.response.evidence.map((evidence, j) => <div className="citation" key={j}>
+        <blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/>
+      </div>)}
+    </div>
+  </div>)
+}
+
+function ChatArchive({path, token, open}: {path: string; token: string; open: (source: Source) => void}) {
+  const [sessions, setSessions] = useState<ArchivedConversation[]>()
+  const [selected, setSelected] = useState<ArchiveDetails>()
+  const [opening, setOpening] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let mounted = true
+    const load = async () => {
+      try {
+        const list = await json<ArchivedConversation[]>(path + '/archive', token)
+        if (!mounted) return
+        setSessions(list)
+        setSelected((old) => old && list.some((item) => item.id === old.id) ? old : undefined)
+      } catch (reason) {
+        if (mounted) setError(reason instanceof Error ? reason.message : 'Não foi possível carregar as conversas.')
+      }
+    }
+    void load()
+    const interval = window.setInterval(load, 30_000)
+    return () => { mounted = false; window.clearInterval(interval) }
+  }, [path, token])
+
+  async function browse(id: string) {
+    setOpening(true)
+    setError('')
+    try { setSelected(await json<ArchiveDetails>(path + '/archive/' + id, token)) }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Não foi possível abrir a conversa.') }
+    finally { setOpening(false) }
+  }
+
+  const date = (value: string) => new Intl.DateTimeFormat('pt-BR', {dateStyle: 'short', timeStyle: 'short'}).format(new Date(value))
+  return <div className="chat-transcript chat-archive" aria-label="Conversas anteriores">
+    <div className="messages">
+      {error && <p className="notice error" role="alert">{error}</p>}
+      {selected ? <>
+        <button className="text-button" onClick={() => setSelected(undefined)}><ArrowLeft size={16}/> Todas as conversas</button>
+        <div><h2>{selected.title ?? 'Conversa com fontes'}</h2><small>Disponível até {date(selected.expires_at)}</small></div>
+        {selected.sources.length > 0 && <ChatSourceList sources={selected.sources} open={open}/>}
+        <ChatTurns items={selected.messages} open={open}/>
+      </> : <>
+        <div><h2>Conversas anteriores</h2><p>As conversas e suas fontes são apagadas 30 dias após o arquivamento.</p></div>
+        {!sessions && !error && <p role="status">Carregando conversas…</p>}
+        {sessions?.length === 0 && <p className="notice">Nenhuma conversa arquivada.</p>}
+        {Boolean(sessions?.length) && <ul className="chat-archive-list">{sessions?.map((item) =>
+          <li key={item.id}><button className="run-row" disabled={opening} onClick={() => void browse(item.id)}>
+            <strong>{item.title ?? 'Conversa com fontes'}</strong><small>Arquivada em {date(item.archived_at)} · Até {date(item.expires_at)}</small>
+          </button></li>)}</ul>}
+      </>}
+    </div>
+  </div>
+}
+
+const chatQuestionLimit = 2000
+
 function Chat({project, token, fail, open}: {project: Project; token: string; fail: Fail; open: (source: Source) => void}) {
   const [items, setItems] = useState<Conversation[]>([])
+  const [session, setSession] = useState('')
+  const [view, setView] = useState<'current' | 'archive'>('current')
   const [question, setQuestion] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [loadingHistory, setLoadingHistory] = useState(true)
   const [sendError, setSendError] = useState('')
+  const [archiving, setArchiving] = useState(false)
+  const [showSources, setShowSources] = useState(false)
+  const [sources, setSources] = useState<Document[]>([])
+  const [sourceText, setSourceText] = useState('')
+  const [importing, setImporting] = useState(false)
+  const [pasteNotice, setPasteNotice] = useState('')
   const transcript = useRef<HTMLDivElement>(null)
   const followLatest = useRef(true)
+  const answerRequest = useRef<AbortController>(null)
   const busy = Boolean(pendingQuestion)
-  const canSend = !busy && !loadingHistory && Boolean(question.trim())
+  const pendingSources = sources.some((source) => source.status === 'queued' || source.status === 'running')
+  const canSend = !busy && !loadingHistory && !archiving && !importing && !pendingSources && Boolean(question.trim())
   const path = '/projects/' + project.id + '/chat'
-  useEffect(() => { let active = true; void json<Conversation[]>(path, token).then((history) => {
-    if (active) setItems(history)
+  useEffect(() => () => { answerRequest.current?.abort() }, [])
+  const readConversation = useCallback(async () => {
+    const response = await request(path, token)
+    return {session: response.headers.get(chatSessionHeader) ?? '', items: await response.json() as Conversation[]}
+  }, [path, token])
+  useEffect(() => { let active = true; void readConversation().then((conversation) => {
+    if (active) { setItems(conversation.items); setSession(conversation.session) }
   }).catch((reason) => { if (active) fail(reason) }).finally(() => {
     if (active) setLoadingHistory(false)
-  }); return () => { active = false } }, [path, token, fail])
+  }); return () => { active = false } }, [readConversation, fail])
+  const readSources = useCallback(async () => {
+    const response = await request(path + '/sources', token, {headers: {[chatSessionHeader]: session}})
+    return await response.json() as Document[]
+  }, [path, token, session])
+  useEffect(() => {
+    if (!session) return
+    let active = true
+    const load = () => { void readSources().then((next) => { if (active) setSources(next) }).catch(() => undefined) }
+    load()
+    const poll = window.setInterval(load, pendingSources ? 1500 : 12000)
+    return () => { active = false; window.clearInterval(poll) }
+  }, [session, readSources, pendingSources])
   useLayoutEffect(() => {
     const node = transcript.current
     if (node && followLatest.current) node.scrollTop = node.scrollHeight
-  }, [items, pendingQuestion])
+  }, [items, pendingQuestion, view])
+
+  async function startNewChat() {
+    if (!session || busy || importing || archiving) return
+    setArchiving(true)
+    setSendError('')
+    try {
+      const response = await request(path + '/archive', token, {method: 'POST', headers: {[chatSessionHeader]: session}})
+      const next = await response.json() as {session: string}
+      setSession(next.session)
+      setItems([]); setSources([]); setQuestion(''); setSourceText(''); setPasteNotice(''); setShowSources(false)
+      followLatest.current = true
+    } catch (reason) { fail(reason) }
+    finally { setArchiving(false) }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!canSend) return
-    const sent = question.trim()
+    const draft = question
+    const sent = draft.trim()
+    const controller = new AbortController()
+    answerRequest.current = controller
     followLatest.current = true
     setPendingQuestion(sent)
     setSendError('')
     try {
-      const response = await ask(path, token, sent)
+      const response = await ask(path, token, sent, session, controller.signal)
       setItems((old) => [...old, {question: sent, response}])
-      setQuestion('')
+      setQuestion((latest) => latest === draft ? '' : latest)
     } catch (reason) {
+      if (controller.signal.aborted) return
       setSendError(reason instanceof Error ? reason.message : 'O chat não conseguiu enviar a pergunta.')
+      const current = await readConversation().catch(() => undefined)
+      if (current && current.session !== session) {
+        setSession(current.session); setItems(current.items); setSources([])
+      }
     } finally {
+      answerRequest.current = null
       setPendingQuestion('')
     }
   }
 
   return <section className="chat-window" aria-labelledby="chat-title">
-    <header className="chat-header"><MessageSquare size={19}/><h1 id="chat-title">Chat</h1></header>
+    <header className="chat-header">
+      <div className="chat-heading"><MessageSquare size={19}/><h1 id="chat-title">Chat</h1></div>
+      <div className="chat-tabs" role="group" aria-label="Visualização do chat">
+        <button type="button" aria-pressed={view === 'current'} onClick={() => setView('current')}>Conversa atual</button>
+        <button type="button" aria-pressed={view === 'archive'} onClick={() => setView('archive')}>Conversas anteriores</button>
+      </div>
+      {view === 'current' && <button className="secondary chat-new" onClick={() => void startNewChat()}
+        disabled={!session || busy || importing || archiving || !(items.length || sources.length)}><Plus size={16}/> Novo chat</button>}
+    </header>
+    {view === 'archive' ? <ChatArchive path={path} token={token} open={open}/> : <>
     <div className="chat-transcript" ref={transcript} tabIndex={0} aria-label="Histórico da conversa" onScroll={(event) => {
       const {scrollHeight, scrollTop, clientHeight} = event.currentTarget
       followLatest.current = scrollHeight - scrollTop - clientHeight < 64
@@ -630,24 +765,38 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
           <Mark/><h2>O que você quer verificar?</h2><p>Pergunte sobre os artigos da sua biblioteca.</p>
         </div>}
       <div className="messages" role="log" aria-label="Mensagens">
-        {items.map((item, i) => <div className="turn" key={i}>
-          <div className="question">{item.question}</div>
-          <div className="answer"><p>{item.response.text}</p>
-            {item.response.evidence.map((evidence, j) => <div className="citation" key={j}>
-              <blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/>
-            </div>)}
-          </div>
-        </div>)}
+        <ChatTurns items={items} open={open}/>
         {busy && <div className="turn"><div className="question">{pendingQuestion}</div>
           <p className="chat-status" role="status">Buscando evidências…</p></div>}
       </div>
     </div>
     <footer className="chat-footer">
+      {showSources && <ChatSources key={session} path={path} token={token} session={session} sources={sources}
+        text={sourceText} setText={setSourceText} disabled={!session || archiving} busy={importing} setBusy={setImporting}
+        changed={async () => { setSources(await readSources()); setPasteNotice('') }} open={open}/>}
       <form className="composer" onSubmit={submit}>
         {sendError && <p className="notice error" role="alert">{sendError}</p>}
+        {pasteNotice && <p className="notice" role="status">{pasteNotice}</p>}
+        {pendingSources && <p className="chat-status" role="status">Aguardando a indexação das fontes.</p>}
         <div className="composer-box">
-          <textarea aria-label="Pergunta" enterKeyHint="send" value={busy ? '' : question} readOnly={busy}
-            onChange={(event) => setQuestion(event.target.value)} maxLength={2000} placeholder="Escreva uma pergunta…" rows={2}
+          <button className="secondary composer-sources" type="button" onClick={() => setShowSources(!showSources)}
+            aria-expanded={showSources} aria-controls="chat-sources"><Paperclip size={16}/> Fontes</button>
+          <textarea aria-label="Pergunta" enterKeyHint="send" value={question}
+            onChange={(event) => setQuestion(event.target.value)} maxLength={chatQuestionLimit} placeholder="Escreva uma pergunta…" rows={2}
+            onPaste={(event) => {
+              const pasted = event.clipboardData.getData('text/plain')
+              const {selectionStart, selectionEnd} = event.currentTarget
+              if (pasted.length < chatQuestionLimit && question.length - (selectionEnd - selectionStart) + pasted.length <= chatQuestionLimit) return
+              event.preventDefault()
+              const next = sourceText ? `${sourceText}\n\n${pasted}` : pasted
+              if (next.length > chatSourceMaxLength) {
+                setPasteNotice('O texto excede 300 mil caracteres. Divida-o antes de adicionar como fonte.')
+                return
+              }
+              setSourceText(next)
+              setShowSources(true)
+              setPasteNotice('A colagem foi para Fontes. Adicione o texto e escreva a pergunta aqui.')
+            }}
             onKeyDown={(event) => {
               if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
               event.preventDefault()
@@ -658,6 +807,7 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
         <small className="composer-hint">Enter para enviar · Shift+Enter para nova linha</small>
       </form>
     </footer>
+    </>}
   </section>
 }
 

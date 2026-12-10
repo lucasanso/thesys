@@ -8,7 +8,9 @@ import time
 from pathlib import Path
 
 from .audit import audit_claim, draft_claims, split_thesis
-from .db import DATA, db, dump, identifier, initialize, original
+from .chat_answers import process_chat_job
+from .chat_sources import docx_sections
+from .db import DATA, chat_source_lock, db, dump, identifier, initialize, original
 from .llm import PROMPT_VERSION, Paused, digest, inference_identity, model
 from .retrieval import chunks, clear_vectors, index_vectors
 from .structure import enrich
@@ -39,15 +41,21 @@ def ingest(doc):
         metadata, bibliography = enrich(source, doc_id)
         extracted["metadata"].update(metadata)
     else:
-        extracted = {"pages": [{"number": 1, "text": source.read_text(), "review": False, "printed": None}],
-                     "metadata": {"title": doc["name"], "authors": "", "year": None, "doi": None, "pages": 1,
+        sections = docx_sections(source) if doc["format"] == "docx" else [source.read_text()]
+        extracted = {"pages": [{"number": number, "text": text, "review": False, "printed": None}
+                               for number, text in enumerate(sections, 1)],
+                     "metadata": {"title": doc["name"], "authors": "", "year": None, "doi": None, "pages": len(sections),
                                   "review_pages": []}}
     pages = extracted["pages"]
-    rows = [(identifier(), doc_id, *chunk) for chunk in chunks(pages)] if doc["kind"] == "article" else []
-    if doc["kind"] == "article":
+    rows = []
+    if doc["kind"] in {"article", "chat"}:
+        rows = [(identifier(), doc_id, *chunk) for chunk in chunks(pages)]
         clear_vectors(project, doc_id)
         index_vectors(project, doc_id, rows)
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM documents WHERE id=?", (doc_id,)).fetchone():
+            return
         conn.execute("DELETE FROM lexical WHERE project=? AND id IN (SELECT id FROM chunks WHERE document=?)",
                      (project, doc_id))
         conn.execute("DELETE FROM chunks WHERE document=?", (doc_id,))
@@ -138,12 +146,19 @@ def audit(run):
 
 
 def process_once():
-    for table, handler in (("audits", audit), ("documents", ingest)):
+    for table, handler in (("chat_jobs", process_chat_job), ("audits", audit), ("documents", ingest)):
         record = take(table)
         if not record:
             continue
         try:
-            handler(record)
+            if table == "documents" and record["kind"] == "chat":
+                with chat_source_lock():
+                    with db() as conn:
+                        exists = conn.execute("SELECT 1 FROM documents WHERE id=?", (record["id"],)).fetchone()
+                    if exists:
+                        handler(record)
+            else:
+                handler(record)
         except Paused as reason:
             with db() as conn:
                 conn.execute(f"UPDATE {table} SET status='paused',error=? WHERE id=? AND status='running'",
@@ -167,6 +182,8 @@ def main():
         with db() as conn:
             conn.execute("UPDATE documents SET status='queued' WHERE status='running'")
             conn.execute("UPDATE audits SET status='queued' WHERE status='running'")
+            conn.execute("""UPDATE chat_jobs SET status='failed',error='A resposta foi interrompida. Envie a pergunta novamente.'
+                            WHERE status='running'""")
         while True:
             if not process_once():
                 time.sleep(1)

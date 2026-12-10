@@ -243,7 +243,8 @@ def literal_evidence(quotes, rows):
         evidence.append({"chunk_id": row["id"], "quote": quote.quote, "document": row["document"],
                          "name": row["name"], "page": row["page"], "printed": row["printed"],
                          "section": row["section"], "start": start, "end": start + len(quote.quote),
-                         "review_required": bool(row["review"])})
+                         "review_required": bool(row["review"]),
+                         **({"format": row["format"]} if row.get("format") in {"txt", "docx"} else {})})
     return evidence
 
 

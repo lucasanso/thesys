@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from openai import APIConnectionError, APIStatusError, OpenAI
 
-from .db import db, dump, identifier
+from .db import CHAT_RETENTION, db, dump, identifier
 
 LOG = logging.getLogger(__name__)
 PROMPT_VERSION = "2026-12-audit-2"
@@ -35,18 +35,23 @@ def inference_identity():
             os.environ.get("LLM_MODEL_REVISION", ""), MAX_OUTPUT)
 
 
-def cached_response(project, purpose, revision, payload):
-    key = digest([project, purpose, revision, inference_identity(), payload])
+def cached_response(project, purpose, revision, payload, *, session=None):
+    identity = [project, purpose, revision, inference_identity(), payload]
+    if session is not None:
+        identity.append(session)
+    key = digest(identity)
     with db() as conn:
         cached = conn.execute("SELECT payload FROM cache WHERE project=? AND key=?", (project, key)).fetchone()
     return key, json.loads(cached[0]) if cached else None
 
 
-def save_response(project, key, data):
+def save_response(project, key, data, *, session=None):
     with db() as conn:
-        conn.execute("""INSERT OR IGNORE INTO cache(key,project,payload)
-                        SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM projects WHERE id=? AND consent=1)""",
-                     (key, project, dump(data), project))
+        conn.execute("""INSERT OR IGNORE INTO cache(key,project,payload,chat_session)
+                        SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM projects WHERE id=? AND consent=1)
+                        AND (? IS NULL OR EXISTS (SELECT 1 FROM chat_sessions WHERE id=? AND project=?
+                             AND (archived_at IS NULL OR archived_at > datetime('now', ?))))""",
+                     (key, project, dump(data), session, project, session, session, project, CHAT_RETENTION))
 
 
 def object_schema(**properties):

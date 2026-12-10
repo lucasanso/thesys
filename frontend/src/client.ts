@@ -1,9 +1,9 @@
 export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'indeterminada'] as const
 export type Verdict = typeof classes[number]
 export type Project = {id: string; name: string; consent: number}
-export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string}
+export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string; format?: 'pdf' | 'txt' | 'docx'}
 export type Document = {
-  id: string; name: string; kind: 'article' | 'thesis'; format: 'pdf' | 'txt'; status: string; error?: string
+  id: string; name: string; kind: 'article' | 'thesis' | 'chat'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
   metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[] }
 }
 export type Run = {
@@ -30,6 +30,9 @@ export type Report = Run & {
 }
 export type Answer = {text: string; evidence: Source[]}
 export type Conversation = {question: string; response: Answer}
+export type ArchivedConversation = {id: string; title: string | null; archived_at: string; expires_at: string}
+export type ArchiveDetails = ArchivedConversation & {messages: Conversation[]; sources: Document[]}
+export const chatSessionHeader = 'X-Thesys-Chat-Session'
 
 export function credentials(token: string) {
   return {Authorization: 'Bearer ' + token}
@@ -53,6 +56,10 @@ function httpError(status: number) {
   return `Não foi possível concluir a operação (HTTP ${status}).`
 }
 
+class HttpFailure extends Error {
+  constructor(public readonly status: number, message: string) { super(message) }
+}
+
 export async function request(path: string, token: string, init?: RequestInit) {
   const headers = new Headers(init?.headers)
   headers.set('Authorization', credentials(token).Authorization)
@@ -66,7 +73,7 @@ export async function request(path: string, token: string, init?: RequestInit) {
   }
   if (!response.ok) {
     const detail = apiDetail(await response.json().catch(() => null))
-    throw new Error(detail || httpError(response.status))
+    throw new HttpFailure(response.status, detail || httpError(response.status))
   }
   if (response.headers.get('content-type')?.toLowerCase().startsWith('text/html')) {
     throw new Error('O servidor devolveu uma página no lugar dos dados do Thesys. Se estiver no Codex, reabra a prévia.')
@@ -82,10 +89,45 @@ export async function json<T>(path: string, token: string, method?: string, body
   }) as Promise<T>
 }
 
-export async function ask(path: string, token: string, question: string) {
-  const response = await request(path, token, {
-    method: 'POST', headers: {Accept: 'application/json'}, body: JSON.stringify({question}),
+function transientFailure(error: unknown) {
+  return (error instanceof HttpFailure && [502, 503, 504].includes(error.status)) ||
+    (error instanceof Error && error.cause instanceof TypeError)
+}
+
+async function waitForChat(path: string, token: string, job: string, signal?: AbortSignal) {
+  const deadline = Date.now() + 600_000
+  let missed = 0
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    try {
+      const response = await request(`${path}/jobs/${job}`, token, {signal})
+      const result = await response.json() as {status: string; response?: Answer; error?: string}
+      missed = 0
+      if (result.status === 'completed' && result.response) return result.response
+      if (result.status === 'failed' || result.status === 'paused') {
+        throw new Error(result.error || 'O processamento da pergunta foi interrompido.')
+      }
+    } catch (error) {
+      if (!transientFailure(error) || ++missed > 8) throw error
+    }
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 1400))
+  }
+  throw new Error('A pergunta continua na fila ou em processamento. Consulte o histórico em instantes.')
+}
+
+export async function ask(path: string, token: string, question: string, session: string, signal?: AbortSignal) {
+  const requestKey = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16)).join('-')
+  const headers = new Headers({Accept: 'application/json', Prefer: 'respond-async', 'Idempotency-Key': requestKey})
+  if (session) headers.set(chatSessionHeader, session)
+  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question}), signal})
+  const response = await submit().catch((error) => {
+    if (!transientFailure(error) || signal?.aborted) throw error
+    return submit()
   })
+  if (response.status === 202) {
+    const {job} = await response.json() as {job: string}
+    return waitForChat(path, token, job, signal)
+  }
   const content = await response.text().catch((error) => {
     throw new Error('A conexão foi interrompida enquanto o chat recebia a resposta.', {cause: error})
   })
