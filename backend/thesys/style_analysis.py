@@ -141,3 +141,22 @@ def inspect_excerpt(text, calibration=None):
                         "interval": [round(low * 100, 1), round(high * 100, 1)], "samples": total}
     reason = "amostra_curta" if score is None else "sem_calibracao" if not calibration else "faixa_sem_amostra"
     return {**result, "estimate": estimate, "reason": None if estimate else reason}
+
+
+def inspect_pages(pages, profile_confirmed):
+    calibration = configured_calibration()
+    active = calibration if profile_confirmed else None
+    results = []
+    for page in pages:
+        if page["review"]:
+            results.append({"page": page["number"], "start": None, "end": None, "excerpt": "", "words": 0,
+                            "sentences": 0, "score": None, "estimate": None, "signals": [], "reason": "extracao_em_revisao"})
+            continue
+        for start, end, excerpt in list(windows(page["text"])) or [(0, 0, "")]:
+            entry = inspect_excerpt(excerpt, active)
+            if entry["reason"] == "sem_calibracao" and calibration:
+                entry["reason"] = "perfil_nao_confirmado"
+            results.append({"page": page["number"], "start": start, "end": end, "excerpt": excerpt, **entry})
+    return {"version": VERSION, "minimum_words": MIN_WORDS, "minimum_sentences": MIN_SENTENCES,
+            "calibration": {"corpus": calibration["corpus"], **calibration["validation"]} if calibration else None,
+            "results": results}

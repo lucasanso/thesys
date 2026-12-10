@@ -12,6 +12,8 @@ from .chat_answers import process_chat_job
 from .chat_sources import docx_sections
 from .comparison import VERSION as COMPARISON_VERSION, comparison_finding, source_batches
 from .db import DATA, chat_source_lock, db, dump, identifier, initialize, original
+from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
+from .language import identify_language
 from .llm import PROMPT_VERSION, Paused, digest, inference_identity, model
 from .literal_overlap import document_matches
 from .retrieval import chunks, clear_vectors, index_vectors
@@ -49,6 +51,7 @@ def ingest(doc):
                      "metadata": {"title": doc["name"], "authors": "", "year": None, "doi": None, "pages": len(sections),
                                   "review_pages": []}}
     pages = extracted["pages"]
+    extracted["metadata"]["language"] = identify_language("\n".join(page["text"][:3000] for page in pages[:4]))
     rows = []
     if doc["kind"] in {"article", "chat"}:
         rows = [(identifier(), doc_id, *chunk) for chunk in chunks(pages)]
@@ -83,20 +86,22 @@ def audit(run):
     for field in ("scope", "corpus"):
         run[field] = json.loads(run[field])
     comparing = run["scope"].get("mode") == "analysis"
-    expected_version = COMPARISON_VERSION if comparing else PROMPT_VERSION
-    if run["prompt"] != expected_version or (run["model"] and run["model"] != model()):
+    deep = run["scope"].get("mode") == "deep"
+    uses_model = not deep or bool(run["corpus"])
+    expected_version = DEEP_VERSION if deep else COMPARISON_VERSION if comparing else PROMPT_VERSION
+    if run["prompt"] != expected_version or (uses_model and run["model"] and run["model"] != model()):
         raise Paused("A configuração do modelo ou do prompt mudou. Use a configuração original ou crie nova auditoria.")
-    if not model():
+    if uses_model and not model():
         raise Paused("Configure um modelo de linguagem no servidor para executar esta auditoria.")
-    run["model"] = model()
+    run["model"] = model() if uses_model else ""
     # Older runs predate stored scope plans. Reconstruct only once using their original scope rules.
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if not running(conn, run_id):
             return
-        if not conn.execute("SELECT consent FROM projects WHERE id=?", (run["project"],)).fetchone()[0]:
+        if uses_model and not conn.execute("SELECT consent FROM projects WHERE id=?", (run["project"],)).fetchone()[0]:
             raise Paused("Autorize o uso do modelo nas configurações do projeto para retomar.")
-        if os.environ.get("LLM_BASE_URL"):
+        if uses_model and os.environ.get("LLM_BASE_URL"):
             configured = digest(inference_identity())
             bound = conn.execute("SELECT fingerprint FROM audit_inference WHERE audit=?", (run_id,)).fetchone()
             if bound and bound[0] != configured:
@@ -139,6 +144,10 @@ def audit(run):
             else:
                 with db() as conn:
                     drafts = [comparison_finding(run, part, index, source_batches(conn, run["corpus"]))]
+        elif deep and not uses_model:
+            drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
+                       "citation": "", "location": {"document": run["document"], "page": part["page"],
+                                                    "start": part["start"], "end": part["end"]}}]
         elif entry["drafts"] is not None:
             drafts = json.loads(entry["drafts"])
         else:
@@ -147,13 +156,17 @@ def audit(run):
                 conn.execute("""UPDATE audit_parts SET drafts=? WHERE audit=? AND part=?
                                 AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
                              (dump(drafts), run_id, index, run_id))
+        if deep and not drafts:
+            drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
+                       "citation": "", "extraction_status": "sem_afirmacao", "location": {"document": run["document"],
+                       "page": part["page"], "start": part["start"], "end": part["end"]}}]
         for claim in drafts:
             if claim["claim_id"] in saved:
                 continue
             with db() as conn:
                 if not running(conn, run_id):
                     return
-            result = claim if comparing else audit_claim(run, claim)
+            result = claim if comparing else analyze_claim(run, claim) if deep else audit_claim(run, claim)
             with db() as conn:
                 conn.execute("""INSERT OR IGNORE INTO results(audit,claim_id,part,payload)
                                 SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",

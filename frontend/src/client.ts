@@ -1,3 +1,5 @@
+import type {StyleResult} from './StyleAnalysis'
+
 export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'indeterminada'] as const
 export type Verdict = typeof classes[number]
 export type Project = {id: string; name: string; consent: number}
@@ -7,24 +9,20 @@ export type LiteralOverlap = {excerpt: string; words: number; start: number; end
   location?: {document: string; page: number; start: number; end: number}}
 export type Document = {
   id: string; name: string; kind: 'article' | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
-  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[] }
+  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; language?: 'pt' | 'en' | 'und' }
 }
+export type PageRange = {first: number; last: number}
+export type ThesisSection = {id: string; title: string; ranges: PageRange[]}
 export type Run = {
   id: string; status: string; scope: {first: number; last: number; chapter: string; paragraph_first: number; paragraph_last: number;
-    mode?: 'analysis'; source_pages?: number; source_batches?: number}
+    mode?: 'analysis' | 'deep'; source_pages?: number; source_batches?: number;
+    material_kind?: 'thesis' | 'article' | 'other'; language?: 'pt' | 'en' | 'und'; section?: ThesisSection}
   document: string; next_part: number; total: number; error?: string; created: string; model: string; corpus_size: number
-}
-export type AuditPreview = {
-  parts: number; pages: number; review_pages: number[]; corpus_size: number; has_references: boolean; model: string
-  citation_check: {
-    counts: {located: number; missing: number; ambiguous: number}; truncated: boolean
-    pending: {citation: string; pages: number[]; status: 'missing' | 'ambiguous'}[]
-  }
 }
 export type Finding = {
   claim_id: string; claim: string; quote: string; verdict: Verdict; rationale: string; location: {page: number; document: string}
   issue_types: string[]; recommendation: string; evidence: Source[]; citation: string; complementary: Source[]
-  needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]
+  needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]; citation_status?: string
   confidence?: Confidence
   review?: {verdict: Verdict; note: string; evidence?: Source | null}; missing_information: string[]
 }
@@ -35,6 +33,8 @@ export type Report = Run & {
   literal_check?: {checked_parts: number; matches: LiteralOverlap[]}
   comparison?: {verdict: Verdict; confidence: Confidence}
   sources?: {id: string; name: string; pages: number}[]
+  articles?: (Source & {title?: string; doi?: string})[]
+  style?: StyleResult
 }
 export type Answer = {text: string; evidence: Source[];
   documents?: Source[];
@@ -97,6 +97,21 @@ export async function json<T>(path: string, token: string, method?: string, body
   return response.json().catch((error) => {
     throw new Error('O Thesys recebeu uma resposta em formato inesperado. Tente novamente.', {cause: error})
   }) as Promise<T>
+}
+
+export async function waitForDocument(project: string, token: string, id: string, signal: AbortSignal) {
+  const deadline = Date.now() + 600_000
+  while (true) {
+    const response = await request('/projects/' + project + '/documents', token, {signal})
+    const documents = await response.json() as Document[]
+    const item = documents.find((document) => document.id === id)
+    if (item?.status === 'ready') return item
+    if (!item || item.status === 'failed' || item.status === 'paused') {
+      throw new Error(item?.error || 'A extração do material foi interrompida.')
+    }
+    if (Date.now() > deadline) throw new Error('O texto continua na fila de extração. Tente novamente em instantes.')
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 1200))
+  }
 }
 
 function transientFailure(error: unknown) {

@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -29,10 +30,12 @@ from .comparison import VERSION as COMPARISON_VERSION, comparison_summary, passa
 from .confidence import estimate_confidence
 from .crossref import CrossrefUnavailable, lookup as lookup_crossref
 from .db import CHAT_RETENTION, create_chat_session, db, dump, identifier, initialize, original
+from .deep_analysis import VERSION as DEEP_VERSION
+from .language import identify_language
 from .llm import PROMPT_VERSION, digest, inference_identity, model
 from .retrieval import clear_vectors
 from .revision import MAX_CHARACTERS as MAX_REVISION_CHARACTERS, compare as compare_revisions
-from .style_analysis import MIN_SENTENCES, MIN_WORDS, VERSION as STYLE_VERSION, configured_calibration, inspect_excerpt, windows
+from .style_analysis import inspect_pages
 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
 MAX_FILES = 100
@@ -179,13 +182,29 @@ class ChatRequest(BaseModel):
 
 class ComparisonRequest(BaseModel):
     document: TRIMMED = Field(min_length=1, max_length=100)
-    sources: list[TRIMMED] = Field(min_length=1, max_length=MAX_FILES)
+    sources: list[TRIMMED] | None = Field(default=None, min_length=1, max_length=MAX_FILES)
+    profile_confirmed: bool = False
+    material_kind: Literal["thesis", "article", "other"] | None = None
+    language: Literal["pt", "en"] | None = None
+    section_id: str | None = Field(default=None, min_length=1, max_length=100)
 
     @model_validator(mode="after")
     def distinct(self):
-        if self.document in self.sources or len(set(self.sources)) != len(self.sources):
+        if self.sources and (self.document in self.sources or len(set(self.sources)) != len(self.sources)):
             raise ValueError("Selecione fontes distintas do material analisado.")
+        if self.sources and self.section_id:
+            raise ValueError("As seções usam os artigos da biblioteca do projeto.")
         return self
+
+
+class ThesisSection(BaseModel):
+    id: str = Field(min_length=1, max_length=100)
+    title: TRIMMED = Field(min_length=1, max_length=120)
+    pages: str = Field(min_length=1, max_length=800)
+
+
+class ThesisSections(BaseModel):
+    sections: list[ThesisSection] = Field(max_length=100)
 
 
 class UploadBatchRequest(BaseModel):
@@ -504,6 +523,61 @@ def add_analysis_text(project: str, request: AuditableText, user: User):
         return save(conn, project, "analysis", "txt", request.name, request.text.encode())
 
 
+def section_document(conn, project, document, user):
+    item = document_for(conn, document, user)
+    if item["project"] != project or item["chat_session"] is not None or item["format"] != "pdf" or item["status"] != "ready":
+        raise HTTPException(422, "Selecione um PDF do projeto com extração concluída.")
+    return conn.execute("SELECT count(*) FROM pages WHERE document=?", (document,)).fetchone()[0]
+
+
+def saved_sections(conn, document):
+    row = conn.execute("SELECT sections FROM thesis_sections WHERE document=?", (document,)).fetchone()
+    return json.loads(row["sections"]) if row else []
+
+
+@app.get("/projects/{project}/analysis/documents/{document}/sections")
+def list_thesis_sections(project: str, document: str, user: User):
+    with db() as conn:
+        count = section_document(conn, project, document, user)
+        return {"pages": count, "sections": saved_sections(conn, document)}
+
+
+@app.put("/projects/{project}/analysis/documents/{document}/sections")
+def save_thesis_sections(project: str, document: str, request: ThesisSections, user: User):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        count = section_document(conn, project, document, user)
+        used = set()
+        saved = []
+        if len({item.id for item in request.sections}) != len(request.sections):
+            raise HTTPException(422, "Identificadores de seção repetidos.")
+        for item in request.sections:
+            ranges = []
+            for value in item.pages.split(","):
+                match = re.fullmatch(r"\s*(\d{1,4})(?:\s*[-–]\s*(\d{1,4}))?\s*", value)
+                if not match:
+                    raise HTTPException(422, f"Informe páginas ou intervalos válidos em {item.title}.")
+                first = int(match[1])
+                last = int(match[2] or match[1])
+                if not 1 <= first <= last <= count:
+                    raise HTTPException(422, f"As páginas de {item.title} devem estar entre 1 e {count}.")
+                pages = set(range(first, last + 1))
+                if used & pages:
+                    raise HTTPException(422, f"Há páginas repetidas nos intervalos de {item.title}.")
+                used.update(pages)
+                ranges.append({"first": first, "last": last})
+            saved.append({"id": item.id, "title": item.title, "ranges": sorted(ranges, key=lambda span: span["first"])})
+        conn.execute("INSERT INTO thesis_sections VALUES (?,?) ON CONFLICT(document) DO UPDATE SET sections=excluded.sections",
+                     (document, dump(saved)))
+        return {"pages": count, "sections": saved}
+
+
+def only_section_pages(pages, section):
+    if not section:
+        return pages
+    return [page for page in pages if any(span["first"] <= page["number"] <= span["last"] for span in section["ranges"])]
+
+
 @app.patch("/documents/{document}/metadata")
 def update_metadata(document: str, request: Metadata, user: User):
     with db() as conn:
@@ -621,23 +695,7 @@ def style_analysis(project: str, request: StyleRequest, user: User):
     if sum(len(page["text"]) for page in pages) > 60_000:
         raise HTTPException(413, "Selecione um intervalo com até 60 mil caracteres extraídos.")
 
-    calibration = configured_calibration()
-    active = calibration if request.profile_confirmed else None
-    results = []
-    for page in pages:
-        if page["review"]:
-            results.append({"page": page["number"], "start": None, "end": None, "excerpt": "", "words": 0,
-                            "sentences": 0, "score": None, "estimate": None, "signals": [], "reason": "extracao_em_revisao"})
-            continue
-        segments = list(windows(page["text"])) or [(0, 0, "")]
-        for start, end, excerpt in segments:
-            entry = inspect_excerpt(excerpt, active)
-            if entry["reason"] == "sem_calibracao" and calibration:
-                entry["reason"] = "perfil_nao_confirmado"
-            results.append({"page": page["number"], "start": start, "end": end, "excerpt": excerpt, **entry})
-    return {"version": STYLE_VERSION, "minimum_words": MIN_WORDS, "minimum_sentences": MIN_SENTENCES,
-            "calibration": {"corpus": calibration["corpus"], **calibration["validation"]} if calibration else None,
-            "results": results}
+    return inspect_pages(pages, request.profile_confirmed)
 
 
 @app.get("/projects/{project}/audits")
@@ -739,33 +797,52 @@ def queue_comparison(project: str, selection: ComparisonRequest, user: User,
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         own = project_for(conn, project, user)
-        fingerprint = digest([COMPARISON_VERSION, selection.model_dump()])
+        section = None
+        if selection.section_id:
+            section_document(conn, project, selection.document, user)
+            section = next((item for item in saved_sections(conn, selection.document) if item["id"] == selection.section_id), None)
+            if not section:
+                raise HTTPException(422, "Salve a seção antes de iniciar a análise.")
+        fingerprint = digest([COMPARISON_VERSION, selection.model_dump(include={"document", "sources"})] if selection.sources
+                             else [DEEP_VERSION, selection.model_dump(), section])
         if previous := previous_audit(conn, project, idempotency_key, fingerprint):
             return previous
-        if not own["consent"]:
+        auto_corpus = corpus_for(conn, project, selection.document) if selection.sources is None else []
+        if (selection.sources or auto_corpus) and not own["consent"]:
             raise HTTPException(409, "Autorize o envio de trechos antes de iniciar a análise.")
         corpus = []
-        for doc in (selection.document, *selection.sources):
+        for doc in (selection.document, *(selection.sources or [])):
             document = document_for(conn, doc, user)
             if document["project"] != project or document["chat_session"] is not None or document["status"] != "ready":
                 raise HTTPException(422, "Selecione documentos deste projeto com extração concluída.")
-            checked = conn.execute("""SELECT count(*) pages, count(CASE WHEN review=1 THEN 1 END) flagged
-                                    FROM pages WHERE document=?""", (doc,)).fetchone()
-            readable = any(row["text"].strip() for row in conn.execute("SELECT text FROM pages WHERE document=?", (doc,)))
-            if checked["flagged"] or not readable:
+            doc_pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (doc,)).fetchall()
+            checked = only_section_pages(doc_pages, section if doc == selection.document else None)
+            if any(page["review"] for page in checked) or not any(page["text"].strip() for page in checked):
                 raise HTTPException(422, f"{document['name']} tem páginas que exigem revisão. Envie uma versão com texto extraível ou cole a transcrição.")
-            corpus.append({key: document[key] for key in ("id", "name", "format", "sha")} | {"pages": checked["pages"]})
+            corpus.append({key: document[key] for key in ("id", "name", "kind", "format", "sha")} | {"pages": len(doc_pages)})
         target, *sources = corpus
-        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (target["id"],))
-        parts = list(passages(pages, 1400))
+        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (target["id"],)).fetchall()
+        selected_pages = only_section_pages(pages, section)
+        parts = list(passages(selected_pages, 1400))
         if not parts:
             raise HTTPException(422, "O material não contém texto extraível para comparar.")
+        scope = {"first": 1, "last": target["pages"], "chapter": "", "paragraph_first": 1, "paragraph_last": len(parts)}
+        if selection.sources is None:
+            material_kind = target["kind"] if target["kind"] in {"thesis", "article"} else "other"
+            sample = "\n".join(page["text"][:3000] for page in pages[:4])
+            scope.update(mode="deep", profile_confirmed=selection.profile_confirmed,
+                         material_kind="thesis" if section else selection.material_kind or material_kind,
+                         language=selection.language or identify_language(sample))
+            if section:
+                scope.update(section=section, first=selected_pages[0]["number"], last=selected_pages[-1]["number"])
+            _, extracted = split_thesis(pages, scope)
+            structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (target["id"],)).fetchone()
+            bibliography = "\n".join(filter(None, (structured["text"] if structured else "", extracted)))
+            return save_audit(conn, project, target["id"], scope, parts, bibliography, auto_corpus, DEEP_VERSION, idempotency_key, fingerprint)
         batches = sum(1 for _ in source_batches(conn, sources))
         if not batches:
             raise HTTPException(422, "As fontes não contêm texto extraível para comparar.")
-        scope = {"mode": "analysis", "first": 1, "last": target["pages"], "chapter": "",
-                 "paragraph_first": 1, "paragraph_last": len(parts), "source_pages": sum(source["pages"] for source in sources),
-                 "source_batches": batches}
+        scope.update(mode="analysis", source_pages=sum(source["pages"] for source in sources), source_batches=batches)
         return save_audit(conn, project, target["id"], scope, parts, "", sources, COMPARISON_VERSION, idempotency_key, fingerprint)
 
 
@@ -827,6 +904,17 @@ def report(conn, run):
         details["sources"] = json.loads(run["corpus"])
         if run["status"] == "completed":
             details["comparison"] = comparison_summary(results)
+    if details["scope"].get("mode") == "deep":
+        articles = {item["id"]: item["metadata"] for item in json.loads(run["corpus"])}
+        evidenced = {evidence["document"]: evidence for item in results for evidence in item["evidence"]}
+        details["articles"] = [{**source, "title": articles[document].get("title"), "doi": articles[document].get("doi")}
+                               for document, source in evidenced.items() if document in articles]
+        if run["status"] == "completed":
+            details["comparison"] = comparison_summary(results)
+            pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],))
+            scope = details["scope"]
+            details["style"] = inspect_pages(only_section_pages(pages, scope.get("section")),
+                                             scope.get("profile_confirmed", False) and scope.get("language") == "pt")
     return {**details, "metrics": metrics(results), "pending_review": sum(
         r["needs_review"] and not r["review"] for r in results
     ), "pages_processed": pages_processed, "pages_in_scope": pages_in_scope,

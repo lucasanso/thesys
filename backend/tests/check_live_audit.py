@@ -110,11 +110,23 @@ def check(url, token, model, folder, chromium):
         consent = page.get_by_role("checkbox", name="Autorizo o envio", exact=False)
         consent.click()
         expect(consent).to_be_checked()
-        page.get_by_role("button", name="Auditorias", exact=True).click()
-        page.locator('select[name="document"]').select_option(label=thesis.name)
-        page.get_by_label("Página inicial").fill("1")
-        page.get_by_label("Página final").fill("1")
-        page.get_by_role("button", name="Iniciar auditoria", exact=True).click()
+        headers = {"Authorization": "Bearer " + token}
+        projects = page.request.get(url + "/api/projects", headers=headers).json()
+        project_id = next(item["id"] for item in projects if item["name"] == project)
+        origin = url + f"/api/projects/{project_id}"
+        docs = page.request.get(origin + "/documents", headers=headers).json()
+        thesis_id = next(item["id"] for item in docs if item["name"] == thesis.name)
+
+        def open_standard_audit(previous=None):
+            response = page.request.post(origin + "/audits", headers=headers, data={"document": thesis_id, "first": 1, "last": 1})
+            assert response.status == 202
+            page.reload()
+            page.get_by_role("button", name="Auditorias", exact=True).click()
+            runs = page.locator(".run-row").filter(has_text=thesis.name)
+            expect(runs).to_have_count(2 if previous else 1)
+            runs.first.click()
+
+        open_standard_audit()
         expect(page.get_by_role("heading", name="Relatório de auditoria")).to_be_visible()
         terminal = page.get_by_text("Concluída", exact=True).or_(
             page.get_by_text("Pausada", exact=True)
@@ -132,15 +144,7 @@ def check(url, token, model, folder, chromium):
         expect(viewer.get_by_label("Página 2 do PDF")).to_be_visible()
         page.keyboard.press("Escape")
         initial = json.loads((folder / "auditoria.json").read_text())
-        page.get_by_role("button", name="Visão geral", exact=True).click()
-        page.get_by_role("button", name="Nova auditoria", exact=True).click()
-        expect(page.get_by_role("heading", name="Nova auditoria", exact=True)).to_be_visible()
-        page.locator('select[name="document"]').select_option(label=thesis.name)
-        page.get_by_label("Página inicial").fill("1")
-        page.get_by_label("Página final").fill("1")
-        page.get_by_role("button", name="Prévia do escopo").click()
-        expect(page.get_by_text("3 trechos em 1", exact=False)).to_be_visible()
-        page.get_by_role("button", name="Iniciar auditoria", exact=True).click()
+        open_standard_audit(previous=initial)
         expect(page.get_by_role("heading", name="Relatório de auditoria")).to_be_visible()
         expect(page.get_by_text("Concluída", exact=True)).to_be_visible(timeout=30_000)
         with page.expect_download() as transfer:

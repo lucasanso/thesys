@@ -55,29 +55,31 @@ Para usar uma revisão específica nos dois serviços, exporte `THESYS_IMAGE_TAG
 2. Aguarde o estado **Disponível**. Com `QDRANT_URL=http://qdrant:6333`, o worker extrai o texto dos artigos, divide por página e seção, calcula os embeddings localmente e grava os vetores no Qdrant. No primeiro uso, o ambiente baixa os pesos do modelo. A indexação dos artigos funciona sem chave de API de LLM. O processamento em lote usa espaço temporário em disco proporcional ao tamanho dos arquivos.
 3. Confira os metadados extraídos. Ajuste título, autores, ano ou DOI quando necessário para resolver as citações da tese. Se a importação falhar, confira se o PDF é válido e use **Reprocessar**. Páginas digitalizadas ficam marcadas para revisão. Abra o **Chat** e faça uma pergunta sobre um artigo para conferir a página de uma evidência recuperada.
 
-Envie o documento a ser auditado como **Tese** ou cole o texto na biblioteca. As teses passam pela extração de texto, e os documentos classificados como artigos compõem a base de evidências. Abra **Auditorias** e selecione a tese e o escopo. A **Prévia do escopo** mostra páginas, trechos e citações reconhecidas antes de qualquer chamada ao modelo. Pressionar Enter enquanto preenche o formulário abre a prévia. Para iniciar a auditoria, autorize o envio no projeto e use **Iniciar auditoria**. No relatório, acompanhe chamadas, tokens e custo, filtre pendências, revise as classificações e exporte CSV ou JSON. A revisão humana pode acrescentar um trecho literal validado de um artigo da biblioteca.
+Use **Análise profunda** para enviar o material a verificar. Os artigos disponíveis na biblioteca compõem a base de evidências. Em **Auditorias**, consulte análises anteriores e aplique os filtros de tese, artigo, português ou inglês ao material analisado.
 
 ### Comparar versões e conferir referências
 
-- Em **Ferramentas → Comparar versões**, escolha a versão original e a revisada da tese no mesmo projeto. A comparação local mostra parágrafos alterados, incluídos, excluídos e deslocados. Abra as páginas dos PDFs pelos links de cada alteração ou exporte o resultado em JSON. Espaçamento e quebras de linha são normalizados para o alinhamento. Páginas com extração marcada para revisão exigem ajustar o intervalo ou usar uma transcrição conferida.
+- Em **Biblioteca**, use **Comparar versões** quando houver duas teses extraídas. A comparação local mostra parágrafos alterados, incluídos, excluídos e deslocados. Abra as páginas dos PDFs pelos links de cada alteração ou exporte o resultado em JSON. Espaçamento e quebras de linha são normalizados para o alinhamento. Páginas com extração marcada para revisão exigem ajustar o intervalo ou usar uma transcrição conferida.
 - Na **Biblioteca**, abra **Consultar DOI no Crossref** em um artigo com DOI e confirme a consulta. O servidor envia apenas o DOI e mostra título, autores e ano registrados ao lado da informação local. Atualize os metadados manualmente depois de conferir a comparação.
-- Na **Prévia do escopo**, confira as citações reconhecidas que estão ambíguas ou sem correspondência na biblioteca. A triagem cobre DOI, referências numeradas e citações entre parênteses no formato autor e ano. Uma referência sem correspondência continua disponível para conferência no original.
+- No relatório, confira as citações localizadas, ambíguas ou sem correspondência na biblioteca e abra os artigos usados como evidência.
 
 ### Analisar padrões de escrita
 
-Em **Ferramentas → Análise de estilo**, cole um trecho ou selecione páginas da biblioteca. A análise local apresenta sinais estilísticos e um índice por trecho. O percentual fica disponível quando o operador instala uma calibração validada para um corpus comparável. [Método e configuração](docs/analise-de-estilo.md)
+O relatório da **Análise profunda** apresenta sinais estilísticos e um índice por trecho. O percentual fica disponível quando o operador instala uma calibração validada e o pesquisador confirma que o material é comparável. [Método e configuração](docs/analise-de-estilo.md)
 
 ### Consultar documentos no chat
 
 Passe o mouse sobre **Fontes** ao lado do campo de mensagem, ou acione o botão por toque ou teclado. PDFs e DOCX ficam disponíveis para toda a conversa. Um texto adicionado pelo painel serve de fonte para a próxima mensagem e sai da lista ao enviar. As citações da resposta continuam consultáveis no histórico. Uma colagem longa na caixa de pergunta é encaminhada para esse painel. Depois da indexação, o chat consulta as fontes disponíveis e os artigos da biblioteca do projeto. Quando a busca não sustenta a pergunta, o chat indica evidência insuficiente.
 
-Em **Perguntar**, consulte os artigos e abra os links em **Documentos encontrados**. Cada mensagem e cada fonte colada no chat aceita até 3.000 caracteres. O campo de mensagem é limpo ao enviar e **Fontes** fecha após uma importação aceita.
+No **Chat**, faça perguntas, peça sugestões ou trabalhe em rascunhos. Para perguntas sobre artigos, abra os links em **Documentos encontrados**. Cada mensagem e cada fonte colada no chat aceita até 3.000 caracteres. O campo de mensagem é limpo ao enviar e **Fontes** fecha após uma importação aceita.
 
-### Comparar material no modo Análise
+### Análise profunda
 
-Na área **Chat**, selecione **Análise** para abrir o formulário de comparação. Selecione o material e pelo menos uma fonte da biblioteca ou importe PDF, DOCX ou texto colado em cada campo. Aguarde a extração e use **Iniciar análise**. Autorize o envio ao modelo no projeto. Se uma página exigir revisão de extração, use uma versão com texto extraível ou cole a transcrição.
+Abra **Análise profunda** abaixo de **Chat**. Envie um PDF, DOCX ou texto colado, classifique o material e use **Iniciar análise**. O idioma pode ser identificado automaticamente ou selecionado. O Thesys busca evidências nos artigos da biblioteca. Se uma página exigir revisão de extração, use uma versão com texto extraível ou cole a transcrição.
 
-Cada trecho do material é comparado com todas as fontes selecionadas, em blocos. O relatório mostra cobertura, uso do modelo, classificação, justificativa, confiança heurística e citações conferíveis. Documentos maiores podem exigir mais chamadas. As análises anteriores ficam disponíveis no mesmo modo para revisão ou exportação em CSV e JSON.
+O Thesys percorre o texto extraído em blocos, extrai afirmações e seleciona trechos pertinentes dos artigos. Com Qdrant e um modelo de embeddings multilíngue, um trecho em português pode recuperar evidências em inglês. O modelo de linguagem recebe as evidências originais e as citações preservam o idioma da fonte. O relatório mostra cobertura, classificação, justificativa, confiança heurística, sinais de escrita e uso do modelo. Consulte os relatórios em **Auditorias** e exporte em CSV ou JSON.
+
+Em **Seções da tese**, importe ou abra um PDF e associe intervalos de páginas a seções editáveis. Use números da página física, por exemplo `1–12, 21–24`. O mapa indica as páginas atribuídas e permite selecionar uma seção. Salve a distribuição para voltar depois ou use **Analisar seção selecionada** para gerar o relatório dessa seção. Ao filtrar por **Teses** em **Auditorias**, aparece o filtro de seção. As sugestões seguem a divisão em elementos pré-textuais, textuais e pós-textuais. [Diretrizes da USP, 5ª edição](https://doi.org/10.11606/9786598386221)
 
 Nas análises e nas auditorias, **Risco de plágio** sinaliza coincidências de 15 palavras consecutivas com artigos indexados no projeto e abre a página da evidência. Coincidências entre aspas recebem uma indicação própria. A atribuição e o contexto exigem conferência do pesquisador.
 

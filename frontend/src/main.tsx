@@ -1,22 +1,22 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, FileText,
-  FolderOpen, GitCompareArrows, LibraryBig, LockKeyhole, LogOut, MessageSquare, Paperclip, Plus, ScanText, Send, Settings2, Upload, Wrench, X,
+  ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, FileText,
+  FolderOpen, GitCompareArrows, LibraryBig, LogOut, MessageSquare, Paperclip, Plus, ScanText, Send, Settings2, Upload, X,
 } from 'lucide-react'
 import {
-  ask, chatSessionHeader, classes, json, request, uploadFiles, type ArchiveDetails, type ArchivedConversation, type AuditPreview,
+  ask, chatSessionHeader, classes, json, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
   type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
   type Run, type Source, type Verdict,
 } from './client'
 import './style.css'
-import { StyleAnalysis } from './StyleAnalysis'
+import { StyleResults } from './StyleAnalysis'
 import { RevisionComparison } from './RevisionComparison'
 import { DoiCheck } from './DoiCheck'
 import { ChatSourceList, ChatSources, chatTextLimit } from './ChatSources'
 import { Tutorial } from './Tutorial'
 import { AnalysisLegend, VerdictBadge, plagiarismRisk, quotedOverlap } from './AnalysisLegend'
-import { ComparisonMode, ResearchModes } from './ComparisonMode'
+import { DeepAnalysis } from './DeepAnalysis'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -28,13 +28,10 @@ const primaryTabs = [
   {key: 'library', label: 'Biblioteca', icon: LibraryBig},
   {key: 'audit', label: 'Auditorias', icon: ScanText},
   {key: 'chat', label: 'Chat', icon: MessageSquare},
+  {key: 'deep', label: 'Análise profunda', icon: ScanText},
   {key: 'tutorial', label: 'Tutorial', icon: BookOpen},
 ] as const
-const toolTabs = [
-  {key: 'revisions', label: 'Comparar versões', icon: GitCompareArrows},
-  {key: 'style', label: 'Análise de estilo', icon: Activity},
-] as const
-type Tab = typeof primaryTabs[number]['key'] | typeof toolTabs[number]['key'] | 'settings' | 'analysis'
+type Tab = typeof primaryTabs[number]['key'] | 'settings' | 'revisions'
 type ThesisLocation = Pick<Finding, 'quote' | 'location'>
 
 function Mark() { return <div className="mark"><BookOpen size={22} strokeWidth={1.8}/></div> }
@@ -146,7 +143,7 @@ function App() {
   }, [reload, projectId, token, projectHasWork, fail])
 
   useEffect(() => {
-    if (!runId || (tab !== 'audit' && tab !== 'analysis')) return
+    if (!runId || tab !== 'audit') return
     let active = true
     const refresh = () => { if (active) void reloadReport().catch((reason) => { if (active) fail(reason) }) }
     refresh()
@@ -172,10 +169,10 @@ function App() {
     } catch (reason) { fail(reason) }
   }
 
-  function openRun(id: string, destination: 'audit' | 'analysis' = 'audit') {
+  function openRun(id: string) {
     if (current.current.project !== projectId) return
     current.current.run = id
-    setRunId(id); setReport(undefined); setTab(destination)
+    setRunId(id); setReport(undefined); setTab('audit')
   }
 
   function closeRun() {
@@ -193,7 +190,7 @@ function App() {
     try {
       const page = await json<{text: string}>('/documents/' + finding.location.document + '/pages/' + finding.location.page, token)
       if (current.current.project !== projectId) return
-      setDocumentSource({name: doc?.name ?? 'Material analisado', text: page.text, page: finding.location.page, chat: tab === 'analysis'})
+      setDocumentSource({name: doc?.name ?? 'Material analisado', text: page.text, page: finding.location.page})
     } catch (reason) { fail(reason) }
   }
 
@@ -218,12 +215,10 @@ function App() {
     </form>
   </div></main>
 
-  const onTool = toolTabs.some((item) => item.key === tab)
   const chatOpen = Boolean(project && tab === 'chat')
-  const standardRuns = runs.filter((run) => run.scope.mode !== 'analysis')
-  const analysisRuns = runs.filter((run) => run.scope.mode === 'analysis')
+  const articleCount = documents.filter((item) => item.kind === 'article' && item.status === 'ready').length
   function navigate(target: Tab) {
-    if (target !== tab && (target === 'analysis' || tab === 'analysis')) closeRun()
+    if (target === 'audit' || tab === 'audit') closeRun()
     setTab(target); setError('')
   }
   return <div className={chatOpen ? 'workspace workspace-chat' : 'workspace'}>
@@ -238,15 +233,8 @@ function App() {
         <button className="new-project" onClick={() => setNewProject(true)}><Plus size={16}/> Novo projeto</button>
       </div>
       <nav aria-label="Área de trabalho">{primaryTabs.map(({key, label, icon: Icon}) =>
-        <button key={key} className={key === tab || (key === 'chat' && tab === 'analysis') ? 'nav-active' : ''}
-          aria-current={key === tab || (key === 'chat' && tab === 'analysis') ? 'page' : undefined}
+        <button key={key} className={key === tab ? 'nav-active' : ''} aria-current={key === tab ? 'page' : undefined}
           onClick={() => navigate(key)}><Icon size={19}/><span>{label}</span></button>)}
-        <details className="nav-tools" open={onTool || undefined}>
-          <summary><Wrench size={18}/><span>Ferramentas</span><ChevronDown size={14}/></summary>
-          {toolTabs.map(({key, label, icon: Icon}) =>
-            <button key={key} className={key === tab ? 'nav-active' : ''} aria-current={key === tab ? 'page' : undefined}
-              onClick={() => navigate(key)}><Icon size={17}/><span>{label}</span></button>)}
-        </details>
       </nav>
       <AnalysisLegend/>
       <div className="sidebar-bottom">
@@ -263,29 +251,17 @@ function App() {
         </Panel>}
         {tab === 'tutorial' ? <Tutorial/>
         : !project ? <section className="empty large"><Mark/><h1>Seu espaço de pesquisa</h1><p>Crie um projeto para organizar suas fontes e auditar a tese.</p><button className="primary" onClick={() => setNewProject(true)}><Plus size={17}/> Criar projeto</button></section>
-        : tab === 'overview' ? <Overview project={project} documents={documents} runs={standardRuns} go={navigate} openRun={openRun}
-          startAudit={() => { closeRun(); navigate('audit') }}/>
+        : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={navigate} openRun={openRun}/>
         : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}
           compare={() => navigate('revisions')}/>
-        : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}
-          analysisMode={() => navigate('analysis')}/>
-        : tab === 'analysis' ? <>
-          <ResearchModes analysis select={(analysis) => navigate(analysis ? 'analysis' : 'chat')}/>
-          {runId ? <Audits key={runId} project={project} documents={documents} runs={analysisRuns} report={report} runId={runId} token={token}
-            choose={(id) => openRun(id, 'analysis')} back={closeRun} refresh={reload} refreshReport={reloadReport}
-            open={openChatSource} showThesis={showThesis} fail={fail} consentSettings={() => navigate('settings')}/>
-          : <><ComparisonMode key={projectId} project={project} documents={documents} token={token} refresh={reload}
-            open={(id) => openRun(id, 'analysis')} settings={() => navigate('settings')} fail={fail}/>
-            {analysisRuns.length > 0 && <Panel title="Análises anteriores"><RunList runs={analysisRuns} documents={documents}
-              choose={(id) => openRun(id, 'analysis')}/></Panel>}</>}
-        </>
-        : tab === 'style' ? <StyleAnalysis key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
+        : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}/>
+        : tab === 'deep' ? <DeepAnalysis key={projectId} project={project} articles={articleCount} token={token} refresh={reload}
+          documents={documents} preview={openChatSource} open={openRun} settings={() => navigate('settings')} fail={fail}/>
         : tab === 'revisions' ? <RevisionComparison key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : tab === 'settings' ? <Settings project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
           remove={() => { const remaining = projects.filter((item) => item.id !== projectId); setProjects(remaining); chooseProject(remaining[0]?.id ?? '') }}/>
-        : <Audits key={projectId} project={project} documents={documents} runs={standardRuns} report={report} runId={runId} token={token}
-          choose={openRun} back={closeRun} refresh={reload} refreshReport={reloadReport}
-          open={setSource} showThesis={showThesis} fail={fail} consentSettings={() => navigate('settings')}/>}
+        : <Audits key={projectId} documents={documents} runs={runs} report={report} runId={runId} token={token}
+          choose={openRun} back={closeRun} refreshReport={reloadReport} open={openChatSource} showThesis={showThesis} fail={fail}/>}
       </div>
     </main>
     {source && <Suspense fallback={<div className="loading-toast" role="status">Abrindo evidência…</div>}>
@@ -298,18 +274,17 @@ function App() {
   </div>
 }
 
-function Overview({project, documents, runs, go, openRun, startAudit}: {
-  project: Project; documents: Document[]; runs: Run[]; go: (tab: Tab) => void; openRun: (id: string) => void; startAudit: () => void
+function Overview({project, documents, runs, go, openRun}: {
+  project: Project; documents: Document[]; runs: Run[]; go: (tab: Tab) => void; openRun: (id: string) => void
 }) {
   const theses = documents.filter((item) => item.kind === 'thesis' && item.status === 'ready').length
-  const next = theses ? project.consent ? 'audit' : 'settings' : 'library'
+  const next = documents.length ? 'deep' : 'library'
   return <>
     <div className="page-heading project-heading"><div><h1>{project.name}</h1>
-      <p>{theses ? project.consent ? 'Selecione uma tese e delimite o escopo da auditoria.' : 'Autorize o envio de trechos para iniciar uma auditoria.'
-        : 'Importe a tese e os artigos que servirão de evidência.'}</p></div>
-      <button className="primary" onClick={next === 'audit' ? startAudit : () => go(next)}>
-        {next === 'library' ? <Upload size={17}/> : next === 'settings' ? <LockKeyhole size={17}/> : <ScanText size={17}/>}
-        {next === 'library' ? 'Importar documentos' : next === 'settings' ? 'Revisar consentimento' : 'Nova auditoria'}
+      <p>Organize os artigos da pesquisa e verifique um material com a Análise profunda.</p></div>
+      <button className="primary" onClick={() => go(next)}>
+        {next === 'library' ? <Upload size={17}/> : <ScanText size={17}/>}
+        {next === 'library' ? 'Importar documentos' : 'Nova análise profunda'}
       </button></div>
     <div className="cards">
       <div className="metric"><LibraryBig size={21}/><span>Artigos disponíveis</span><strong>{documents.filter((d) => d.kind === 'article' && d.status === 'ready').length}</strong></div>
@@ -450,33 +425,40 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   </>
 }
 
+function runMetadata(run: Run, doc?: Document) {
+  const kind = run.scope.material_kind ?? doc?.kind
+  return {kind, language: run.scope.language ?? doc?.metadata.language,
+    section: kind === 'thesis' ? (run.scope.section?.title || run.scope.chapter) : ''}
+}
+
 function RunList({runs, documents, choose}: {runs: Run[]; documents: Document[]; choose: (id: string) => void}) {
-  return <div className="list">{runs.map((run) => <button className="entry-row run-row" key={run.id} onClick={() => choose(run.id)}>
-    <ScanText size={19}/><span className="entry-content"><strong>{documents.find((doc) => doc.id === run.document)?.name ?? 'Auditoria'}</strong>
-      <span>{run.scope.chapter || 'Escopo da tese'} · {run.next_part}/{run.total} trechos</span></span>{status(run.status)}<ArrowRight size={16}/>
-  </button>)}</div>
+  return <div className="list">{runs.map((run) => {
+    const doc = documents.find((item) => item.id === run.document)
+    const {kind, language, section} = runMetadata(run, doc)
+    const typeLabel = kind === 'thesis' ? 'Tese' : kind === 'article' ? 'Artigo' : 'Outro texto'
+    const languageLabel = language === 'pt' ? 'Português' : language === 'en' ? 'Inglês' : 'Idioma não identificado'
+    return <button className="entry-row run-row" key={run.id} onClick={() => choose(run.id)}>
+      <ScanText size={19}/><span className="entry-content"><strong>{doc?.name ?? 'Análise'}</strong>
+        <span>{typeLabel} · {languageLabel}{section && ` · ${section}`} · {run.next_part}/{run.total} trechos</span></span>{status(run.status)}<ArrowRight size={16}/>
+    </button>
+  })}</div>
 }
 
-function auditPayload(form: HTMLFormElement) {
-  return Object.fromEntries([...new FormData(form)].filter(([, value]) => value !== '').map(([key, value]) =>
-    [key, ['first', 'last', 'paragraph_first', 'paragraph_last'].includes(key) ? Number(value) : value]))
-}
-
-function Audits({project, documents, runs, report, runId, token, choose, back, refresh, refreshReport, open, showThesis, fail, consentSettings}: {
-  project: Project; documents: Document[]; runs: Run[]; report?: Report; runId: string; token: string
-  choose: (id: string) => void; back: () => void; refresh: () => Promise<void>; refreshReport: () => Promise<void>
-  open: (source: Source) => void; showThesis: (finding: ThesisLocation) => void; fail: Fail; consentSettings: () => void
+function Audits({documents, runs, report, runId, token, choose, back, refreshReport, open, showThesis, fail}: {
+  documents: Document[]; runs: Run[]; report?: Report; runId: string; token: string
+  choose: (id: string) => void; back: () => void; refreshReport: () => Promise<void>
+  open: (source: Source) => void; showThesis: (finding: ThesisLocation) => void; fail: Fail
 }) {
   const [filter, setFilter] = useState<Verdict | ''>('')
   const [pendingOnly, setPendingOnly] = useState(false)
-  const [scopePreview, setScopePreview] = useState<AuditPreview>()
-  const [busy, setBusy] = useState(false)
-  const submission = useRef<{payload: string; id: string} | undefined>(undefined)
-  const theses = documents.filter((doc) => doc.kind === 'thesis' && doc.status === 'ready')
+  const [kindFilter, setKindFilter] = useState('')
+  const [languageFilter, setLanguageFilter] = useState('')
+  const [sectionFilter, setSectionFilter] = useState('')
   const articles = documents.filter((doc) => doc.kind === 'article' && doc.status === 'ready')
   const visibleFindings = report?.results.filter((row) => (!filter || row.verdict === filter) &&
     (!pendingOnly || (row.needs_review && !row.review))) ?? []
   const comparison = report?.scope.mode === 'analysis'
+  const deep = report?.scope.mode === 'deep'
   async function download(format: 'csv' | 'json') {
     const response = await request('/audits/' + runId + '/export/' + format, token)
     const url = URL.createObjectURL(await response.blob())
@@ -486,14 +468,16 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
   }
   if (runId && !report) return <div className="notice" role="status">Carregando auditoria…</div>
   if (report && runId) return <>
-    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); back() }}><ArrowLeft size={16}/> {comparison ? 'Todas as análises' : 'Todas as auditorias'}</button>
-    <div className="page-heading"><div><h1>{comparison ? 'Relatório de análise' : 'Relatório de auditoria'}</h1>
-      <p>{documents.find((doc) => doc.id === report.document)?.name} · {report.corpus_size} {comparison ? 'fontes selecionadas' : 'artigos no corpus'}</p></div>{status(report.status)}</div>
-    {comparison ? <Panel title="Cobertura da análise">
+    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
+    <div className="page-heading"><div><h1>{deep ? 'Relatório de análise profunda' : comparison ? 'Relatório de análise' : 'Relatório de auditoria'}</h1>
+      <p>{documents.find((doc) => doc.id === report.document)?.name}{report.scope.section && ` · ${report.scope.section.title}`} · {report.corpus_size} {comparison ? 'fontes selecionadas' : 'artigos no corpus'}</p></div>{status(report.status)}</div>
+    {comparison || deep ? <Panel title="Cobertura da análise">
       <div className="stack">
-        <p>{report.pages_processed}/{report.pages_in_scope} páginas do material processadas · {report.scope.source_pages} páginas das fontes selecionadas</p>
-        <p>{report.next_part * (report.scope.source_batches ?? 0)}/{report.total * (report.scope.source_batches ?? 0)} comparações de blocos concluídas</p>
-        <ul>{report.sources?.map((item) => <li key={item.id}>{item.name} · {item.pages} pág.</li>)}</ul>
+        <p>{report.pages_processed}/{report.pages_in_scope} páginas do material processadas</p>
+        {report.scope.section && <p>Páginas da seção {report.scope.section.ranges.map(({first, last}) => first === last ? first : `${first}–${last}`).join(', ')}</p>}
+        {comparison && <><p>{report.scope.source_pages} páginas das fontes selecionadas · {report.next_part * (report.scope.source_batches ?? 0)}/{report.total * (report.scope.source_batches ?? 0)} comparações concluídas</p>
+          <ul>{report.sources?.map((item) => <li key={item.id}>{item.name} · {item.pages} pág.</li>)}</ul></>}
+        {deep && <p>{report.next_part}/{report.total} trechos processados · {report.results.length} avaliações de trechos ou afirmações</p>}
         {report.comparison && <><p><strong>Classificação geral</strong> <VerdictBadge verdict={report.comparison.verdict}/></p>
           <ConfidenceNote confidence={report.comparison.confidence}/></>}
       </div>
@@ -502,10 +486,10 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
       <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified} de {report.metrics.total} afirmações</small></div>
       <div className="metric"><span>Páginas processadas</span><strong>{report.pages_processed}/{report.pages_in_scope}</strong><small>{report.pending_review} pendências de revisão</small></div>
     </div>}
-    <Panel title="Progresso e escopo" description={report.scope.chapter || 'Intervalo selecionado da tese'}>
+    <Panel title="Progresso e escopo" description={report.scope.chapter || (deep ? 'Texto extraível do material' : 'Intervalo selecionado da tese')}>
       <div className="stack progress-panel">
         <progress value={report.next_part} max={report.total || 1} aria-label="Progresso da auditoria"/>
-        <p>{report.next_part} de {report.total} trechos processados · Páginas {report.scope.first} a {Math.min(report.scope.last, documents.find((item) => item.id === report.document)?.metadata.pages ?? report.scope.last)}{report.model ? ' · ' + report.model : ''}</p>
+        <p>{report.next_part} de {report.total} trechos processados{!report.scope.section && ` · Páginas ${report.scope.first} a ${Math.min(report.scope.last, documents.find((item) => item.id === report.document)?.metadata.pages ?? report.scope.last)}`}{report.model ? ' · ' + report.model : ''}</p>
         <p aria-label="Consumo da auditoria">
           {report.usage.calls} chamadas · {report.usage.input.toLocaleString('pt-BR')} tokens de entrada · {report.usage.output.toLocaleString('pt-BR')} de saída ·
           {' '}{report.usage.cost_usd.toLocaleString('pt-BR', {style: 'currency', currency: 'USD', maximumFractionDigits: 6})} registrados
@@ -523,7 +507,13 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
         </div>
       </div>
     </Panel>
-    {!!report.literal_check?.checked_parts && <Panel title="Coincidências literais">
+    {deep && !!report.articles?.length && <Panel title="Artigos que fundamentam a análise">
+      <ul className="stack">{report.articles.map((article) => <li key={article.document}>
+        <SourceLink source={{...article, name: article.title || article.name}} open={open}/>
+      </li>)}</ul>
+    </Panel>}
+    {report.style && <StyleResults result={report.style}/>}
+    {!!report.literal_check?.checked_parts && report.corpus_size > 0 && <Panel title="Coincidências literais">
       {report.literal_check.matches.length ? <div className="findings">{report.literal_check.matches.map((overlap) =>
         <LiteralRisk key={`${overlap.location?.page}-${overlap.location?.start}`} overlap={overlap} open={open} showThesis={showThesis}/>)}</div>
         : <p className="notice">Nenhuma coincidência de 15 palavras encontrada nos artigos indexados que foram examinados.</p>}
@@ -537,8 +527,9 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
         <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
         <h3>{row.claim}</h3><p><strong>Justificativa</strong> {row.rationale}</p>
+        {deep && row.citation_status && <p><strong>Referência no material</strong> {row.citation} · {row.citation_status} na biblioteca</p>}
         {row.confidence && <ConfidenceNote confidence={row.confidence}/>}
-        <button className="text-button" onClick={() => showThesis(row)}>{comparison ? 'Trecho analisado' : 'Trecho da tese'} · p. {row.location.page}<ArrowUpRight size={14}/></button>
+        <button className="text-button" onClick={() => showThesis(row)}>{comparison || deep ? 'Trecho analisado' : 'Trecho da tese'} · p. {row.location.page}<ArrowUpRight size={14}/></button>
         {row.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/></div>)}
         {row.review?.evidence && <div className="citation">
           <strong>Evidência da revisão humana</strong>
@@ -582,75 +573,29 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
       </div>)}</div>
     </Panel>
   </>
+  const history = runs.map((run) => ({run, ...runMetadata(run, documents.find((doc) => doc.id === run.document))}))
+  const sections = [...new Set(history.flatMap((item) => item.section ? [item.section] : []))].sort((a, b) => a.localeCompare(b, 'pt-BR'))
+  const visibleRuns = history.filter(({kind, language, section}) => (!kindFilter || kindFilter === kind) &&
+    (!languageFilter || languageFilter === language) && (!sectionFilter || (kind === 'thesis' && sectionFilter === section))).map(({run}) => run)
   return <>
-    <div className="page-heading"><div><h1>Auditorias</h1><p>Compare as afirmações da tese com as fontes citadas.</p></div></div>
-    <Panel title="Nova auditoria" description="Selecione a tese e o escopo que deseja verificar.">
-      {!project.consent && <div className="notice button-row">
-        <span>Autorize o envio de trechos para auditar.</span>
-        <button className="text-button" onClick={consentSettings}>Revisar consentimento <ArrowRight size={15}/></button>
-      </div>}
-      {!theses.length && <p className="notice">Importe uma tese e aguarde a extração na biblioteca.</p>}
-      <form className="stack" onChange={() => setScopePreview(undefined)} onSubmit={async (e) => {
-        e.preventDefault()
-        const form = e.currentTarget
-        const preview = (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'preview'
-        const body = JSON.stringify(auditPayload(form))
-        const path = '/projects/' + project.id + '/audits'
-        setBusy(true)
-        try {
-          if (preview) {
-            const response = await request(path + '/preview', token, {method: 'POST', body})
-            const plan = await response.json() as AuditPreview
-            if (JSON.stringify(auditPayload(form)) === body) setScopePreview(plan)
-          } else {
-            const attempt = submission.current?.payload === body ? submission.current : {payload: body, id: crypto.randomUUID()}
-            submission.current = attempt
-            const response = await request(path, token, {method: 'POST', body, headers: {'Idempotency-Key': attempt.id}})
-            const run = await response.json() as Run
-            submission.current = undefined
-            choose(run.id)
-            await refresh()
-          }
-        }
-        catch (reason) { fail(reason) } finally { setBusy(false) }
+    <div className="page-heading"><div><h1>Auditorias</h1><p>Consulte o histórico das análises deste projeto.</p></div></div>
+    <Panel title="Histórico de análises" action={<div className="library-filters">
+      <select aria-label="Filtrar por tipo de material" value={kindFilter} onChange={(event) => {
+        setKindFilter(event.target.value)
+        if (event.target.value !== 'thesis') setSectionFilter('')
       }}>
-        <label>Tese<select name="document" aria-label="Tese" required defaultValue=""><option value="" disabled>Selecione uma tese</option>{theses.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-        <div className="columns"><label>Página inicial<input type="number" name="first" min={1} max={1500} placeholder="1"/></label>
-          <label>Página final<input type="number" name="last" min={1} max={1500} placeholder="Última página"/></label></div>
-        <details>
-          <summary>Mais opções de escopo</summary>
-          <div className="stack">
-            <label>Capítulo<input name="chapter" maxLength={120} placeholder="Título na tese"/></label>
-            <div className="columns"><label>Parágrafo inicial<input type="number" name="paragraph_first" min={1} placeholder="1"/></label>
-              <label>Parágrafo final<input type="number" name="paragraph_last" min={1} placeholder="Último parágrafo"/></label></div>
-            <label>Referências adicionais<textarea name="bibliography" rows={2} placeholder="Cole a bibliografia quando ela não estiver no documento."/></label>
-            <label>Contexto<textarea name="context" rows={2} maxLength={800} placeholder="Descreva o trecho quando as referências estiverem ausentes."/></label>
-          </div>
-        </details>
-        {scopePreview && <div className="stack notice" role="status">
-          <strong>{scopePreview.parts} {scopePreview.parts === 1 ? 'trecho' : 'trechos'} em {scopePreview.pages} {scopePreview.pages === 1 ? 'página' : 'páginas'} · {scopePreview.corpus_size} no corpus</strong>
-          <span>Sem reaproveitamento, a extração normalmente usa uma chamada por trecho. Julgamentos e novas tentativas podem acrescentar chamadas.</span>
-          {scopePreview.review_pages.length > 0 && <span>Páginas marcadas para revisão da extração: {scopePreview.review_pages.join(', ')}.</span>}
-          {!scopePreview.has_references && <span>Preencha as referências ou informe o contexto antes de iniciar.</span>}
-          {!scopePreview.model && <span>O servidor ainda precisa de um modelo de linguagem configurado.</span>}
-          {scopePreview.citation_check && <details>
-            <summary>Citações identificadas na prévia</summary>
-            <div className="stack">
-              <span>{scopePreview.citation_check.counts.located} localizadas · {scopePreview.citation_check.counts.missing} sem correspondência no corpus · {scopePreview.citation_check.counts.ambiguous} ambíguas</span>
-              <small>Triagem local de formatos reconhecidos. Confira outras citações no documento.</small>
-              {scopePreview.citation_check.truncated && <small>A prévia analisa até 200 citações distintas.</small>}
-              {scopePreview.citation_check.pending.length > 0 && <ul>{scopePreview.citation_check.pending.map((item) =>
-                <li key={item.citation}>{item.citation} · p. {item.pages.join(', ')} · {item.status === 'missing' ? 'sem correspondência' : 'ambígua'}</li>)}</ul>}
-            </div>
-          </details>}
-        </div>}
-        <div className="button-row">
-          <button className="secondary" value="preview" disabled={busy || !theses.length}>Prévia do escopo</button>
-          <button className="primary" disabled={busy || !project.consent || !theses.length}><ScanText size={17}/> Iniciar auditoria</button>
-        </div>
-      </form>
+        <option value="">Todos os materiais</option><option value="thesis">Teses</option><option value="article">Artigos</option>
+      </select>
+      <select aria-label="Filtrar por idioma" value={languageFilter} onChange={(event) => setLanguageFilter(event.target.value)}>
+        <option value="">Todos os idiomas</option><option value="pt">Português</option><option value="en">Inglês</option>
+      </select>
+      {kindFilter === 'thesis' && <select aria-label="Filtrar por seção da tese" value={sectionFilter} onChange={(event) => setSectionFilter(event.target.value)}>
+        <option value="">Todas as seções</option>{sections.map((section) => <option key={section} value={section}>{section}</option>)}
+      </select>}
+    </div>}>
+      {visibleRuns.length ? <RunList runs={visibleRuns} documents={documents} choose={choose}/>
+        : <div className="empty"><h3>{runs.length ? 'Nenhuma análise corresponde aos filtros' : 'Nenhuma análise registrada'}</h3></div>}
     </Panel>
-    <Panel title="Histórico de auditorias">{runs.length ? <RunList runs={runs} documents={documents} choose={choose}/> : <div className="empty"><h3>Nenhuma auditoria iniciada</h3></div>}</Panel>
   </>
 }
 
@@ -724,8 +669,8 @@ function ChatArchive({path, token, open}: {path: string; token: string; open: (s
   </div>
 }
 
-function Chat({project, token, fail, open, analysisMode}: {
-  project: Project; token: string; fail: Fail; open: (source: Source) => void; analysisMode: () => void
+function Chat({project, token, fail, open}: {
+  project: Project; token: string; fail: Fail; open: (source: Source) => void
 }) {
   const [items, setItems] = useState<Conversation[]>([])
   const [session, setSession] = useState('')
@@ -844,7 +789,6 @@ function Chat({project, token, fail, open, analysisMode}: {
   return <section className="chat-window" aria-labelledby="chat-title">
     <header className="chat-header">
       <div className="chat-heading"><MessageSquare size={19}/><h1 id="chat-title">Chat</h1></div>
-      <ResearchModes analysis={false} select={(analysis) => { if (analysis) analysisMode() }}/>
       <div className="chat-tabs" role="group" aria-label="Visualização do chat">
         <button type="button" aria-pressed={view === 'current'} onClick={() => setView('current')}>Conversa atual</button>
         <button type="button" aria-pressed={view === 'archive'} onClick={() => setView('archive')}>Conversas anteriores</button>
@@ -859,7 +803,7 @@ function Chat({project, token, fail, open, analysisMode}: {
     }}>
       {loadingHistory ? <p className="chat-empty" role="status">Carregando conversa…</p>
         : !items.length && !busy && <div className="chat-empty">
-          <Mark/><h2>O que você quer verificar?</h2><p>Pergunte sobre os artigos da sua biblioteca.</p>
+          <Mark/><h2>Como posso ajudar?</h2><p>Faça perguntas, peça sugestões ou trabalhe em um texto.</p>
         </div>}
       <div className="messages" role="log" aria-label="Mensagens">
         <ChatTurns items={items} open={open}/>

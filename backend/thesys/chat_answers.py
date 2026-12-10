@@ -5,12 +5,13 @@ from .audit import CLASSES, Quote, literal_evidence
 from .confidence import estimate_confidence
 from .db import CHAT_RETENTION, db, dump
 from .literal_overlap import document_matches
-from .llm import PROMPT_VERSION, STRING, Paused, array, cached_response, call, model, object_schema, save_response
+from .llm import STRING, Paused, array, cached_response, call, model, object_schema, save_response
 from .retrieval import retrieve
 
 
 ANALYSIS_CLASSES = tuple(verdict for verdict in CLASSES if verdict != "não sustentada")
 ANALYSIS_REVISION = "chat-analysis-2"
+CHAT_REVISION = "chat-general-1"
 
 
 def answer_chat(project, session, question, language, documents, consent, run, *, mode="question"):
@@ -25,17 +26,19 @@ def answer_chat(project, session, question, language, documents, consent, run, *
         local_evidence = literal_evidence([
             Quote(chunk_id=row["id"], quote=row["text"][:350]) for row in rows
         ], rows) or []
-        if rows and consent and model():
+        if consent and model() and (rows or not analyzing):
             response = {"text": insufficient, "evidence": local_evidence}
             aliases = {str(i): {**row, "text": row["text"][:1900]} for i, row in enumerate(rows, 1)}
             sent = [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]
             evidence_schema = array(object_schema(chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING))
-            properties = dict(text=STRING, evidence=evidence_schema)
-            instruction = ("Responda no idioma solicitado. Justifique cada afirmação relevante com uma citação literal "
-                           "da fonte recuperada. Se os trechos não sustentarem a resposta, declare evidência insuficiente "
-                           "e retorne a lista evidence vazia. Não calcule indicadores globais.")
+            properties = dict(text=STRING, evidence=evidence_schema) if aliases else dict(text=STRING)
+            instruction = ("Atenda perguntas gerais, explique conceitos e ajude a criar, revisar ou sugerir textos no idioma solicitado. "
+                           "Para afirmações sobre documentos específicos, use somente excerpts e inclua citações literais. "
+                           "Se faltar base documental para a pergunta, diga quais informações faltam. Para sugestões, rascunhos "
+                           "ou explicações gerais que não dependem dos artigos, responda normalmente e use evidence vazio. "
+                           "Não invente citações, referências ou resultados de pesquisa.")
             purpose = "chat"
-            revision = PROMPT_VERSION
+            revision = CHAT_REVISION
             if analyzing:
                 purpose = "chat_analysis"
                 revision = ANALYSIS_REVISION
@@ -69,6 +72,9 @@ def answer_chat(project, session, question, language, documents, consent, run, *
                 if not quotes:
                     if analyzing:
                         continue
+                    response = {"text": raw["text"], "evidence": []}
+                    if cached is None:
+                        save_response(project, key, raw, session=session)
                     break
                 evidence = literal_evidence([
                     Quote(chunk_id=aliases.get(quote.chunk_id, {}).get("id", ""), quote=quote.quote) for quote in quotes

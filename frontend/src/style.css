@@ -33,12 +33,6 @@ button:disabled { cursor: not-allowed; opacity: .50; }
 nav { display: grid; gap: 5px; }
 nav button { display: flex; align-items: center; gap: 11px; border-radius: 8px; padding: 11px 10px; text-align: left; font-size: 14px; color: #c6d5cc; }
 nav button:hover, nav .nav-active, .sidebar-bottom .nav-active { background: #2b4637; color: #f2faf4; }
-.nav-tools summary { display: flex; align-items: center; gap: 10px; border-radius: 8px; padding: 11px 10px; color: #c6d5cc; font-weight: 400; list-style: none; }
-.nav-tools summary::-webkit-details-marker { display: none; }
-.nav-tools summary:hover { background: #2b4637; }
-.nav-tools summary span { flex: 1; }
-.nav-tools[open] summary > svg:last-child { transform: rotate(180deg); }
-.nav-tools button { margin: 3px 0 0 10px; width: calc(100% - 10px); font-size: 13px; }
 .analysis-legend { flex: none; margin-block: 14px; padding: 10px 8px; border-top: 1px solid #3b5144; }
 .analysis-legend summary { display: flex; align-items: center; justify-content: space-between; gap: 8px;
   color: #f2faf4; font-size: 13px; list-style: none; }
@@ -109,6 +103,17 @@ label :is(input, select, textarea) { font-size: 14px; font-weight: 400; }
 .metadata { padding: 12px; background: #f5f8f4; border-radius: 8px; margin-left: 31px; }
 .mode-select, .library-filters { display: flex; flex-wrap: wrap; gap: 8px; }
 .mode-select [aria-pressed="true"] { background: #e6efe5; border-color: #94b29e; }
+.thesis-map { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; }
+.thesis-map .page-heading p { margin-top: 3px; }
+.thesis-map-track { position: relative; height: 22px; border-radius: 5px; background: #e4e9e3; }
+.thesis-map-track button { position: absolute; top: 0; bottom: 0; background: #9ebba9; border: 1px solid #f0f5ef; border-radius: 3px; }
+.thesis-map-track button[aria-pressed="true"] { background: #286149; }
+.thesis-map-scale { display: flex; justify-content: space-between; }
+.thesis-section-list { display: grid; gap: 8px; }
+.thesis-card { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .7fr) auto; align-items: end; gap: 9px;
+  padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.thesis-card[data-selected="true"] { border-color: #629674; background: #f2f7f0; }
+.thesis-card .button-row { align-items: center; }
 .library-filters input { width: min(100%, 215px); }
 .doi-check { margin: 10px 0 0 31px; }
 .doi-results { display: grid; gap: 8px; }
@@ -168,10 +173,6 @@ summary { color: var(--green); font-size: 14px; font-weight: 650; }
 .chat-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
 .chat-tabs button { padding: 7px 9px; border-radius: 8px; font-size: 13px; color: var(--muted); }
 .chat-tabs button[aria-pressed="true"], .chat-tabs button:hover { background: #eaf2e9; color: var(--ink); }
-.research-modes { display: flex; width: fit-content; flex-wrap: wrap; gap: 4px; padding: 3px;
-  border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
-.research-modes button { padding: 6px 10px; border-radius: 7px; font-size: 13px; color: var(--muted); }
-.research-modes button[aria-pressed="true"], .research-modes button:hover { background: #eaf2e9; color: var(--ink); }
 .chat-documents ul { display: grid; gap: 4px; margin-top: 6px; }
 .chat-new { min-height: 36px; }
 .chat-transcript { min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable both-edges;
@@ -267,8 +268,6 @@ dialog blockquote, .text-preview { padding: 12px 16px; white-space: pre-wrap; ov
   .sidebar nav { grid-area: navigation; display: flex; flex-wrap: wrap; gap: 2px; }
   nav button { font-size: 12px; padding: 8px 6px; gap: 5px; }
   nav button svg { width: 15px; }
-  .nav-tools summary { padding: 8px 6px; gap: 5px; font-size: 12px; }
-  .nav-tools button { font-size: 12px; }
   .analysis-legend { grid-area: legend; margin: 0; padding: 7px 6px 0; }
   .analysis-legend dl { max-height: min(28dvh, 190px); overflow: auto; }
   .sidebar-bottom { grid-area: session; display: flex; align-items: center; gap: 3px; margin: 0;
@@ -278,6 +277,8 @@ dialog blockquote, .text-preview { padding: 12px 16px; white-space: pre-wrap; ov
   .content { padding: 14px; gap: 14px; }
   .page-heading, .panel-head { align-items: flex-start; flex-wrap: wrap; }
   .columns { grid-template-columns: 1fr; }
+  .thesis-card { grid-template-columns: 1fr 1fr; }
+  .thesis-card .button-row { grid-column: 1 / -1; }
   .cards { gap: 5px; }
   .metric { padding: 8px; }
   .metric span { font-size: 12px; }

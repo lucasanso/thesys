@@ -4,6 +4,8 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+
+from .language import identify_language
 from uuid import uuid4
 
 DATA = Path(os.environ.get("THESYS_DATA", "data")).resolve()
@@ -89,6 +91,10 @@ def initialize():
         CREATE TABLE IF NOT EXISTS bibliographies (
             document TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE,
             text TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS thesis_sections (
+            document TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE,
+            sections TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS upload_batches (
             project TEXT PRIMARY KEY REFERENCES projects ON DELETE CASCADE,
@@ -209,6 +215,11 @@ def initialize():
         conn.execute("CREATE INDEX IF NOT EXISTS chat_session_messages ON chat(session,id)")
         conn.execute("CREATE INDEX IF NOT EXISTS cache_chat_session ON cache(chat_session) WHERE chat_session IS NOT NULL")
         conn.execute("CREATE INDEX IF NOT EXISTS documents_chat_session ON documents(chat_session) WHERE chat_session IS NOT NULL")
+        legacy = conn.execute("""SELECT d.id, (SELECT substr(p.text,1,12000) FROM pages p WHERE p.document=d.id
+                               AND length(trim(p.text))>0 ORDER BY p.number LIMIT 1) sample FROM documents d
+                               WHERE d.status='ready' AND json_type(d.metadata,'$.language') IS NULL""").fetchall()
+        conn.executemany("UPDATE documents SET metadata=json_set(metadata,'$.language',?) WHERE id=?",
+                         [(identify_language(row["sample"] or ""), row["id"]) for row in legacy])
     purge_expired_chats()
 
 

@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from .audit import CLASSES, Judgment, Quote, indeterminate, literal_evidence
 from .confidence import estimate_confidence
-from .db import db, dump
+from .db import dump
 from .llm import BOOLEAN, STRING, Paused, array, cached_response, call, digest, object_schema, save_response
 
 VERSION = "comparison-1"
@@ -46,10 +46,11 @@ def source_batches(conn, corpus):
         yield batch
 
 
-def compare_batch(run, target, rows):
+def compare_batch(run, target, rows, *, purpose="comparison", second_reading=False):
     aliases = {str(index): row for index, row in enumerate(rows, 1)}
     payload = {"material": target, "sources": [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]}
-    key, cached = cached_response(run["project"], "comparison", VERSION, [payload, rows])
+    revision = run["prompt"] if purpose == "deep_analysis" else VERSION
+    key, cached = cached_response(run["project"], purpose, revision, [payload, rows, second_reading])
     if cached is not None:
         return cached
     schema = object_schema(verdict={"type": "string", "enum": list(CLASSES)},
@@ -64,9 +65,13 @@ def compare_batch(run, target, rows):
                    "Copie em evidence pelo menos uma frase literal de sources com seu chunk_id, inclusive para "
                    "indeterminada. Se uma fonte for muito curta, copie-a inteira. Em rationale, explique em português a relação com o material, incluindo os valores "
                    "relevantes. Seja breve. Não estime percentuais de confiança.")
+    if second_reading:
+        instruction += " Faça uma segunda leitura independente e confira população, medida, valores e condições do estudo."
+    if purpose == "deep_analysis":
+        instruction += " Compare os trechos mesmo se estiverem em português e inglês. Preserve as citações no idioma original."
     for attempt in range(2):
         retry = " Copie a citação exatamente como aparece na fonte, sem alterar pontuação ou números." if attempt else ""
-        raw = call(run["project"], run["id"], "comparison", instruction + retry, payload, schema)
+        raw = call(run["project"], run["id"], purpose, instruction + retry, payload, schema)
         try:
             judgment = Judgment.model_validate(raw)
         except ValidationError:
