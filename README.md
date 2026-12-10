@@ -10,7 +10,7 @@ Orientador acadêmico baseado em evidências para revisão assistida de teses. I
 Requer Docker Engine e Docker Compose. Em Ubuntu Server, reserve 50 GB livres. O perfil semântico baixa modelos ONNX no primeiro uso.
 
 ```sh
-git clone --branch develop https://github.com/lucasanso/thesys.git
+git clone https://github.com/lucasanso/thesys.git
 cd thesys
 cp .env.example .env
 chmod 600 .env
@@ -28,6 +28,19 @@ curl -fsS http://127.0.0.1:8080/api/health
 ```
 
 Abra `http://127.0.0.1:8080`, entre com o token e crie um projeto.
+
+## Imagens publicadas no GitHub
+
+O GitHub Actions testa o backend com Qdrant, constrói os contêineres de produção e verifica a comunicação entre frontend, API e worker. Cada atualização validada da `main` publica `ghcr.io/lucasanso/thesys-backend` e `ghcr.io/lucasanso/thesys-web` com a tag `sha-<commit>` e promove a revisão atual para a tag `main`.
+
+Com o `.env` já configurado para Docker, use as imagens publicadas na mesma pasta da instalação. Caso o registro exija autenticação, entre no GHCR com uma conta que tenha acesso aos pacotes.
+
+```sh
+docker compose -f compose.yaml -f deploy/compose.registry.yaml pull
+docker compose -f compose.yaml -f deploy/compose.registry.yaml up -d --no-build --wait
+```
+
+Para usar uma revisão específica nos dois serviços, exporte `THESYS_IMAGE_TAG=sha-<commit-completo>` antes dos comandos. A publicação termina no registro, de onde o operador atualiza cada instalação com o Compose.
 
 ### Importar a biblioteca para o RAG
 

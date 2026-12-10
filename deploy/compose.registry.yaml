@@ -1,0 +1,10 @@
+services:
+  api:
+    build: !reset null
+    image: ${THESYS_BACKEND_IMAGE:-ghcr.io/lucasanso/thesys-backend}:${THESYS_IMAGE_TAG:-main}
+  worker:
+    build: !reset null
+    image: ${THESYS_BACKEND_IMAGE:-ghcr.io/lucasanso/thesys-backend}:${THESYS_IMAGE_TAG:-main}
+  web:
+    build: !reset null
+    image: ${THESYS_WEB_IMAGE:-ghcr.io/lucasanso/thesys-web}:${THESYS_IMAGE_TAG:-main}
