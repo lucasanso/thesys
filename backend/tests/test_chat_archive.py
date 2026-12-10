@@ -1,12 +1,14 @@
 import io
+import json
 import sqlite3
 import time
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pymupdf
 from fastapi.testclient import TestClient
 
-from thesys import api, db, worker
+from thesys import api, db, llm, worker
 from thesys.chat_sources import clean_chat_archives
 from thesys.llm import save_response
 
@@ -145,6 +147,60 @@ def test_chat_limits_messages_and_pasted_sources(tmp_path, monkeypatch):
         assert client.post(path + "/sources/text", json=source).status_code == 202
         assert worker.process_once()
         assert client.get(path).json()[0]["question"] == "á" * 3000
+
+
+def test_chat_tools_and_skills_use_short_literal_sources_and_reuse_validated_answers(tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch)
+    for name, value in {"LLM_MODEL": "fixture", "LLM_BASE_URL": "https://example.test/v1", "LLM_API_KEY": "local-fixture",
+                        "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
+        monkeypatch.setenv(name, value)
+    calls = []
+    relevant = "Cedrom melhorou a medida observada em 7% durante o ensaio."
+    source = ("Dados preliminares e observações adicionais da equipe. " * 36) + relevant
+
+    def complete(**request):
+        payload = json.loads(request["messages"][1]["content"])
+        calls.append(payload["action"])
+        assert request["max_completion_tokens"] <= 2000
+        assert len(payload["excerpts"]) <= 4 and all(len(row["text"]) <= 1200 for row in payload["excerpts"])
+        row = next(row for row in payload["excerpts"] if relevant in row["text"])
+        result = {"text": "Os trechos disponíveis descrevem a melhora de 7%.",
+                  "evidence": [{"chunk_id": row["chunk_id"], "quote": relevant}]}
+        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=190, completion_tokens=45),
+                               choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(result)))])
+
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+    monkeypatch.setattr(llm, "OpenAI", lambda **_: sdk)
+    with TestClient(api.app, headers={**AUTH, "Accept": "application/json"}) as client:
+        project = client.post("/projects", json={"name": "Ferramentas do chat"}).json()["id"]
+        project_path = f"/projects/{project}"
+        path = project_path + "/chat"
+        uploaded = client.post(path + "/sources/files", files=[
+            ("files", ("Cedrom.docx", docx(source), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+            ("files", ("Outro.docx", docx("O ensaio controlado Cedrom observou variação nas medições."),
+                       "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+        ])
+        assert uploaded.status_code == 202 and worker.process_once() and worker.process_once()
+        assert client.patch(project_path, json={"consent": True}).is_success
+        passages = client.post(path, json={"question": "Cedrom", "action": "passages"}).json()
+        assert len(passages["documents"]) == 2 and any(relevant in row["quote"] for row in passages["evidence"])
+        references = client.post(path, json={"question": "Cedrom.docx", "action": "references"}).json()
+        assert references["documents"][0]["name"] == "Cedrom.docx" and not references["evidence"]
+        assert not calls
+
+        synthesis = {"question": "Cedrom", "action": "synthesis"}
+        result = client.post(path, json=synthesis).json()
+        match, = result["evidence"]
+        assert match["quote"] == relevant and source[match["start"]:match["end"]] == relevant
+        assert client.post(path, json=synthesis).json() == result and calls == ["synthesis"]
+        headers = {"Prefer": "respond-async", "Idempotency-Key": "compare-cedrom"}
+        queued = client.post(path, headers=headers, json={**synthesis, "action": "compare"})
+        assert queued.status_code == 202 and worker.process_once()
+        assert client.post(path, headers=headers, json=synthesis).status_code == 409
+        done = client.get(path + "/jobs/" + queued.json()["job"]).json()
+        assert done["status"] == "completed" and done["response"]["evidence"][0]["quote"] == relevant
+        assert calls == ["synthesis", "compare"]
+        assert client.get(path, headers=OTHER).status_code == 404
 
 
 def test_legacy_chat_history_migrates_once_and_expires_while_idle(tmp_path, monkeypatch):

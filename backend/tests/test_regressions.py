@@ -51,6 +51,23 @@ def test_upload_limits_validation_and_private_http_responses(project):
     assert client.get(path + "/documents").json() == []
 
 
+def test_delete_project_requires_owner_to_repeat_the_access_token(project, monkeypatch):
+    client, path = project
+    other = "token-outro-usuario-teste-012345"
+    monkeypatch.setenv("THESYS_USERS", db.dump({"teste": TOKEN, "outro": other}))
+    created = client.post(path + "/analysis/text", json={"name": "Rascunho", "text": "Conteúdo para exclusão."})
+    document = created.json()["id"]
+    original = db.original(path.rsplit("/", 1)[-1], document, "txt")
+    assert original.exists()
+    assert client.delete(path).status_code == 403
+    denied = client.delete(path, headers={api.CONFIRM_TOKEN_HEADER: other})
+    assert denied.status_code == 403 and other not in denied.text
+    assert client.delete(path, headers={"Authorization": "Bearer " + other, api.CONFIRM_TOKEN_HEADER: other}).status_code == 404
+    assert original.exists() and len(client.get(path + "/documents").json()) == 1
+    assert client.delete(path, headers={api.CONFIRM_TOKEN_HEADER: TOKEN}).status_code == 204
+    assert not original.exists() and client.get(path + "/documents").status_code == 404
+
+
 def test_pdf_batch_waits_for_every_file(project):
     client, path = project
     endpoint = path + "/documents"

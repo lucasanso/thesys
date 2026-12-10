@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pymupdf
 from fastapi.testclient import TestClient
 
-from thesys import api, db, llm, retrieval, worker
+from thesys import api, audit, db, deep_analysis, llm, retrieval, worker
 
 AUTH = {"Authorization": "Bearer local-test-deep-analysis-token-a"}
 CLAIM = "Os voluntários tiveram melhora de 30% na acurácia."
@@ -33,7 +33,7 @@ def test_deep_analysis_accepts_only_the_target_and_keeps_english_evidence(tmp_pa
         payload = json.loads(request["messages"][1]["content"])
         captured.append(payload)
         if "thesis_excerpt" in payload:
-            result = {"claims": [{"quote": CLAIM, "claim": CLAIM, "citation": ""}]}
+            result = {"claims": [{"quote": CLAIM.replace("30% na", "30%\n na"), "claim": CLAIM, "citation": ""}]}
         elif "excerpts" in payload:
             assert payload["excerpts"] == []
             result = {"text": "Uma opção de título é Avaliação das medidas no estudo."}
@@ -77,6 +77,7 @@ def test_deep_analysis_accepts_only_the_target_and_keeps_english_evidence(tmp_pa
         assert report["scope"]["material_kind"] == "thesis" and report["scope"]["language"] == "pt"
         assert report["comparison"]["verdict"] == "contraditória"
         finding, = report["results"]
+        assert finding["quote"] == CLAIM and finding["location"]["end"] == len(CLAIM)
         assert finding["evidence"][0]["quote"] == EVIDENCE
         assert finding["confidence"]["score"] is not None
         assert report["articles"][0]["document"] == article
@@ -84,6 +85,61 @@ def test_deep_analysis_accepts_only_the_target_and_keeps_english_evidence(tmp_pa
         assert client.get(path + "/audits").json()[0]["scope"]["language"] == "pt"
         assert len(client.get(path + "/chat").json()) == 1
         assert len(captured) == 4
+
+
+def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_finishes(tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch)
+    monkeypatch.setenv("LLM_MODEL", "fixture")
+    valid = "A segunda página apresenta os métodos usados na análise."
+    invalid = "A taxa foi de 99% no grupo monitorado."
+    attempts = []
+
+    def extract(project, run, name, instruction, payload, schema):
+        attempts.append(payload["thesis_excerpt"])
+        if len(attempts) <= 2:
+            return {"claims": [{"claim": invalid, "quote": invalid, "citation": ""}]}
+        return {"claims": [{"claim": valid, "quote": valid, "citation": "Autor inexistente, 2020"},
+                           {"claim": invalid, "quote": invalid, "citation": ""}]}
+
+    monkeypatch.setattr(audit, "call", extract)
+    monkeypatch.setattr(deep_analysis, "retrieve", lambda *args, **kwargs: [])
+
+    with TestClient(api.app, headers=AUTH) as client:
+        project = client.post("/projects", json={"name": "Recuperação de extração"}).json()["id"]
+        path = f"/projects/{project}"
+        assert client.patch(path, json={"consent": True}).is_success
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((45, 70), "A amostra incluiu quarenta voluntários durante o experimento.")
+            article = pdf.tobytes()
+        client.post(path + "/documents", files={"files": ("artigo.pdf", article, "application/pdf")}).raise_for_status()
+        assert worker.process_once()
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((45, 70), "A taxa foi de 10% no grupo monitorado durante a intervenção.")
+            pdf.new_page().insert_text((45, 70), valid)
+            target = pdf.tobytes()
+        upload = client.post(path + "/analysis/documents", files={"files": ("tese.pdf", target, "application/pdf")})
+        document = upload.raise_for_status().json()["documents"][0]["id"]
+        assert worker.process_once()
+        queued = client.post(path + "/analysis", json={"document": document, "material_kind": "thesis"})
+        report = f"/audits/{queued.json()['id']}"
+
+        def previous_failure(*args):
+            raise llm.Paused("A extração de afirmações retornou localizações inválidas.")
+
+        with monkeypatch.context() as previous:
+            previous.setattr(worker, "draft_claims", previous_failure)
+            assert worker.process_once()
+        assert client.get(report + "/results").json()["status"] == "paused"
+        assert client.post(report + "/resume").status_code == 202 and worker.process_once()
+        result = client.get(report + "/results").json()
+        assert result["status"] == "completed" and result["pages_processed"] == 2
+        assert len(attempts) == 4
+        pending = [row for row in result["results"] if row.get("extraction_status") == "localizacao_nao_confirmada"]
+        assert {row["location"]["page"] for row in pending} == {1, 2}
+        assert all(row["verdict"] == "indeterminada" and not row["evidence"] and row["needs_review"] for row in pending)
+        grounded, = [row for row in result["results"] if row not in pending]
+        assert grounded["quote"] == valid and grounded["location"]["page"] == 2 and grounded["citation"] == ""
+        assert invalid not in client.get(report + "/export/json").text
 
 
 def test_empty_library_allows_local_style_without_model_or_consent(tmp_path, monkeypatch):

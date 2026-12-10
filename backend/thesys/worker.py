@@ -219,7 +219,10 @@ def audit(run):
             with db() as conn:
                 if not running(conn, run_id):
                     return
-            result = claim if comparing else analyze_claim(run, claim) if deep else audit_claim(run, claim)
+            if comparing or claim.get("extraction_status") == "localizacao_nao_confirmada":
+                result = claim
+            else:
+                result = analyze_claim(run, claim) if deep else audit_claim(run, claim)
             with db() as conn:
                 conn.execute("""INSERT OR IGNORE INTO results(audit,claim_id,part,payload)
                                 SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",

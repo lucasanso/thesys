@@ -17,6 +17,9 @@ PARENTHESIS = re.compile(r"\(([^()\n]{2,160})\)")
 AUTHOR_YEAR = re.compile(r"[^\W\d_][\w .,'’&–-]{1,100},\s*(?:19|20)\d{2}[a-z]?(?:,\s*pp?\.\s*\d+(?:[-–]\d+)?)?", re.I)
 NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
 EXTRACT = object_schema(claims=array(object_schema(quote=STRING, claim=STRING, citation=STRING)))
+QUOTE_SEGMENTS = re.compile(r"\s+|.[\u0300-\u036f]*")
+TYPOGRAPHY = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "‑": "-", "\u00ad": None,
+                          **{char: unicodedata.normalize("NFKC", char) for char in "ﬀﬁﬂﬃﬄﬅﬆ"}})
 
 
 class Draft(BaseModel):
@@ -258,36 +261,88 @@ def indeterminate(claim, reason):
             "assessment": "pendente", "complementary": [], "confidence": estimate_confidence("indeterminada", [])}
 
 
+def quote_form(text):
+    pieces, ranges = [], []
+    for match in QUOTE_SEGMENTS.finditer(text):
+        original = match[0]
+        piece = " " if original.isspace() else unicodedata.normalize("NFC", original.translate(TYPOGRAPHY))
+        pieces.append(piece)
+        ranges.extend([match.span()] * len(piece))
+    return "".join(pieces), ranges
+
+
+def quote_span(text, excerpt):
+    excerpt = excerpt.strip()
+    if not excerpt:
+        return None
+    start = text.find(excerpt)
+    if start >= 0:
+        return start, start + len(excerpt)
+    normalized, ranges = quote_form(text)
+    needle = quote_form(excerpt)[0].strip()
+    if not needle:
+        return None
+    start = normalized.find(needle)
+    while start >= 0:
+        end = start + len(needle)
+        # A match must span entire original characters, including any expanded ligatures.
+        if (start == 0 or ranges[start - 1] != ranges[start]) and (end == len(ranges) or ranges[end - 1] != ranges[end]):
+            return ranges[start][0], ranges[end - 1][1]
+        start = normalized.find(needle, start + 1)
+    return None
+
+
 def draft_claims(run, part):
-    if not part["text"].strip():
+    text = part["text"]
+    if not text.strip():
         return []
-    payload = {"thesis_excerpt": part["text"], "context": run["scope"].get("context", "")}
+    payload = {"thesis_excerpt": text, "context": run["scope"].get("context", "")}
     cache_key, cached = cached_response(run["project"], "claims", run["prompt"], payload)
-    for _ in range(2):
-        raw = cached if cached is not None else call(run["project"], run["id"], "claims",
-                   "Extraia apenas afirmações factuais atômicas verificáveis. Retorne quote literal, claim sem adicionar "
-                   "fatos e citation literal presente no trecho, ou vazio. Separe resultados de terceiros de hipóteses "
-                   "próprias e não audite hipóteses como resultados. Inclua o trecho literal suficiente para localizar "
-                   "a afirmação.", payload, EXTRACT)
+    instruction = ("Extraia afirmações factuais verificáveis. Em quote, copie uma passagem contínua de thesis_excerpt "
+                   "sem alterar palavras, acentos ou números. Em claim, descreva a afirmação sem acrescentar fatos. "
+                   "Em citation, copie a referência literal ou use uma string vazia. Trate hipóteses como hipóteses. "
+                   "Evite citar fragmentos com [identificador omitido].")
+    best = {}
+    for attempt in range(2):
+        retry = " Use citações mais curtas e confira que cada quote é um trecho contínuo do texto original." if attempt else ""
+        from_cache = cached is not None and attempt == 0
+        raw = cached if from_cache else call(run["project"], run["id"], "claims", instruction + retry, payload, EXTRACT)
         try:
             drafts = Drafts.model_validate(raw).claims
         except ValidationError:
             continue
         claims = {}
+        grounded = []
+        invalid = False
         for draft in drafts:
-            if (not draft.claim.strip() or not draft.quote.strip() or draft.quote not in part["text"]
-                    or (draft.citation and draft.citation not in part["text"])):
-                break
-            start = part["start"] + part["text"].index(draft.quote)
-            key = digest([run["document"], part["page"], start, draft.claim])
-            claims[key] = {"claim_id": key, "claim": draft.claim, "quote": draft.quote, "citation": draft.citation,
-                           "location": {"document": run["document"], "page": part["page"], "start": start,
-                                        "end": start + len(draft.quote)}, "extraction_review": bool(part["review"])}
-        else:
-            if cached is None:
-                save_response(run["project"], cache_key, {"claims": [draft.model_dump() for draft in drafts]})
+            claim = draft.claim.strip()
+            span = quote_span(text, draft.quote)
+            if not claim or not span:
+                invalid = True
+                continue
+            first, last = span
+            quote = text[first:last]
+            citation_span = quote_span(text, draft.citation)
+            citation = text[slice(*citation_span)] if citation_span else ""
+            start, end = part["start"] + first, part["start"] + last
+            key = digest([run["document"], part["page"], start, claim])
+            claims[key] = {"claim_id": key, "claim": claim, "quote": quote, "citation": citation,
+                           "location": {"document": run["document"], "page": part["page"], "start": start, "end": end},
+                           "extraction_review": bool(part["review"])}
+            grounded.append({"claim": claim, "quote": quote, "citation": citation})
+        if not invalid and (not attempt or (claims and len(claims) >= len(best))):
+            if not from_cache:
+                save_response(run["project"], cache_key, {"claims": grounded})
             return list(claims.values())
-    raise Paused("A extração de afirmações retornou localizações inválidas. Revise o trecho e retome a auditoria.")
+        if len(claims) > len(best):
+            best = claims
+    location = {"document": run["document"], "page": part["page"], "start": part["start"], "end": part["end"]}
+    pending = indeterminate({"claim_id": digest([location, "unlocated"]), "claim": "Conferir afirmações neste trecho",
+                             "quote": text, "citation": "", "location": location,
+                             "extraction_status": "localizacao_nao_confirmada"},
+                            "Uma ou mais afirmações extraídas pelo modelo não puderam ser localizadas no texto original.")
+    pending["recommendation"] = "Confira o trecho na página indicada antes de classificar essas afirmações."
+    return [*best.values(), pending]
 
 
 def judge(run, claim, rows, expanded):

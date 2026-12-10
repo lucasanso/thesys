@@ -14,6 +14,7 @@ export function Tutorial() {
       <h2>O que cada ferramenta verifica</h2>
       <dl>
         <dt>Chat</dt><dd>Faça perguntas, peça sugestões, revise ou rascunhe textos. Para perguntas sobre artigos, abra as citações e os documentos encontrados. Passe o mouse sobre Fontes para anexar PDF, DOCX ou texto ao chat.</dd>
+        <dt>Recursos do chat</dt><dd>Use Buscar trechos ou Listar referências para consultar as fontes sem chamar o modelo. Com o uso do modelo autorizado, use Sintetizar evidências ou Comparar fontes para responder a uma pergunta com citações.</dd>
         <dt>Análise profunda</dt><dd>Percorre o texto extraído e procura evidências na biblioteca do projeto. Prioriza a referência citada quando localizada. O relatório vincula as classificações aos artigos e às páginas usadas na análise.</dd>
         <dt>Seções da tese</dt><dd>Abra um PDF no mapa, distribua as páginas em seções e analise uma delas por vez. O histórico permite restringir as teses a uma seção. As sugestões de estrutura seguem as <a className="text-button" href="https://doi.org/10.11606/9786598386221">diretrizes da USP</a>.</dd>
         <dt>Português e inglês</dt><dd>A busca vetorial multilíngue recupera trechos por significado, mesmo quando o material e o artigo estão em idiomas diferentes. A citação permanece no idioma original.</dd>

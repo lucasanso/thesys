@@ -6,7 +6,7 @@ import {
 } from 'lucide-react'
 import {
   ask, chatSessionHeader, classes, json, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
-  type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
+  type ChatAction, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
   type Run, type Source, type Verdict,
 } from './client'
 import './style.css'
@@ -259,8 +259,11 @@ function App() {
         : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}/>
         : tab === 'deep' ? null
         : tab === 'revisions' ? <RevisionComparison key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
-        : tab === 'settings' ? <Settings project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
-          remove={() => { const remaining = projects.filter((item) => item.id !== projectId); setProjects(remaining); chooseProject(remaining[0]?.id ?? '') }}/>
+        : tab === 'settings' ? <Settings key={projectId} project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
+          remove={() => {
+            setProjects((items) => items.filter((item) => item.id !== projectId))
+            if (current.current.project === projectId) chooseProject(projects.find((item) => item.id !== projectId)?.id ?? '')
+          }}/>
         : <Audits key={projectId} documents={documents} runs={runs} report={report} runId={runId} token={token}
           choose={openRun} back={closeRun} refreshReport={reloadReport} open={openChatSource} showThesis={showThesis} fail={fail}/>}
         {project && <div className="retained-pane" hidden={tab !== 'deep'}>
@@ -304,7 +307,8 @@ function Overview({project, documents, runs, go, openRun}: {
 
 type Fail = (reason: unknown) => void
 const maxBatchPdfs = 100
-const searchForm = (value: string) => value.toLocaleLowerCase('pt-BR').normalize('NFD').replace(/\p{M}/gu, '')
+const searchForm = (value: string) => value.toLocaleLowerCase('pt-BR').normalize('NFD')
+  .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
 function Library({project, documents, token, refresh, fail, open, compare}: {
   project: Project; documents: Document[]; token: string; refresh: () => Promise<void>; fail: Fail; open: (source: Source) => void
@@ -321,9 +325,12 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [changingDocuments, setChangingDocuments] = useState<string[]>([])
   const pendingPdfs = documents.filter((doc) => doc.format === 'pdf' && activeDocumentStates.includes(doc.status)).length
   const tooManyFiles = fileCount > maxBatchPdfs
-  const query = searchForm(filter.trim())
+  const query = searchForm(filter).split(' ').filter(Boolean)
   const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
-    searchForm([doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, doc.metadata.year].join(' ')).includes(query))
+    [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, String(doc.metadata.year ?? '')].some((field) => {
+      const normalized = searchForm(field ?? '')
+      return query.every((word) => normalized.includes(word))
+    }))
 
   async function importDocs(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -405,8 +412,9 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
     <Panel title="Documentos" action={<div className="library-filters"><select aria-label="Filtrar por tipo" value={shownKind}
       onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
       <option value="all">Todos</option><option value="article">Artigos</option><option value="thesis">Teses</option>
-    </select><input aria-label="Pesquisar documentos" placeholder="Pesquisar documentos" value={filter} onChange={(e) => setFilter(e.target.value)}/></div>}>
-      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{filter || shownKind !== 'all' ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
+    </select><input type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
+      value={filter} onChange={(e) => setFilter(e.target.value)}/></div>}>
+      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{query.length || shownKind !== 'all' ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
         : <div className="list">{options.map((doc) => <div className="entry" key={doc.id}>
           <div className="entry-row"><FileText size={19}/><div className="entry-content"><strong>{doc.metadata.title || doc.name}</strong>
             <p>{doc.kind === 'article' ? 'Artigo' : doc.kind === 'thesis' ? 'Tese' : 'Material de análise'}{doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
@@ -688,6 +696,25 @@ function ChatArchive({path, token, open}: {path: string; token: string; open: (s
   </div>
 }
 
+const chatProgressMessages = [
+  'Buscando evidências…',
+  'Cavando informações...',
+  'Checando o que temos por aqui...',
+  'Validando a resposta...',
+  'Ajudando o (a) pesquisador (a)...',
+  'Tentando resolver esse quebra-cabeça...',
+  'Conferindo resultados...',
+]
+
+function ChatProgress() {
+  const [step, setStep] = useState(0)
+  useEffect(() => {
+    const timer = window.setInterval(() => setStep((current) => (current + 1) % chatProgressMessages.length), 4000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return <p className="chat-status" role="status">{chatProgressMessages[step]}</p>
+}
+
 function Chat({project, token, fail, open}: {
   project: Project; token: string; fail: Fail; open: (source: Source) => void
 }) {
@@ -695,6 +722,7 @@ function Chat({project, token, fail, open}: {
   const [session, setSession] = useState('')
   const [view, setView] = useState<'current' | 'archive'>('current')
   const [question, setQuestion] = useState('')
+  const [action, setAction] = useState<ChatAction>('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [loadingHistory, setLoadingHistory] = useState(true)
   const [sendError, setSendError] = useState('')
@@ -766,7 +794,7 @@ function Chat({project, token, fail, open}: {
       const response = await request(path + '/archive', token, {method: 'POST', headers: {[chatSessionHeader]: session}})
       const next = await response.json() as {session: string}
       setSession(next.session)
-      setItems([]); setSources([]); setQuestion(''); setSourceText(''); setPasteNotice(''); setShowSources(false)
+      setItems([]); setSources([]); setQuestion(''); setAction(''); setSourceText(''); setPasteNotice(''); setShowSources(false)
       followLatest.current = true
     } catch (reason) { fail(reason) }
     finally { setArchiving(false) }
@@ -787,10 +815,11 @@ function Chat({project, token, fail, open}: {
     setSendError('')
     composerInput.current?.focus()
     try {
-      const response = await ask(path, token, sent, session, () => {
+      const response = await ask(path, token, sent, session, action, () => {
         void readSources().then(setSources).catch(() => undefined)
       }, controller.signal)
       setItems((old) => [...old, {question: sent, response}])
+      setAction('')
     } catch (reason) {
       if (controller.signal.aborted) return
       setQuestion((latest) => latest || draft)
@@ -827,7 +856,7 @@ function Chat({project, token, fail, open}: {
       <div className="messages" role="log" aria-label="Mensagens">
         <ChatTurns items={items} open={open}/>
         {busy && <div className="turn"><div className="question">{pendingQuestion}</div>
-          <p className="chat-status" role="status">Buscando evidências…</p></div>}
+          <ChatProgress/></div>}
       </div>
     </div>
     <footer className="chat-footer">
@@ -887,8 +916,22 @@ function Chat({project, token, fail, open}: {
             <button className="primary composer-send" aria-label="Enviar" title="Enviar" disabled={!canSend}><Send size={18}/></button>
           </form>
         </div>
-        <small className="composer-hint"><span>Enter para enviar · Shift+Enter para nova linha</span>
-          <span>{question.length.toLocaleString('pt-BR')}/{chatTextLimit.toLocaleString('pt-BR')}</span></small>
+        <div className="composer-hint">
+          <select aria-label="Recurso do chat" value={action} disabled={busy || archiving}
+            onChange={(event) => setAction(event.target.value as ChatAction)}>
+            <option value="">Pergunta livre</option>
+            <optgroup label="Ferramentas locais">
+              <option value="passages">Buscar trechos</option>
+              <option value="references">Listar referências</option>
+            </optgroup>
+            <optgroup label="Habilidades com IA">
+              <option value="synthesis">Sintetizar evidências</option>
+              <option value="compare">Comparar fontes</option>
+            </optgroup>
+          </select>
+          <small><span>Enter para enviar · Shift+Enter para nova linha</span>
+            <span>{question.length.toLocaleString('pt-BR')}/{chatTextLimit.toLocaleString('pt-BR')}</span></small>
+        </div>
       </div>
     </footer>
     </>}
@@ -899,6 +942,26 @@ function Settings({project, token, fail, update, remove}: {
   project: Project; token: string; fail: Fail; update: (project: Project) => void; remove: () => void
 }) {
   const [confirm, setConfirm] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [deletionError, setDeletionError] = useState('')
+
+  async function deleteProject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (deleting) return
+    const form = event.currentTarget
+    const confirmation = String(new FormData(form).get('confirmation') ?? '').trim()
+    if (!confirmation) return
+    form.reset()
+    setDeletionError('')
+    setDeleting(true)
+    try {
+      await request('/projects/' + project.id, token, {method: 'DELETE', headers: {'X-Thesys-Confirm-Token': confirmation}})
+      remove()
+    } catch (reason) {
+      setDeletionError(reason instanceof Error ? reason.message : 'Não foi possível excluir o projeto.')
+    } finally { setDeleting(false) }
+  }
+
   return <>
     <div className="page-heading"><div><h1>Configurações</h1><p>Gerencie a autorização de envio e os dados deste projeto.</p></div></div>
     <Panel title="Envio à API de linguagem" description="Trechos podem ser enviados ao provedor configurado pelo administrador.">
@@ -908,11 +971,13 @@ function Settings({project, token, fail, update, remove}: {
       }}/> Autorizo o envio dos trechos necessários para chat e auditoria.</label>
     </Panel>
     <Panel title="Excluir projeto" description="A exclusão remove documentos, dados derivados, conversas e auditorias do armazenamento ativo.">
-      {confirm ? <div className="button-row">
-        <button className="danger" onClick={async () => {
-          try { await json('/projects/' + project.id, token, 'DELETE'); remove() } catch (reason) { fail(reason) }
-        }}>Confirmar exclusão</button><button className="secondary" onClick={() => setConfirm(false)}>Cancelar</button>
-      </div> : <button className="danger" onClick={() => setConfirm(true)}>Excluir projeto</button>}
+      {confirm ? <form className="stack" onSubmit={(event) => void deleteProject(event)}>
+        <p>Para excluir <strong>{project.name}</strong> definitivamente, digite o mesmo token usado para entrar.</p>
+        <label>Token de acesso<input type="password" name="confirmation" autoComplete="off" required autoFocus disabled={deleting}/></label>
+        {deletionError && <p className="notice error" role="alert">{deletionError}</p>}
+        <div className="button-row"><button className="danger" disabled={deleting}>{deleting ? 'Excluindo…' : 'Confirmar exclusão'}</button>
+          <button type="button" className="secondary" disabled={deleting} onClick={() => { setConfirm(false); setDeletionError('') }}>Cancelar</button></div>
+      </form> : <button className="danger" onClick={() => setConfirm(true)}>Excluir projeto</button>}
     </Panel>
   </>
 }

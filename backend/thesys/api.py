@@ -24,7 +24,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .audit import CLASSES, citation_preview, metrics, split_thesis
-from .chat_answers import answer_chat, record_chat
+from .chat_answers import ChatAction, answer_chat, record_chat
 from .chat_sources import clean_chat_archives
 from .comparison import VERSION as COMPARISON_VERSION, comparison_summary, passages, source_batches
 from .confidence import estimate_confidence
@@ -42,6 +42,7 @@ MAX_FILES = 100
 PDF_BATCH_BUSY = "Aguarde a conclusão do lote de PDFs deste projeto para enviar outro."
 UPLOAD_BATCH_SECONDS = 1800
 CHAT_SESSION_HEADER = "X-Thesys-Chat-Session"
+CONFIRM_TOKEN_HEADER = "X-Thesys-Confirm-Token"
 CHAT_PURGE_INTERVAL = 60
 TRIMMED = Annotated[str, StringConstraints(strip_whitespace=True)]
 ChatSessionHeader = Annotated[str | None, Header(alias=CHAT_SESSION_HEADER, max_length=64)]
@@ -178,6 +179,7 @@ class ChatRequest(BaseModel):
     question: TRIMMED = Field(min_length=1, max_length=3000)
     language: str = Field(default="português", min_length=2, max_length=40)
     mode: Literal["question", "analysis"] = "question"
+    action: ChatAction | None = None
 
 
 class ComparisonRequest(BaseModel):
@@ -287,12 +289,15 @@ def consent(project: str, request: Consent, user: User):
 
 
 @app.delete("/projects/{project}", status_code=204)
-def delete_project(project: str, user: User):
+def delete_project(project: str, user: User, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+                   confirmation: Annotated[str | None, Header(alias=CONFIRM_TOKEN_HEADER)] = None):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         project_for(conn, project, user)
+        if not credentials or not confirmation or not hmac.compare_digest(confirmation.encode(), credentials.credentials.encode()):
+            raise HTTPException(403, "Confirme a exclusão com o mesmo token de acesso usado para entrar no Thesys.")
         if any(conn.execute(f"SELECT 1 FROM {table} WHERE project=? AND status IN ('running','cancelling')", (project,)).fetchone()
-               for table in ("documents", "audits")):
+               for table in ("documents", "audits", "chat_jobs")):
             raise HTTPException(409, "Aguarde a tarefa em execução antes de excluir o projeto.")
         clear_vectors(project)
         folder = original(project, "", "pdf").parent
@@ -1109,8 +1114,8 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
                                     (session, idempotency_key)).fetchone()
             if previous:
                 saved = json.loads(previous["payload"])
-                if (saved["question"], saved["language"], saved.get("mode", "question")) != (
-                    request.question, request.language, request.mode
+                if (saved["question"], saved["language"], saved.get("mode", "question"), saved.get("action")) != (
+                    request.question, request.language, request.mode, request.action
                 ):
                     raise HTTPException(409, "Esta solicitação já foi usada com outra pergunta.")
                 return JSONResponse({"job": previous["id"]}, status_code=202)
@@ -1129,14 +1134,15 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
                         AND status='ready' AND chat_consumed=0""", (session,))
         if asynchronous:
             job = identifier()
-            payload = {"question": request.question, "language": request.language, "documents": docs, "mode": request.mode}
+            payload = {"question": request.question, "language": request.language, "documents": docs,
+                       "mode": request.mode, "action": request.action}
             conn.execute("INSERT INTO chat_jobs(id,project,session,request_key,payload) VALUES (?,?,?,?,?)",
                          (job, project, session, idempotency_key or job, dump(payload)))
             return JSONResponse({"job": job}, status_code=202)
 
     def answer():
         result = answer_chat(project, session, request.question, request.language, docs, bool(owned["consent"]),
-                             identifier(), mode=request.mode)
+                             identifier(), mode=request.mode, action=request.action)
         with db() as conn:
             record_chat(conn, project, session, request.question, result)
         return result

@@ -40,6 +40,7 @@ export type Answer = {text: string; evidence: Source[];
   documents?: Source[];
   analysis?: {verdict: Verdict; confidence: Confidence; literal_overlap?: LiteralOverlap | null}}
 export type Conversation = {question: string; response: Answer}
+export type ChatAction = '' | 'passages' | 'references' | 'synthesis' | 'compare'
 export type ArchivedConversation = {id: string; title: string | null; archived_at: string; expires_at: string}
 export type ArchiveDetails = ArchivedConversation & {messages: Conversation[]; sources: Document[]}
 export const chatSessionHeader = 'X-Thesys-Chat-Session'
@@ -206,11 +207,12 @@ async function waitForChat(path: string, token: string, job: string, signal?: Ab
   throw new Error('A pergunta continua na fila ou em processamento. Consulte o histórico em instantes.')
 }
 
-export async function ask(path: string, token: string, question: string, session: string, accepted: () => void, signal?: AbortSignal) {
+export async function ask(path: string, token: string, question: string, session: string, action: ChatAction,
+  accepted: () => void, signal?: AbortSignal) {
   const requestKey = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16)).join('-')
   const headers = new Headers({Accept: 'application/json', Prefer: 'respond-async', 'Idempotency-Key': requestKey})
   if (session) headers.set(chatSessionHeader, session)
-  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question, mode: 'question'}), signal})
+  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question, action: action || undefined}), signal})
   const response = await submit().catch((error) => {
     if (!transientFailure(error) || signal?.aborted) throw error
     return submit()

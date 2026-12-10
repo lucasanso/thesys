@@ -57,6 +57,8 @@ Para usar uma revisão específica nos dois serviços, exporte `THESYS_IMAGE_TAG
 
 Use **Análise profunda** para enviar o material a verificar. Os artigos disponíveis na biblioteca compõem a base de evidências. Em **Auditorias**, consulte análises anteriores e aplique os filtros de tese, artigo, português ou inglês ao material analisado.
 
+Na Biblioteca, **Pesquisar artigo ou tese** fica ao lado do filtro de tipo. A busca aceita partes do título ou do nome do arquivo e combina com **Todos**, **Artigos** ou **Teses**.
+
 ### Comparar versões e conferir referências
 
 - Em **Biblioteca**, use **Comparar versões** quando houver duas teses extraídas. A comparação local mostra parágrafos alterados, incluídos, excluídos e deslocados. Abra as páginas dos PDFs pelos links de cada alteração ou exporte o resultado em JSON. Espaçamento e quebras de linha são normalizados para o alinhamento. Páginas com extração marcada para revisão exigem ajustar o intervalo ou usar uma transcrição conferida.
@@ -84,6 +86,10 @@ Em **Seções da tese**, importe ou abra um PDF e associe intervalos de páginas
 Nas análises e nas auditorias, **Risco de plágio** sinaliza coincidências de 15 palavras consecutivas com artigos indexados no projeto e abre a página da evidência. Coincidências entre aspas recebem uma indicação própria. A atribuição e o contexto exigem conferência do pesquisador.
 
 **Novo chat** arquiva a conversa atual. Abra **Conversas anteriores** para consultar as mensagens e as fontes enquanto estiverem disponíveis. Após 30 dias do arquivamento, o servidor expurga mensagens, anexos, cache e vetores da conversa no armazenamento ativo. A exclusão de vetores é repetida quando o Qdrant volta a responder. Aplique o mesmo prazo a cópias de conversas mantidas em backups externos.
+
+No seletor do chat, **Buscar trechos** localiza passagens citáveis e **Listar referências** reúne título, autores, ano e DOI quando esses dados estiverem cadastrados. Essas ferramentas usam a busca local e dispensam chamadas ao modelo. **Sintetizar evidências** e **Comparar fontes** usam o modelo com consentimento e partem dos trechos recuperados.
+
+Em **Configurações → Excluir projeto**, digite novamente o token usado para entrar e confirme. A exclusão remove os documentos, as conversas e as auditorias do armazenamento ativo.
 
 ### Controlar o custo do modelo
 

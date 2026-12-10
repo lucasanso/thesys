@@ -56,5 +56,5 @@ def test_pdf_to_semantic_chat(tmp_path, monkeypatch):
             assert len(evidence) == 1
             assert (evidence[0]["document"], evidence[0]["page"], evidence[0]["quote"]) == (document, 1, quote)
         finally:
-            client.delete("/projects/" + project).raise_for_status()
+            client.delete("/projects/" + project, headers={"X-Thesys-Confirm-Token": token}).raise_for_status()
             retrieval.vector_client.cache_clear()

@@ -229,8 +229,9 @@ summary { color: var(--green); font-size: 14px; font-weight: 650; }
   padding: 7px 0; border-top: 1px solid var(--line); font-size: 14px; overflow-wrap: anywhere; }
 .chat-source-list li small { flex: none; }
 .chat-archive-list .run-row { display: grid; gap: 4px; overflow-wrap: anywhere; }
-.composer-hint { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
-.composer-hint span:last-child { margin-left: auto; }
+.composer-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.composer-hint select { padding: 5px 8px; font-size: 13px; max-width: 100%; }
+.composer-hint small { display: flex; flex: 1; justify-content: end; gap: 12px; font-size: 12px; }
 .toggle { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
 .toggle input { accent-color: var(--green); }
 .signin-page { display: grid; place-items: center; min-height: 100dvh; padding: 20px; background: radial-gradient(ellipse at 66% 20%, #e5eee3, #f6f7f3 65%); }

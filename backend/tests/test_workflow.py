@@ -172,6 +172,6 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         assert re.search(r'"type":"answer"', answer) and article in answer
         assert len(calls) == 4
         assert client.get(path + "/chat", headers=BOB).status_code == 404
-        assert client.delete(path, headers=ALICE).status_code == 204
+        assert client.delete(path, headers={**ALICE, "X-Thesys-Confirm-Token": ALICE["Authorization"][7:]}).status_code == 204
         assert client.get(run, headers=ALICE).status_code == 404
         assert not (tmp_path / "documents" / project).exists()
