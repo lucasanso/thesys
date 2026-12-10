@@ -1,0 +1,6 @@
+fastapi==0.166.0
+uvicorn==0.56.0
+python-multipart==0.0.34
+PyMuPDF==2.2
+httpx==0.28.1
+openai==3.66.0

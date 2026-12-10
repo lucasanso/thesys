@@ -1,0 +1,288 @@
+import json
+import re
+import unicodedata
+
+from pydantic import BaseModel, ValidationError
+
+from .db import db, dump
+from .llm import BOOLEAN, STRING, Paused, array, call, digest, model, object_schema
+from .retrieval import REFERENCES, retrieve, tokenize
+
+CLASSES = ("sustentada", "parcial", "contraditória", "não sustentada", "indeterminada")
+DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
+YEAR = re.compile(r"\b(?:19|20)\d{2}[a-z]?\b", re.I)
+NUMBERED = re.compile(r"(?m)^\s*(?:\[(\d+)\]|(\d+)[.)])\s+")
+NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
+QUOTE = object_schema(chunk_id=STRING, quote=STRING)
+JUDGMENT = object_schema(
+    claim_id=STRING, verdict={"type": "string", "enum": list(CLASSES)},
+    issue_types=array(STRING), rationale=STRING, evidence=array(QUOTE),
+    recommendation=STRING, needs_review=BOOLEAN, missing_information=array(STRING),
+)
+EXTRACT = object_schema(claims=array(object_schema(quote=STRING, claim=STRING, citation=STRING)))
+
+
+class Draft(BaseModel):
+    quote: str
+    claim: str
+    citation: str
+
+
+class Drafts(BaseModel):
+    claims: list[Draft]
+
+
+class Quote(BaseModel):
+    chunk_id: str
+    quote: str
+
+
+class Judgment(BaseModel):
+    claim_id: str
+    verdict: str
+    issue_types: list[str]
+    rationale: str
+    evidence: list[Quote]
+    recommendation: str
+    needs_review: bool
+    missing_information: list[str]
+
+
+def normalize(text):
+    return "".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c))
+
+
+def metrics(results):
+    counts = dict.fromkeys(CLASSES, 0)
+    for result in results:
+        counts[result["verdict"]] += 1
+    verified = sum(counts.values()) - counts["indeterminada"]
+    total = sum(counts.values())
+    score = counts["sustentada"] + 0.5 * counts["parcial"]
+    return {"counts": counts, "iff": 100 * score / verified if verified else None,
+            "coverage": 100 * verified / total if total else None, "verified": verified, "total": total}
+
+
+def split_thesis(pages, scope):
+    started = not scope.get("chapter")
+    done = False
+    bibliography = []
+    parts = []
+    selected_paragraphs = 0
+    for page in pages:
+        text = page["text"]
+        heading = REFERENCES.search(text)
+        if done:
+            bibliography.append(text)
+            continue
+        if heading:
+            bibliography.append(text[heading.end():])
+            done = True
+            text = text[:heading.start()]
+        if not (scope.get("first", 1) <= page["number"] <= scope.get("last", 1500)):
+            continue
+        for match in re.finditer(r"\S[^\n]*(?:\n(?![^\S\n]*\n)[^\n]+)*", text):
+            paragraph = match[0]
+            first_line = paragraph.splitlines()[0].strip()
+            chapter = scope.get("chapter")
+            if chapter and normalize(chapter.strip()) in normalize(first_line):
+                started = True
+            elif chapter and started and re.match(r"(?i)^\s*(?:capítulo\s+|chapter\s+|\d+\s+[A-Z])", first_line):
+                started = False
+            if not started:
+                continue
+            selected_paragraphs += 1
+            if not scope.get("paragraph_first", 1) <= selected_paragraphs <= scope.get("paragraph_last", 50000):
+                continue
+            start = match.start()
+            while start < match.end():
+                end = min(start + 2200, match.end())
+                if end < match.end():
+                    separators = list(re.finditer(r"[.!?]\s+|\n", text[start + 1600:end]))
+                    if separators:
+                        end = start + 1600 + separators[-1].end()
+                parts.append({"page": page["number"], "start": start, "end": end,
+                              "text": text[start:end], "review": page["review"]})
+                start = end
+    return parts, "\n".join(bibliography)
+
+
+def references(citation, bibliography):
+    doi = DOI.search(citation)
+    if doi:
+        return [doi[0]]
+    numbered = list(NUMBERED.finditer(bibliography))
+    indices = re.findall(r"\d+", citation) if re.fullmatch(r"\s*\[[\d,;\s]+\]\s*", citation) else []
+    if indices:
+        return [bibliography[match.end():numbered[i + 1].start() if i + 1 < len(numbered) else len(bibliography)]
+                for i, match in enumerate(numbered) if (match[1] or match[2]) in indices]
+    years = set(YEAR.findall(citation))
+    names = set(tokenize(normalize(YEAR.sub("", citation)))) - {"and", "apud"}
+    names.discard("al")
+    if not years or not names:
+        return []
+    return [entry for entry in re.split(r"\n+", bibliography) if years.intersection(YEAR.findall(entry))
+            and names.intersection(tokenize(normalize(entry)))]
+
+
+def resolve(citation, bibliography, corpus):
+    found = set()
+    for entry in references(citation, bibliography):
+        doi = DOI.search(entry)
+        if doi:
+            query = doi[0].casefold().rstrip(".,;)")
+            found.update(item["id"] for item in corpus
+                         if (item["metadata"].get("doi") or "").casefold() == query)
+            continue
+        normalized_entry = normalize(entry)
+        years = {year[:4] for year in YEAR.findall(entry)}
+        for item in corpus:
+            meta = item["metadata"]
+            title = normalize(meta.get("title") or "")
+            author = set(tokenize(normalize(meta.get("authors") or "")))
+            same_year = str(meta.get("year")) in years
+            if (len(title) >= 12 and title in normalized_entry) or (
+                same_year and author.intersection(tokenize(normalized_entry))
+                and author.intersection(tokenize(normalize(citation)))
+            ):
+                found.add(item["id"])
+    return list(found)
+
+
+def literal_evidence(quotes, rows):
+    if len(quotes) > 8:
+        return None
+    by_id = {row["id"]: row for row in rows}
+    evidence = []
+    for quote in quotes:
+        row = by_id.get(quote.chunk_id)
+        if not row or not 15 <= len(quote.quote) <= 1800 or quote.quote not in row["text"]:
+            return None
+        start = row["start"] + row["text"].index(quote.quote)
+        evidence.append({"chunk_id": row["id"], "quote": quote.quote, "document": row["document"],
+                         "name": row["name"], "page": row["page"], "printed": row["printed"],
+                         "section": row["section"], "start": start, "end": start + len(quote.quote),
+                         "review_required": bool(row["review"])})
+    return evidence
+
+
+def indeterminate(claim, reason):
+    return {**claim, "verdict": "indeterminada", "issue_types": [], "rationale": reason, "evidence": [],
+            "recommendation": "Confira a referência e acrescente o artigo ou providencie uma extração revisada.",
+            "needs_review": True, "missing_information": [reason], "severity": "revisão",
+            "assessment": "pendente", "complementary": []}
+
+
+def draft_claims(run, part):
+    if not part["text"].strip():
+        return []
+    for _ in range(2):
+        raw = call(run["project"], run["id"], "claims",
+                   "Extraia apenas afirmações factuais atômicas verificáveis. Retorne quote literal, claim sem adicionar "
+                   "fatos e citation literal presente no trecho, ou vazio. Separe resultados de terceiros de hipóteses "
+                   "próprias e não audite hipóteses como resultados. Inclua o trecho literal suficiente para localizar "
+                   "a afirmação.", {"thesis_excerpt": part["text"], "context": run["scope"].get("context", "")}, EXTRACT)
+        try:
+            drafts = Drafts.model_validate(raw).claims
+        except ValidationError:
+            continue
+        claims = {}
+        for draft in drafts:
+            if (not draft.claim.strip() or not draft.quote.strip() or draft.quote not in part["text"]
+                    or (draft.citation and draft.citation not in part["text"])):
+                break
+            start = part["start"] + part["text"].index(draft.quote)
+            key = digest([run["document"], part["page"], start, draft.claim])
+            claims[key] = {"claim_id": key, "claim": draft.claim, "quote": draft.quote, "citation": draft.citation,
+                           "location": {"document": run["document"], "page": part["page"], "start": start,
+                                        "end": start + len(draft.quote)}, "extraction_review": bool(part["review"])}
+        else:
+            return list(claims.values())
+    raise Paused("A extração de afirmações retornou localizações inválidas. Revise o trecho e retome a auditoria.")
+
+
+def judge(run, claim, rows, expanded):
+    payload = {"claim_id": claim["claim_id"], "claim": claim["claim"], "cited_evidence": [
+        {"chunk_id": row["id"], "section": row["section"], "text": row["text"]} for row in rows
+    ], "expanded": expanded}
+    cache_key = digest([run["project"], claim["claim"], claim["citation"], run["corpus"], run["model"],
+                        run["prompt"], payload])
+    with db() as conn:
+        cached = conn.execute("SELECT payload FROM cache WHERE key=? AND project=?", (cache_key, run["project"])).fetchone()
+    if cached:
+        return json.loads(cached[0])
+
+    for _ in range(2):
+        raw = call(run["project"], run["id"], "judgment",
+                   "Compare somente com a fonte originalmente citada. Classifique como sustentada, parcial, "
+                   "contraditória, não sustentada ou indeterminada. Julgue populações, números e unidades, "
+                   "causalidade, condições e limitações. Sem evidência literal use indeterminada. "
+                   "Não sustentada exige busca ampliada e justificativa. Não invente referências. "
+                   "Forneça diagnóstico e sugestão em português.", payload, JUDGMENT)
+        try:
+            result = Judgment.model_validate(raw)
+        except ValidationError:
+            continue
+        evidence = literal_evidence(result.evidence, rows)
+        if (result.claim_id == claim["claim_id"] and result.verdict in CLASSES and evidence is not None
+                and (evidence or result.verdict == "indeterminada")):
+            answer = result.model_dump()
+            answer["evidence"] = evidence
+            with db() as conn:
+                conn.execute("INSERT OR IGNORE INTO cache VALUES (?,?,?)", (cache_key, run["project"], dump(answer)))
+            return answer
+    return None
+
+
+def fit(rows, budget=16500):
+    selected = []
+    for row in rows:
+        budget -= len(row["text"].encode()) + 240
+        if budget < 0:
+            break
+        selected.append(row)
+    return selected
+
+
+def audit_claim(run, claim):
+    citation = claim["citation"]
+    if not citation or claim["extraction_review"]:
+        return indeterminate(claim, "Citação ausente ou trecho da tese marcado para revisão de extração.")
+    ids = resolve(citation, run["bibliography"], run["corpus"])
+    if len(ids) != 1:
+        return indeterminate(claim, "Referência ambígua." if ids else "Referência não localizada na biblioteca.")
+    query = claim["claim"]
+    candidates = retrieve(run["project"], query, ids, 20, 7)
+    initial = fit(candidates[:5])
+    first = judge(run, claim, initial, False) if initial else None
+    ambiguous = (not first or first["verdict"] in {"contraditória", "não sustentada", "indeterminada"}
+                 or first["needs_review"] or any(e["review_required"] for e in first["evidence"]))
+    result = first
+    if ambiguous:
+        expanded = fit(retrieve(run["project"], query, ids, 40, 15))
+        result = judge(run, claim, expanded, True) if expanded else None
+        if not result or (first and first["verdict"] not in {"indeterminada", result["verdict"]}):
+            return indeterminate(claim, "Evidência insuficiente ou divergência entre avaliações.")
+        if result["verdict"] in {"contraditória", "não sustentada"} and (
+            not first or first["verdict"] != result["verdict"]
+        ):
+            return indeterminate(claim, "Alerta crítico aguarda confirmação independente.")
+        if result["verdict"] == "não sustentada":
+            with db() as conn:
+                count = conn.execute("SELECT count(*) FROM chunks WHERE document=?", (ids[0],)).fetchone()[0]
+            if len(expanded) != count:
+                return indeterminate(claim, "A recuperação ampliada não cobriu todo o artigo.")
+    if not result or any(e["review_required"] for e in result["evidence"]):
+        return indeterminate(claim, "Trechos recuperados exigem revisão de extração.")
+    other_ids = [item["id"] for item in run["corpus"] if item["id"] not in ids]
+    complementary = {}
+    for row in retrieve(run["project"], query, other_ids, 20, 6):
+        complementary[row["document"]] = {"document": row["document"], "name": row["name"], "page": row["page"]}
+    source_numbers = set(NUMBERS.findall(" ".join(e["quote"] for e in result["evidence"])))
+    claim_numbers = {v.strip() for v in NUMBERS.findall(claim["quote"].replace(citation, ""))}
+    missing_numbers = sorted(claim_numbers - {v.strip() for v in source_numbers})
+    high = result["verdict"] in {"contraditória", "não sustentada"}
+    return {**claim, **result, "complementary": list(complementary.values()), "numbers_to_review": missing_numbers,
+            "needs_review": result["needs_review"] or high or bool(missing_numbers),
+            "severity": "alta" if high else "revisão" if result["verdict"] != "sustentada" or missing_numbers else "baixa",
+            "assessment": "suspeita" if high else "avaliação assistida"}

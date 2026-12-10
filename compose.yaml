@@ -1,0 +1,43 @@
+x-backend: &backend
+  build: ./backend
+  env_file: ${THESYS_ENV_FILE:-.env}
+  environment:
+    THESYS_DATA: /srv/thesys
+    MODEL_CACHE: /srv/models
+    HF_HOME: /srv/models/huggingface
+  volumes:
+    - data:/srv/thesys
+    - models:/srv/models
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  restart: unless-stopped
+
+services:
+  web:
+    build:
+      context: frontend
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    depends_on:
+      - api
+    mem_limit: 192m
+  api:
+    <<: *backend
+    command: ["uvicorn", "thesys.api:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log"]
+    mem_limit: 2400m
+  worker:
+    <<: *backend
+    command: ["python", "-m", "thesys.worker"]
+    mem_limit: 3300m
+  qdrant:
+    image: qdrant/qdrant:v1.15.5
+    volumes:
+      - vectors:/qdrant/storage
+    restart: unless-stopped
+    mem_limit: 750m
+
+volumes:
+  data:
+  models:
+  vectors:
