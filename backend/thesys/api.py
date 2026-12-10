@@ -25,6 +25,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from .audit import CLASSES, citation_preview, metrics, split_thesis
 from .chat_answers import answer_chat, record_chat
 from .chat_sources import clean_chat_archives
+from .confidence import estimate_confidence
 from .crossref import CrossrefUnavailable, lookup as lookup_crossref
 from .db import CHAT_RETENTION, create_chat_session, db, dump, identifier, initialize, original
 from .llm import PROMPT_VERSION, digest, inference_identity, model
@@ -140,6 +141,10 @@ class AuditableText(BaseModel):
         return text
 
 
+class ChatSourceText(AuditableText):
+    text: str = Field(min_length=1, max_length=3000)
+
+
 class Metadata(BaseModel):
     title: TRIMMED = Field(min_length=1, max_length=350)
     authors: str = Field(default="", max_length=350)
@@ -165,8 +170,9 @@ class Scope(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    question: TRIMMED = Field(min_length=1, max_length=2000)
+    question: TRIMMED = Field(min_length=1, max_length=3000)
     language: str = Field(default="português", min_length=2, max_length=40)
+    mode: Literal["question", "analysis"] = "question"
 
 
 class StyleRequest(BaseModel):
@@ -649,6 +655,11 @@ def report(conn, run):
     for row in conn.execute("SELECT payload,review FROM results WHERE audit=? ORDER BY part,claim_id", (run["id"],)):
         result = json.loads(row["payload"])
         result["review"] = json.loads(row["review"]) if row["review"] else None
+        if "confidence" not in result:
+            result["confidence"] = estimate_confidence(
+                result["verdict"], result["evidence"], cited=bool(result.get("citation")),
+                pending=bool(result.get("missing_information") or result.get("numbers_to_review")),
+            )
         results.append(result)
     progress = conn.execute("""SELECT count(*) pages_in_scope,
                                 count(CASE WHEN pending=0 THEN 1 END) pages_processed
@@ -669,10 +680,13 @@ def report(conn, run):
                               count(CASE WHEN status IN ('pending','unknown') THEN 1 END) unconfirmed_calls
                               FROM usage WHERE project=? AND run=?""",
                               (run["project"], run["id"])).fetchone())
+    literal = conn.execute("""SELECT json_extract(payload,'$.literal_overlap') FROM audit_parts WHERE audit=?
+                              AND json_type(payload,'$.literal_overlap') IS NOT NULL ORDER BY part""", (run["id"],)).fetchall()
     return {**summary(run), "metrics": metrics(results), "pending_review": sum(
         r["needs_review"] and not r["review"] for r in results
     ), "pages_processed": pages_processed, "pages_in_scope": pages_in_scope,
-        "results": results, "usage": usage,
+        "results": results, "usage": usage, "literal_check": {
+            "checked_parts": len(literal), "matches": [json.loads(row[0]) for row in literal if row[0]]},
         "reviewed_metrics": metrics([{"verdict": r["review"]["verdict"]} for r in results if r["review"]])}
 
 
@@ -722,9 +736,12 @@ def export(audit: str, format: Literal["csv", "json"], user: User):
     out = io.StringIO()
     writer = csv.writer(out)
     fields = ("claim", "citation", "verdict", "rationale", "location", "evidence", "recommendation", "review")
-    writer.writerow(fields)
+    writer.writerow((*fields, "confidence_score", "confidence_level", "confidence_factors"))
     for row in data["results"]:
         values = [value if isinstance(value := row[key], str) else dump(value) for key in fields]
+        confidence = row["confidence"]
+        values.extend([str(confidence["score"]) if confidence["score"] is not None else "",
+                       confidence["level"], " | ".join(confidence["factors"])])
         writer.writerow(["'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value for value in values])
     return Response(out.getvalue(), media_type="text/csv", headers=headers)
 
@@ -818,7 +835,7 @@ async def attach_chat_files(project: str, user: User, request: Request, expected
 
 
 @app.post("/projects/{project}/chat/sources/text", status_code=202)
-def attach_chat_text(project: str, user: User, request: AuditableText, expected: ChatSessionHeader = None):
+def attach_chat_text(project: str, user: User, request: ChatSourceText, expected: ChatSessionHeader = None):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         project_for(conn, project, user)
@@ -840,7 +857,9 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
                                     (session, idempotency_key)).fetchone()
             if previous:
                 saved = json.loads(previous["payload"])
-                if (saved["question"], saved["language"]) != (request.question, request.language):
+                if (saved["question"], saved["language"], saved.get("mode", "question")) != (
+                    request.question, request.language, request.mode
+                ):
                     raise HTTPException(409, "Esta solicitação já foi usada com outra pergunta.")
                 return JSONResponse({"job": previous["id"]}, status_code=202)
         if conn.execute("SELECT 1 FROM documents WHERE chat_session=? AND status IN ('queued','running') LIMIT 1",
@@ -852,13 +871,14 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
         )]
         if asynchronous:
             job = identifier()
-            payload = {"question": request.question, "language": request.language, "documents": docs}
+            payload = {"question": request.question, "language": request.language, "documents": docs, "mode": request.mode}
             conn.execute("INSERT INTO chat_jobs(id,project,session,request_key,payload) VALUES (?,?,?,?,?)",
                          (job, project, session, idempotency_key or job, dump(payload)))
             return JSONResponse({"job": job}, status_code=202)
 
     def answer():
-        result = answer_chat(project, session, request.question, request.language, docs, bool(owned["consent"]), identifier())
+        result = answer_chat(project, session, request.question, request.language, docs, bool(owned["consent"]),
+                             identifier(), mode=request.mode)
         with db() as conn:
             record_chat(conn, project, session, request.question, result)
         return result

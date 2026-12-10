@@ -64,6 +64,10 @@ Em **Ferramentas → Análise de estilo**, cole um trecho ou selecione páginas 
 
 Abra **Fontes** ao lado do campo de mensagem para importar PDF, DOCX ou texto colado. Uma colagem longa na caixa de pergunta é encaminhada para esse painel. Depois da indexação, o chat pesquisa as fontes da conversa e os artigos da biblioteca do projeto. O envio confirma a entrada na fila, e a interface consulta o resultado enquanto o worker prepara a resposta. As respostas geradas usam citações literais verificáveis. Quando a busca não sustenta a pergunta, o chat indica evidência insuficiente.
 
+Cada mensagem e cada fonte colada aceita até 3.000 caracteres. O campo de mensagem é limpo ao enviar e o painel **Fontes** fecha após uma importação aceita. Use **Analisar afirmação** para ver a classificação, a justificativa e a confiança estimada em uma escala heurística de 0 a 100. A aba **Tutorial** descreve o fluxo de uso e os critérios de cada ferramenta.
+
+No chat de análise e nas auditorias, **Risco de plágio** sinaliza coincidências de 15 palavras consecutivas com artigos indexados no projeto e abre a página da evidência. Coincidências entre aspas recebem uma indicação própria. A atribuição e o contexto exigem conferência do pesquisador.
+
 **Novo chat** arquiva a conversa atual. Abra **Conversas anteriores** para consultar as mensagens e as fontes enquanto estiverem disponíveis. Após 30 dias do arquivamento, o servidor expurga mensagens, anexos, cache e vetores da conversa no armazenamento ativo. A exclusão de vetores é repetida quando o Qdrant volta a responder. Aplique o mesmo prazo a cópias de conversas mantidas em backups externos.
 
 ### Controlar o custo do modelo

@@ -113,6 +113,20 @@ def test_sources_and_history_stay_in_their_session_and_expire(tmp_path, monkeypa
         assert all(not db.original(project, row["id"], row["format"]).exists() for row in sources)
 
 
+def test_chat_limits_messages_and_pasted_sources(tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch)
+    with TestClient(api.app, headers=AUTH) as client:
+        project = client.post("/projects", json={"name": "Pesquisa"}).json()["id"]
+        path = f"/projects/{project}/chat"
+        source = {"name": "Trecho", "text": "í" * 3000}
+        assert client.post(path, json={"question": "á" * 3001}).status_code == 422
+        assert client.post(path, json={"question": "á" * 3000}).is_success
+        assert client.post(path + "/sources/text", json={**source, "text": source["text"] + "x"}).status_code == 422
+        assert client.post(path + "/sources/text", json=source).status_code == 202
+        assert worker.process_once()
+        assert client.get(path).json()[0]["question"] == "á" * 3000
+
+
 def test_legacy_chat_history_migrates_once_and_expires_while_idle(tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch)
     monkeypatch.setattr(api, "CHAT_PURGE_INTERVAL", 0.05)

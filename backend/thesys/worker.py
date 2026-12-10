@@ -12,6 +12,7 @@ from .chat_answers import process_chat_job
 from .chat_sources import docx_sections
 from .db import DATA, chat_source_lock, db, dump, identifier, initialize, original
 from .llm import PROMPT_VERSION, Paused, digest, inference_identity, model
+from .literal_overlap import document_matches
 from .retrieval import chunks, clear_vectors, index_vectors
 from .structure import enrich
 
@@ -118,10 +119,21 @@ def audit(run):
                 return
             saved = {row[0] for row in conn.execute("SELECT claim_id FROM results WHERE audit=? AND part=?",
                                                      (run_id, index))}
+        part = json.loads(entry["payload"])
+        if "literal_overlap" not in part and not part["review"]:
+            match = document_matches(run["project"], part["text"], [doc["id"] for doc in run["corpus"]])
+            if match:
+                match["location"] = {"document": run["document"], "page": part["page"],
+                                     "start": part["start"] + match["start"], "end": part["start"] + match["end"]}
+            part["literal_overlap"] = match
+            with db() as conn:
+                conn.execute("""UPDATE audit_parts SET payload=? WHERE audit=? AND part=?
+                                AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
+                             (dump(part), run_id, index, run_id))
         if entry["drafts"] is not None:
             drafts = json.loads(entry["drafts"])
         else:
-            drafts = draft_claims(run, json.loads(entry["payload"]))
+            drafts = draft_claims(run, part)
             with db() as conn:
                 conn.execute("""UPDATE audit_parts SET drafts=? WHERE audit=? AND part=?
                                 AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",

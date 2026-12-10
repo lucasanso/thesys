@@ -2,7 +2,7 @@ import {useState, type FormEvent} from 'react'
 import {FileText, Upload} from 'lucide-react'
 import {chatSessionHeader, request, type Document, type Source} from './client'
 
-export const chatSourceMaxLength = 300_000
+export const chatTextLimit = 3000
 
 export function ChatSourceList({sources, open}: {sources: Document[]; open: (source: Source) => void}) {
   const labels: Record<string, string> = {queued: 'Na fila', running: 'Indexando', ready: 'Disponível', failed: 'Falhou', paused: 'Pausada'}
@@ -20,7 +20,7 @@ type ImportResult = {name: string; error?: string; duplicate?: boolean}
 
 export function ChatSources({path, token, session, sources, text, setText, disabled, busy, setBusy, changed, open}: {
   path: string; token: string; session: string; sources: Document[]; text: string; setText: (text: string) => void;
-  disabled: boolean; busy: boolean; setBusy: (busy: boolean) => void; changed: () => Promise<void>; open: (source: Source) => void;
+  disabled: boolean; busy: boolean; setBusy: (busy: boolean) => void; changed: (close: boolean) => Promise<void>; open: (source: Source) => void;
 }) {
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
@@ -41,9 +41,10 @@ export function ChatSources({path, token, session, sources, text, setText, disab
       const duplicates = files.filter((file) => file.duplicate).length
       const errors = files.filter((file) => file.error).map((file) => `${file.name} · ${file.error}`)
       setFeedback([`${accepted} na fila · ${duplicates} já cadastrados`, ...errors].join('\n'))
-      if (mode === 'text') setText('')
-      else form.reset()
-      await changed()
+      const complete = errors.length === 0 && accepted + duplicates > 0
+      if (complete && mode === 'text') setText('')
+      if (complete && mode === 'files') form.reset()
+      await changed(complete)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Não foi possível importar a fonte.')
     } finally {
@@ -58,8 +59,15 @@ export function ChatSources({path, token, session, sources, text, setText, disab
       <button className="secondary" disabled={disabled || busy}><Upload size={15}/> Importar arquivos</button>
     </form>
     <form className="chat-source-import" onSubmit={(event) => void submit(event, 'text')}>
-      <label>Texto como fonte<textarea value={text} onChange={(event) => setText(event.target.value)}
-        maxLength={chatSourceMaxLength} rows={2} placeholder="Cole um trecho para usar como fonte" disabled={disabled || busy}/></label>
+      <label>Texto como fonte<textarea value={text} onChange={(event) => { setText(event.target.value); setError('') }}
+        maxLength={chatTextLimit} rows={2} placeholder="Cole um trecho para usar como fonte" disabled={disabled || busy}
+        onPaste={(event) => {
+          const {selectionEnd, selectionStart} = event.currentTarget
+          const pasted = event.clipboardData.getData('text/plain')
+          if (text.length - (selectionEnd - selectionStart) + pasted.length <= chatTextLimit) return
+          event.preventDefault()
+          setError('O texto como fonte ultrapassa 3.000 caracteres. Divida o trecho antes de adicionar.')
+        }}/></label>
       <button className="secondary" disabled={disabled || busy || !text.trim()}>Adicionar texto</button>
     </form>
     {error && <p className="notice error" role="alert">{error}</p>}

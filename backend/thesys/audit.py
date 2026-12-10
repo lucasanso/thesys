@@ -3,6 +3,7 @@ import unicodedata
 
 from pydantic import BaseModel, ValidationError
 
+from .confidence import estimate_confidence
 from .db import db, dump
 from .llm import BOOLEAN, STRING, Paused, array, cached_response, call, digest, object_schema, save_response
 from .retrieval import REFERENCES, retrieve, tokenize
@@ -252,7 +253,7 @@ def indeterminate(claim, reason):
     return {**claim, "verdict": "indeterminada", "issue_types": [], "rationale": reason, "evidence": [],
             "recommendation": "Confira a referência e acrescente o artigo ou providencie uma extração revisada.",
             "needs_review": True, "missing_information": [reason], "severity": "revisão",
-            "assessment": "pendente", "complementary": []}
+            "assessment": "pendente", "complementary": [], "confidence": estimate_confidence("indeterminada", [])}
 
 
 def draft_claims(run, part):
@@ -378,7 +379,11 @@ def audit_claim(run, claim):
     claim_numbers = {v.strip() for v in NUMBERS.findall(claim["quote"].replace(citation, ""))}
     missing_numbers = sorted(claim_numbers - {v.strip() for v in source_numbers})
     high = result["verdict"] in {"contraditória", "não sustentada"}
+    pending = bool(result["missing_information"]) or (bool(missing_numbers) and not high)
+    confidence = estimate_confidence(result["verdict"], result["evidence"], cited=True,
+                                     repeated=ambiguous and first is not None and first["verdict"] == result["verdict"],
+                                     pending=pending)
     return {**claim, **result, "complementary": list(complementary.values()), "numbers_to_review": missing_numbers,
             "needs_review": result["needs_review"] or high or bool(missing_numbers),
             "severity": "alta" if high else "revisão" if result["verdict"] != "sustentada" or missing_numbers else "baixa",
-            "assessment": "suspeita" if high else "avaliação assistida"}
+            "assessment": "suspeita" if high else "avaliação assistida", "confidence": confidence}

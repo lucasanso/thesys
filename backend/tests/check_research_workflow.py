@@ -52,6 +52,14 @@ def check_login_errors(page):
     page.unroute(route_pattern)
 
 
+def paste(field, text):
+    field.evaluate("""(field, text) => {
+        const data = new DataTransfer()
+        data.setData('text/plain', text)
+        return field.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}))
+    }""", text)
+
+
 def check(url, token, folder, chromium, verify_crossref):
     before, after, article = (folder / name for name in ("tese-v1.pdf", "tese-v2.pdf", "artigo-doi.pdf"))
     make_pdf(before, [INTRODUCTION, RESULT.format(percent=12)])
@@ -100,18 +108,42 @@ def check(url, token, folder, chromium, verify_crossref):
         page.get_by_label("Texto", exact=True).fill(STYLE_SAMPLE)
         page.get_by_role("button", name="Adicionar à biblioteca").click()
         expect(page.get_by_text("Trecho adicionado à fila.", exact=True)).to_be_visible()
+        page.get_by_role("button", name="Tutorial", exact=True).click()
+        expect(page.get_by_role("heading", name="Tutorial", exact=True)).to_be_visible()
+        expect(page.get_by_text("Risco de plágio", exact=True)).to_be_visible()
         page.get_by_role("button", name="Chat", exact=True).click()
         question_field = page.get_by_role("textbox", name="Pergunta", exact=True)
-        long_source = "Trecho de teste para a biblioteca desta conversa. " * 48
-        question_field.evaluate("""(field, text) => {
-            const data = new DataTransfer()
-            data.setData('text/plain', text)
-            field.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}))
-        }""", long_source)
-        expect(page.get_by_role("textbox", name="Texto como fonte", exact=True)).to_have_value(long_source)
+        sources = page.get_by_role("button", name="Fontes", exact=True)
+        source_field = page.get_by_role("textbox", name="Texto como fonte", exact=True)
+        source = ("Trecho de teste para a biblioteca desta conversa. " * 60)[:3000]
+        source = source.ljust(3000, ".")
+        draft = "Texto já escrito na mensagem."
+        question_field.fill(draft)
+        question_field.press("End")
+        paste(question_field, source)
+        expect(source_field).to_have_value(source)
+        expect(question_field).to_have_value(draft)
+        paste(source_field, "a" * 3001)
+        expect(page.get_by_role("alert")).to_contain_text("3.000 caracteres")
+        expect(source_field).to_have_value(source)
+        page.get_by_role("button", name="Adicionar texto", exact=True).click()
+        expect(sources).to_have_attribute("aria-expanded", "false")
+        expect(question_field).to_be_focused()
+        sources.click()
+        expect(source_field).to_have_value("")
+        question_field.clear()
+        paste(question_field, "x" * 3001)
+        expect(page.get_by_text("O limite é de 3.000 caracteres", exact=False)).to_be_visible()
         expect(question_field).to_have_value("")
         question_field.press_sequentially("Qual é a conclusão?")
         expect(question_field).to_have_value("Qual é a conclusão?")
+        send = page.get_by_role("button", name="Enviar", exact=True)
+        expect(send).to_be_enabled(timeout=90_000)
+        question_field.press("Enter")
+        expect(question_field).to_have_value("")
+        expect(question_field).to_be_focused()
+        expect(sources).to_have_attribute("aria-expanded", "false")
+        expect(page.locator(".question")).to_have_text("Qual é a conclusão?")
         if verify_crossref:
             page.get_by_role("button", name="Biblioteca", exact=True).click()
             page.get_by_role("button", name="Arquivos PDF", exact=True).click()
@@ -155,7 +187,7 @@ def check(url, token, folder, chromium, verify_crossref):
             expect(question_field).to_have_value(question)
             question_field.press("Enter")
             expect(page.get_by_role("alert")).to_have_text("O chat recebeu uma resposta incompleta ou em formato inesperado.")
-            assert sent_questions == [{"question": question}]
+            assert sent_questions == [{"question": question, "mode": "question"}]
             expect(question_field).to_have_value(question)
             page.unroute("**/api/projects/*/chat", incomplete_answer)
 

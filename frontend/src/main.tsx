@@ -6,14 +6,15 @@ import {
 } from 'lucide-react'
 import {
   ask, chatSessionHeader, classes, json, request, type ArchiveDetails, type ArchivedConversation, type AuditPreview,
-  type Conversation, type Document, type Finding, type Project, type Report,
+  type ChatMode, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
   type Run, type Source, type Verdict,
 } from './client'
 import './style.css'
 import { StyleAnalysis } from './StyleAnalysis'
 import { RevisionComparison } from './RevisionComparison'
 import { DoiCheck } from './DoiCheck'
-import { ChatSourceList, ChatSources, chatSourceMaxLength } from './ChatSources'
+import { ChatSourceList, ChatSources, chatTextLimit } from './ChatSources'
+import { Tutorial } from './Tutorial'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -25,12 +26,14 @@ const primaryTabs = [
   {key: 'library', label: 'Biblioteca', icon: LibraryBig},
   {key: 'audit', label: 'Auditorias', icon: ScanText},
   {key: 'chat', label: 'Chat', icon: MessageSquare},
+  {key: 'tutorial', label: 'Tutorial', icon: BookOpen},
 ] as const
 const toolTabs = [
   {key: 'revisions', label: 'Comparar versões', icon: GitCompareArrows},
   {key: 'style', label: 'Análise de estilo', icon: Activity},
 ] as const
 type Tab = typeof primaryTabs[number]['key'] | typeof toolTabs[number]['key'] | 'settings'
+type ThesisLocation = Pick<Finding, 'quote' | 'location'>
 
 function Mark() { return <div className="mark"><BookOpen size={22} strokeWidth={1.8}/></div> }
 function percent(value: number | null | undefined) {
@@ -42,6 +45,28 @@ function status(value: string) {
 function SourceLink({source, open}: {source: Source; open: (source: Source) => void}) {
   return <button className="source" onClick={() => open(source)}><FileText size={15}/>
     <span>{source.name} · {source.format && source.format !== 'pdf' ? 'trecho' : 'p.'} {source.page}</span><ArrowUpRight size={14}/></button>
+}
+function ConfidenceNote({confidence}: {confidence: Confidence}) {
+  return <div className="analysis-confidence">
+    <strong>Confiança estimada</strong>
+    <span>{confidence.score === null ? 'Não estimável' : `${confidence.score}/100 · ${confidence.level} · índice heurístico`}</span>
+    <ul>{confidence.factors.map((factor) => <li key={factor}>{factor}</li>)}</ul>
+  </div>
+}
+
+function LiteralRisk({overlap, open, showThesis}: {
+  overlap: LiteralOverlap; open: (source: Source) => void; showThesis?: (finding: ThesisLocation) => void
+}) {
+  const location = overlap.location
+  return <div className="literal-risk">
+    <strong>{overlap.quoted ? 'Coincidência literal entre aspas' : 'Risco de plágio'}</strong>
+    <p>{overlap.words} palavras consecutivas coincidem com um artigo da biblioteca. Confira a atribuição no original.</p>
+    <blockquote>{overlap.source.quote}</blockquote>
+    <SourceLink source={overlap.source} open={open}/>
+    {location && showThesis && <button className="text-button" onClick={() => showThesis({location, quote: overlap.excerpt})}>
+      Trecho da tese · p. {location.page} <ArrowUpRight size={14}/>
+    </button>}
+  </div>
 }
 function Panel({children, title, description, action}: {children: ReactNode; title: string; description?: string; action?: ReactNode}) {
   return <section className="panel"><div className="panel-head"><div><h2>{title}</h2>{description && <p>{description}</p>}</div>{action}</div>{children}</section>
@@ -156,7 +181,7 @@ function App() {
     setReport(undefined)
   }
 
-  async function showThesis(finding: Finding) {
+  async function showThesis(finding: ThesisLocation) {
     const doc = documents.find((item) => item.id === finding.location.document)
     if (doc?.format === 'pdf') {
       setSource({name: doc.name, document: doc.id, page: finding.location.page, quote: finding.quote})
@@ -226,7 +251,8 @@ function App() {
         {newProject && <Panel title="Novo projeto" action={<button className="icon" onClick={() => setNewProject(false)} aria-label="Fechar"><X size={18}/></button>}>
           <form className="inline-form" onSubmit={makeProject}><label>Nome do projeto<input name="name" maxLength={100} required autoFocus/></label><button className="primary">Criar projeto</button></form>
         </Panel>}
-        {!project ? <section className="empty large"><Mark/><h1>Seu espaço de pesquisa</h1><p>Crie um projeto para organizar suas fontes e auditar a tese.</p><button className="primary" onClick={() => setNewProject(true)}><Plus size={17}/> Criar projeto</button></section>
+        {tab === 'tutorial' ? <Tutorial/>
+        : !project ? <section className="empty large"><Mark/><h1>Seu espaço de pesquisa</h1><p>Crie um projeto para organizar suas fontes e auditar a tese.</p><button className="primary" onClick={() => setNewProject(true)}><Plus size={17}/> Criar projeto</button></section>
         : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={navigate} openRun={openRun}
           startAudit={() => { closeRun(); navigate('audit') }}/>
         : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}
@@ -418,7 +444,7 @@ function auditPayload(form: HTMLFormElement) {
 function Audits({project, documents, runs, report, runId, token, choose, back, refresh, refreshReport, open, showThesis, fail, consentSettings}: {
   project: Project; documents: Document[]; runs: Run[]; report?: Report; runId: string; token: string
   choose: (id: string) => void; back: () => void; refresh: () => Promise<void>; refreshReport: () => Promise<void>
-  open: (source: Source) => void; showThesis: (finding: Finding) => void; fail: Fail; consentSettings: () => void
+  open: (source: Source) => void; showThesis: (finding: ThesisLocation) => void; fail: Fail; consentSettings: () => void
 }) {
   const [filter, setFilter] = useState<Verdict | ''>('')
   const [pendingOnly, setPendingOnly] = useState(false)
@@ -466,6 +492,11 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
         </div>
       </div>
     </Panel>
+    {!!report.literal_check?.checked_parts && <Panel title="Coincidências literais">
+      {report.literal_check.matches.length ? <div className="findings">{report.literal_check.matches.map((overlap) =>
+        <LiteralRisk key={`${overlap.location?.page}-${overlap.location?.start}`} overlap={overlap} open={open} showThesis={showThesis}/>)}</div>
+        : <p className="notice">Nenhuma coincidência de 15 palavras encontrada nos artigos indexados que foram examinados.</p>}
+    </Panel>}
     <Panel title="Afirmações" action={<select aria-label="Filtrar por classe" value={filter} onChange={(e) => setFilter(e.target.value as Verdict | '')}>
       <option value="">Todas as classes</option>{classes.map((value) => <option key={value}>{value}</option>)}</select>}>
       <div className="distribution">{classes.map((value) => <button className={filter === value ? 'selected' : ''} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
@@ -474,7 +505,8 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
       {!visibleFindings.length && <div className="empty"><h3>Nenhuma afirmação neste filtro</h3></div>}
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id}>
         <div className="finding-head"><span className="verdict">{row.verdict}</span><small>{row.assessment} · gravidade {row.severity}</small></div>
-        <h3>{row.claim}</h3><p>{row.rationale}</p>
+        <h3>{row.claim}</h3><p><strong>Justificativa</strong> {row.rationale}</p>
+        {row.confidence && <ConfidenceNote confidence={row.confidence}/>}
         <button className="text-button" onClick={() => showThesis(row)}>Trecho da tese · p. {row.location.page}<ArrowUpRight size={14}/></button>
         {row.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/></div>)}
         {row.review?.evidence && <div className="citation">
@@ -594,7 +626,11 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
 function ChatTurns({items, open}: {items: Conversation[]; open: (source: Source) => void}) {
   return items.map((item, i) => <div className="turn" key={i}>
     <div className="question">{item.question}</div>
-    <div className="answer"><p>{item.response.text}</p>
+    <div className="answer">
+      {item.response.analysis && <span className="verdict">{item.response.analysis.verdict}</span>}
+      <p>{item.response.analysis && <><strong>Justificativa</strong>{' '}</>}{item.response.text}</p>
+      {item.response.analysis && <ConfidenceNote confidence={item.response.analysis.confidence}/>}
+      {item.response.analysis?.literal_overlap && <LiteralRisk overlap={item.response.analysis.literal_overlap} open={open}/>}
       {item.response.evidence.map((evidence, j) => <div className="citation" key={j}>
         <blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/>
       </div>)}
@@ -654,12 +690,11 @@ function ChatArchive({path, token, open}: {path: string; token: string; open: (s
   </div>
 }
 
-const chatQuestionLimit = 2000
-
 function Chat({project, token, fail, open}: {project: Project; token: string; fail: Fail; open: (source: Source) => void}) {
   const [items, setItems] = useState<Conversation[]>([])
   const [session, setSession] = useState('')
   const [view, setView] = useState<'current' | 'archive'>('current')
+  const [mode, setMode] = useState<ChatMode>('question')
   const [question, setQuestion] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [loadingHistory, setLoadingHistory] = useState(true)
@@ -671,6 +706,7 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
   const [importing, setImporting] = useState(false)
   const [pasteNotice, setPasteNotice] = useState('')
   const transcript = useRef<HTMLDivElement>(null)
+  const composerInput = useRef<HTMLTextAreaElement>(null)
   const followLatest = useRef(true)
   const answerRequest = useRef<AbortController>(null)
   const busy = Boolean(pendingQuestion)
@@ -727,13 +763,17 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
     answerRequest.current = controller
     followLatest.current = true
     setPendingQuestion(sent)
+    setQuestion('')
+    setShowSources(false)
+    setPasteNotice('')
     setSendError('')
+    composerInput.current?.focus()
     try {
-      const response = await ask(path, token, sent, session, controller.signal)
+      const response = await ask(path, token, sent, session, mode, controller.signal)
       setItems((old) => [...old, {question: sent, response}])
-      setQuestion((latest) => latest === draft ? '' : latest)
     } catch (reason) {
       if (controller.signal.aborted) return
+      setQuestion((latest) => latest || draft)
       setSendError(reason instanceof Error ? reason.message : 'O chat não conseguiu enviar a pergunta.')
       const current = await readConversation().catch(() => undefined)
       if (current && current.session !== session) {
@@ -773,24 +813,36 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
     <footer className="chat-footer">
       {showSources && <ChatSources key={session} path={path} token={token} session={session} sources={sources}
         text={sourceText} setText={setSourceText} disabled={!session || archiving} busy={importing} setBusy={setImporting}
-        changed={async () => { setSources(await readSources()); setPasteNotice('') }} open={open}/>}
+        changed={async (close) => {
+          if (close) {
+            setShowSources(false)
+            setPasteNotice('')
+            composerInput.current?.focus()
+          }
+          setSources(await readSources())
+        }} open={open}/>}
       <form className="composer" onSubmit={submit}>
+        <div className="composer-modes" role="group" aria-label="Modo da mensagem">
+          <button type="button" aria-pressed={mode === 'question'} onClick={() => setMode('question')}>Perguntar</button>
+          <button type="button" aria-pressed={mode === 'analysis'} onClick={() => setMode('analysis')}>Analisar afirmação</button>
+        </div>
         {sendError && <p className="notice error" role="alert">{sendError}</p>}
         {pasteNotice && <p className="notice" role="status">{pasteNotice}</p>}
         {pendingSources && <p className="chat-status" role="status">Aguardando a indexação das fontes.</p>}
         <div className="composer-box">
           <button className="secondary composer-sources" type="button" onClick={() => setShowSources(!showSources)}
             aria-expanded={showSources} aria-controls="chat-sources"><Paperclip size={16}/> Fontes</button>
-          <textarea aria-label="Pergunta" enterKeyHint="send" value={question}
-            onChange={(event) => setQuestion(event.target.value)} maxLength={chatQuestionLimit} placeholder="Escreva uma pergunta…" rows={2}
+          <textarea ref={composerInput} aria-label="Pergunta" enterKeyHint="send" value={question}
+            onChange={(event) => { setQuestion(event.target.value); setPasteNotice('') }} maxLength={chatTextLimit}
+            placeholder={mode === 'analysis' ? 'Escreva a afirmação que deseja verificar…' : 'Escreva uma pergunta…'} rows={2}
             onPaste={(event) => {
               const pasted = event.clipboardData.getData('text/plain')
               const {selectionStart, selectionEnd} = event.currentTarget
-              if (pasted.length < chatQuestionLimit && question.length - (selectionEnd - selectionStart) + pasted.length <= chatQuestionLimit) return
+              if (question.length - (selectionEnd - selectionStart) + pasted.length <= chatTextLimit) return
               event.preventDefault()
               const next = sourceText ? `${sourceText}\n\n${pasted}` : pasted
-              if (next.length > chatSourceMaxLength) {
-                setPasteNotice('O texto excede 300 mil caracteres. Divida-o antes de adicionar como fonte.')
+              if (next.length > chatTextLimit) {
+                setPasteNotice('O limite é de 3.000 caracteres por mensagem ou fonte colada. Divida o trecho antes de enviar.')
                 return
               }
               setSourceText(next)
@@ -804,7 +856,8 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
             }}/>
           <button className="primary composer-send" aria-label="Enviar" title="Enviar" disabled={!canSend}><Send size={18}/></button>
         </div>
-        <small className="composer-hint">Enter para enviar · Shift+Enter para nova linha</small>
+        <small className="composer-hint"><span>Enter para enviar · Shift+Enter para nova linha</span>
+          <span>{question.length.toLocaleString('pt-BR')}/{chatTextLimit.toLocaleString('pt-BR')}</span></small>
       </form>
     </footer>
     </>}

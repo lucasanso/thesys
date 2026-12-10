@@ -72,9 +72,12 @@ def assert_exports(folder, expected_model):
             assert page_text[evidence["page"]][evidence["start"]:evidence["end"]] == evidence["quote"]
         if verdict == "indeterminada":
             assert not item["evidence"] and item["needs_review"]
+            assert item["confidence"]["score"] is None and not row["confidence_score"]
         else:
             number = "12%" if verdict == "sustentada" else "7%"
             assert any(number in evidence["quote"] and evidence["page"] == 2 for evidence in item["evidence"])
+            assert 0 < item["confidence"]["score"] <= 100
+            assert int(row["confidence_score"]) == item["confidence"]["score"]
     assert report["metrics"]["iff"] == 50
     assert abs(report["metrics"]["coverage"] - 200 / 3) < 0.01
     print(json.dumps({key: report[key] for key in ("model", "status", "metrics", "usage")}, ensure_ascii=False))
@@ -123,6 +126,7 @@ def check(url, token, model, folder, chromium):
             transfer.value.save_as(folder / f"auditoria.{format}")
         assert terminal.text_content() == "Concluída", page.locator("main").inner_text()
         assert_exports(folder, model)
+        expect(page.get_by_text("Confiança estimada", exact=True)).to_have_count(3)
         page.get_by_role("button", name=article.name + " · p. 2", exact=True).first.click()
         viewer = page.get_by_role("dialog", name="Visualizador de evidência")
         expect(viewer.get_by_label("Página 2 do PDF")).to_be_visible()

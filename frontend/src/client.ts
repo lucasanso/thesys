@@ -2,6 +2,9 @@ export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustent
 export type Verdict = typeof classes[number]
 export type Project = {id: string; name: string; consent: number}
 export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string; format?: 'pdf' | 'txt' | 'docx'}
+export type Confidence = {score: number | null; level: string; factors: string[]; method: string}
+export type LiteralOverlap = {excerpt: string; words: number; start: number; end: number; quoted: boolean; source: Source;
+  location?: {document: string; page: number; start: number; end: number}}
 export type Document = {
   id: string; name: string; kind: 'article' | 'thesis' | 'chat'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
   metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[] }
@@ -21,14 +24,18 @@ export type Finding = {
   claim_id: string; claim: string; quote: string; verdict: Verdict; rationale: string; location: {page: number; document: string}
   issue_types: string[]; recommendation: string; evidence: Source[]; citation: string; complementary: Source[]
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]
+  confidence?: Confidence
   review?: {verdict: Verdict; note: string; evidence?: Source | null}; missing_information: string[]
 }
 export type Report = Run & {
   metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
   usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}
+  literal_check?: {checked_parts: number; matches: LiteralOverlap[]}
 }
-export type Answer = {text: string; evidence: Source[]}
+export type ChatMode = 'question' | 'analysis'
+export type Answer = {text: string; evidence: Source[];
+  analysis?: {verdict: Verdict; confidence: Confidence; literal_overlap?: LiteralOverlap | null}}
 export type Conversation = {question: string; response: Answer}
 export type ArchivedConversation = {id: string; title: string | null; archived_at: string; expires_at: string}
 export type ArchiveDetails = ArchivedConversation & {messages: Conversation[]; sources: Document[]}
@@ -115,11 +122,11 @@ async function waitForChat(path: string, token: string, job: string, signal?: Ab
   throw new Error('A pergunta continua na fila ou em processamento. Consulte o histórico em instantes.')
 }
 
-export async function ask(path: string, token: string, question: string, session: string, signal?: AbortSignal) {
+export async function ask(path: string, token: string, question: string, session: string, mode: ChatMode, signal?: AbortSignal) {
   const requestKey = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16)).join('-')
   const headers = new Headers({Accept: 'application/json', Prefer: 'respond-async', 'Idempotency-Key': requestKey})
   if (session) headers.set(chatSessionHeader, session)
-  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question}), signal})
+  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question, mode}), signal})
   const response = await submit().catch((error) => {
     if (!transientFailure(error) || signal?.aborted) throw error
     return submit()
@@ -147,5 +154,5 @@ export async function ask(path: string, token: string, question: string, session
     !('evidence' in data) || !Array.isArray(data.evidence)) {
     throw new Error('O chat recebeu uma resposta incompleta ou em formato inesperado.')
   }
-  return {text: data.text, evidence: data.evidence as Source[]}
+  return data as Answer
 }
