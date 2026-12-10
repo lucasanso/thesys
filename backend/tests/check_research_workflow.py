@@ -29,6 +29,29 @@ def upload(page, kind, paths, expected_pdf_buttons):
     expect(page.get_by_role("button", name="Abrir PDF", exact=False)).to_have_count(expected_pdf_buttons, timeout=90_000)
 
 
+def check_login_errors(page):
+    route_pattern = "**/api/projects"
+    token_field = page.get_by_label("Token de acesso")
+    enter = page.get_by_role("button", name="Entrar", exact=True)
+    alert = page.get_by_role("alert")
+
+    token_field.fill("token-de-teste-invalido-sem-cadastro")
+    enter.click()
+    expect(alert).to_have_text("Token de acesso inválido.")
+
+    for status, message in ((401, "reabra a prévia"), (502, "HTTP 502"), (200, "devolveu uma página")):
+        page.route(route_pattern, lambda route: route.fulfill(status=status, content_type="text/html",
+                                                              body="<title>Resposta do proxy</title>"))
+        enter.click()
+        expect(alert).to_contain_text(message)
+        page.unroute(route_pattern)
+
+    page.route(route_pattern, lambda route: route.abort("internetdisconnected"))
+    enter.click()
+    expect(alert).to_contain_text("Não foi possível conectar ao Thesys.")
+    page.unroute(route_pattern)
+
+
 def check(url, token, folder, chromium, verify_crossref):
     before, after, article = (folder / name for name in ("tese-v1.pdf", "tese-v2.pdf", "artigo-doi.pdf"))
     make_pdf(before, [INTRODUCTION, RESULT.format(percent=12)])
@@ -40,6 +63,7 @@ def check(url, token, folder, chromium, verify_crossref):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(url)
+        check_login_errors(page)
         page.get_by_label("Token de acesso").fill(token)
         page.get_by_role("button", name="Entrar", exact=True).click()
         page.get_by_role("button", name="Novo projeto", exact=True).click()
@@ -116,7 +140,7 @@ def check(url, token, folder, chromium, verify_crossref):
         page.screenshot(path=str(folder / "auditoria-movel.png"))
         assert not errors, errors
         browser.close()
-    print("Biblioteca, comparação, PDF.js, exportação, estilo, prévia por teclado e layout móvel validados.")
+    print("Login, biblioteca, comparação, PDF.js, exportação, estilo, prévia por teclado e layout móvel validados.")
     if verify_crossref:
         print("Consulta ao Crossref e recuperação local de evidência no chat validadas.")
 

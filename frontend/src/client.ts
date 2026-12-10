@@ -35,23 +35,51 @@ export function credentials(token: string) {
   return {Authorization: 'Bearer ' + token}
 }
 
+function apiDetail(data: unknown) {
+  if (!data || typeof data !== 'object' || !('detail' in data) || ('title' in data && 'type' in data)) return ''
+  if (typeof data.detail === 'string') return data.detail.trim()
+  if (!Array.isArray(data.detail)) return ''
+  return data.detail.flatMap((item: unknown) => {
+    if (!item || typeof item !== 'object' || !('msg' in item) || typeof item.msg !== 'string') return []
+    return [item.msg.replace(/^Value error, /, '')]
+  }).join(' ')
+}
+
+function httpError(status: number) {
+  if (status === 401 || status === 403) {
+    return `O servidor bloqueou o acesso (HTTP ${status}). Se estiver no Codex, reabra a prévia e tente novamente.`
+  }
+  if (status >= 500) return `O serviço do Thesys retornou um erro (HTTP ${status}). Tente novamente em instantes.`
+  return `Não foi possível concluir a operação (HTTP ${status}).`
+}
+
 export async function request(path: string, token: string, init?: RequestInit) {
   const headers = new Headers(init?.headers)
   headers.set('Authorization', credentials(token).Authorization)
   if (typeof init?.body === 'string') headers.set('Content-Type', 'application/json')
-  const response = await fetch('/api' + path, {...init, headers})
+  let response: Response
+  try {
+    response = await fetch('/api' + path, {...init, headers})
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error
+    throw new Error('Não foi possível conectar ao Thesys. Verifique sua conexão e tente novamente.', {cause: error})
+  }
   if (!response.ok) {
-    const data = await response.json().catch(() => ({}))
-    const validation = Array.isArray(data.detail) ? data.detail
-      .map((item: {msg?: string}) => item.msg?.replace(/^Value error, /, '')).filter(Boolean).join(' ') : ''
-    throw new Error(typeof data.detail === 'string' ? data.detail : validation || 'Não foi possível concluir a operação.')
+    const detail = apiDetail(await response.json().catch(() => null))
+    throw new Error(detail || httpError(response.status))
+  }
+  if (response.headers.get('content-type')?.toLowerCase().startsWith('text/html')) {
+    throw new Error('O servidor devolveu uma página no lugar dos dados do Thesys. Se estiver no Codex, reabra a prévia.')
   }
   return response
 }
 
 export async function json<T>(path: string, token: string, method?: string, body?: object) {
   const response = await request(path, token, {method, body: body && JSON.stringify(body)})
-  return (response.status === 204 ? undefined : await response.json()) as T
+  if (response.status === 204) return undefined as T
+  return response.json().catch((error) => {
+    throw new Error('O Thesys recebeu uma resposta em formato inesperado. Tente novamente.', {cause: error})
+  }) as Promise<T>
 }
 
 export async function ask(path: string, token: string, question: string, language: string) {

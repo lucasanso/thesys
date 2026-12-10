@@ -44,6 +44,17 @@ def test_upload_limits_validation_and_private_http_responses(project):
     assert client.get(path + "/documents").json() == []
 
 
+@pytest.mark.parametrize("configuration", ['{"teste":', '[]'])
+def test_bad_access_configuration_returns_actionable_error(project, monkeypatch, configuration):
+    client, _ = project
+    monkeypatch.setenv("THESYS_USERS", configuration)
+    result = client.get("/projects")
+    assert result.status_code == 503
+    assert "THESYS_USERS" in result.json()["detail"]
+    assert configuration not in result.text
+    assert client.get("/health").is_success
+
+
 def test_resume_keeps_completed_claims_and_can_adopt_first_model_configuration(project, monkeypatch):
     client, path = project
     monkeypatch.delenv("LLM_MODEL", raising=False)

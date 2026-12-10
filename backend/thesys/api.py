@@ -49,7 +49,12 @@ async def private_api(request, call_next):
 
 
 def auth(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
-    tokens = json.loads(os.environ.get("THESYS_USERS", "{}"))
+    try:
+        tokens = json.loads(os.environ.get("THESYS_USERS", "{}"))
+    except json.JSONDecodeError:
+        tokens = None
+    if not isinstance(tokens, dict):
+        raise HTTPException(503, "A configuração de acesso está inválida. Revise THESYS_USERS no servidor.")
     if credentials:
         for user, token in tokens.items():
             if isinstance(token, str) and len(token) >= 24 and not token.startswith("SUBSTITUA_") and hmac.compare_digest(
