@@ -29,6 +29,13 @@ curl -fsS http://127.0.0.1:8080/api/health
 
 Abra `http://127.0.0.1:8080`, entre com o token e crie um projeto.
 
+### Liberar um teste pelo Codespaces
+
+1. Atualize o Codespace para a branch que contém a versão a testar. Gere um token próprio para o pesquisador com `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Adicione uma entrada com o nome dele e o token gerado ao JSON `THESYS_USERS` do `.env`, preservando as outras entradas.
+2. Configure o modelo e o orçamento no `.env` e rode `docker compose up -d --build --wait`. Confira `curl -fsS http://127.0.0.1:8080/api/health`.
+3. No painel **Ports** do Codespace, encaminhe a porta **8080**. Em **Port Visibility**, selecione **Public** e copie o endereço HTTPS dessa porta. [Documentação do GitHub Codespaces](https://docs.github.com/en/codespaces/developing-in-a-codespace/forwarding-ports-in-your-codespace)
+4. Compartilhe a URL e o token de entrada com o pesquisador. Ele abre o endereço no navegador, entra e cria o próprio projeto. O acesso funciona enquanto o Codespace estiver ativo. Ao encerrar o teste, volte a porta para **Private** e remova a entrada do pesquisador do `.env` antes de recriar os serviços.
+
 ## Imagens publicadas no GitHub
 
 O GitHub Actions testa o backend com Qdrant, constrói os contêineres de produção e verifica a comunicação entre frontend, API e worker. Cada atualização validada da `main` publica `ghcr.io/lucasanso/thesys-backend` e `ghcr.io/lucasanso/thesys-web` com a tag `sha-<commit>` e promove a revisão atual para a tag `main`.
@@ -44,7 +51,7 @@ Para usar uma revisão específica nos dois serviços, exporte `THESYS_IMAGE_TAG
 
 ### Importar a biblioteca para o RAG
 
-1. Abra **Biblioteca → Importar PDFs**. Em **Tipo de documento**, selecione **Artigos científicos**, escolha até 100 PDFs por lote e clique em **Importar PDFs**. O limite padrão é 25 MB por arquivo. O projeto aceita um lote por vez e libera a próxima importação quando os PDFs pendentes terminarem, inclusive os que terminarem com falha. Uma cópia idêntica a um PDF do mesmo projeto é identificada pelo conteúdo do arquivo, mesmo com outro nome ou tipo de documento.
+1. Abra **Biblioteca → Importar PDFs**. Em **Tipo de documento**, selecione **Artigos científicos**, escolha até 100 PDFs por lote e clique em **Importar PDFs**. O limite padrão é 25 MB por arquivo. O navegador divide o lote em requisições menores e tenta partes menores quando o intermediário retorna HTTP 413. O projeto aceita um lote por vez e libera a próxima importação quando os PDFs pendentes terminarem, inclusive os que terminarem com falha. Uma cópia idêntica a um PDF do mesmo projeto é identificada pelo conteúdo do arquivo, mesmo com outro nome ou tipo de documento.
 2. Aguarde o estado **Disponível**. Com `QDRANT_URL=http://qdrant:6333`, o worker extrai o texto dos artigos, divide por página e seção, calcula os embeddings localmente e grava os vetores no Qdrant. No primeiro uso, o ambiente baixa os pesos do modelo. A indexação dos artigos funciona sem chave de API de LLM. O processamento em lote usa espaço temporário em disco proporcional ao tamanho dos arquivos.
 3. Confira os metadados extraídos. Ajuste título, autores, ano ou DOI quando necessário para resolver as citações da tese. Se a importação falhar, confira se o PDF é válido e use **Reprocessar**. Páginas digitalizadas ficam marcadas para revisão. Abra o **Chat** e faça uma pergunta sobre um artigo para conferir a página de uma evidência recuperada.
 
@@ -64,9 +71,15 @@ Em **Ferramentas → Análise de estilo**, cole um trecho ou selecione páginas 
 
 Passe o mouse sobre **Fontes** ao lado do campo de mensagem, ou acione o botão por toque ou teclado. PDFs e DOCX ficam disponíveis para toda a conversa. Um texto adicionado pelo painel serve de fonte para a próxima mensagem e sai da lista ao enviar. As citações da resposta continuam consultáveis no histórico. Uma colagem longa na caixa de pergunta é encaminhada para esse painel. Depois da indexação, o chat consulta as fontes disponíveis e os artigos da biblioteca do projeto. Quando a busca não sustenta a pergunta, o chat indica evidência insuficiente.
 
-Cada mensagem e cada fonte colada aceita até 3.000 caracteres. O campo de mensagem é limpo ao enviar e o painel **Fontes** fecha após uma importação aceita. Use **Analisar afirmação** para ver a classificação, a justificativa e a confiança estimada em uma escala heurística de 0 a 100. A aba **Tutorial** descreve o fluxo de uso e os critérios de cada ferramenta.
+Em **Perguntar**, consulte os artigos e abra os links em **Documentos encontrados**. Cada mensagem e cada fonte colada no chat aceita até 3.000 caracteres. O campo de mensagem é limpo ao enviar e **Fontes** fecha após uma importação aceita.
 
-No chat de análise e nas auditorias, **Risco de plágio** sinaliza coincidências de 15 palavras consecutivas com artigos indexados no projeto e abre a página da evidência. Coincidências entre aspas recebem uma indicação própria. A atribuição e o contexto exigem conferência do pesquisador.
+### Comparar material no modo Análise
+
+Na área **Chat**, selecione **Análise** para abrir o formulário de comparação. Selecione o material e pelo menos uma fonte da biblioteca ou importe PDF, DOCX ou texto colado em cada campo. Aguarde a extração e use **Iniciar análise**. Autorize o envio ao modelo no projeto. Se uma página exigir revisão de extração, use uma versão com texto extraível ou cole a transcrição.
+
+Cada trecho do material é comparado com todas as fontes selecionadas, em blocos. O relatório mostra cobertura, uso do modelo, classificação, justificativa, confiança heurística e citações conferíveis. Documentos maiores podem exigir mais chamadas. As análises anteriores ficam disponíveis no mesmo modo para revisão ou exportação em CSV e JSON.
+
+Nas análises e nas auditorias, **Risco de plágio** sinaliza coincidências de 15 palavras consecutivas com artigos indexados no projeto e abre a página da evidência. Coincidências entre aspas recebem uma indicação própria. A atribuição e o contexto exigem conferência do pesquisador.
 
 **Novo chat** arquiva a conversa atual. Abra **Conversas anteriores** para consultar as mensagens e as fontes enquanto estiverem disponíveis. Após 30 dias do arquivamento, o servidor expurga mensagens, anexos, cache e vetores da conversa no armazenamento ativo. A exclusão de vetores é repetida quando o Qdrant volta a responder. Aplique o mesmo prazo a cópias de conversas mantidas em backups externos.
 

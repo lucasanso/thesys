@@ -6,11 +6,12 @@ export type Confidence = {score: number | null; level: string; factors: string[]
 export type LiteralOverlap = {excerpt: string; words: number; start: number; end: number; quoted: boolean; source: Source;
   location?: {document: string; page: number; start: number; end: number}}
 export type Document = {
-  id: string; name: string; kind: 'article' | 'thesis' | 'chat'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
+  id: string; name: string; kind: 'article' | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
   metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[] }
 }
 export type Run = {
-  id: string; status: string; scope: {first: number; last: number; chapter: string; paragraph_first: number; paragraph_last: number}
+  id: string; status: string; scope: {first: number; last: number; chapter: string; paragraph_first: number; paragraph_last: number;
+    mode?: 'analysis'; source_pages?: number; source_batches?: number}
   document: string; next_part: number; total: number; error?: string; created: string; model: string; corpus_size: number
 }
 export type AuditPreview = {
@@ -32,9 +33,11 @@ export type Report = Run & {
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
   usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}
   literal_check?: {checked_parts: number; matches: LiteralOverlap[]}
+  comparison?: {verdict: Verdict; confidence: Confidence}
+  sources?: {id: string; name: string; pages: number}[]
 }
-export type ChatMode = 'question' | 'analysis'
 export type Answer = {text: string; evidence: Source[];
+  documents?: Source[];
   analysis?: {verdict: Verdict; confidence: Confidence; literal_overlap?: LiteralOverlap | null}}
 export type Conversation = {question: string; response: Answer}
 export type ArchivedConversation = {id: string; title: string | null; archived_at: string; expires_at: string}
@@ -101,6 +104,71 @@ function transientFailure(error: unknown) {
     (error instanceof Error && error.cause instanceof TypeError)
 }
 
+export type UploadResult = {id?: string; name: string; error?: string; duplicate?: boolean}
+
+export async function uploadFiles(project: string, path: string, token: string, fields: FormData,
+  progress?: (sent: number, total: number) => void, headers?: HeadersInit) {
+  const files = fields.getAll('files').filter((file): file is File => file instanceof File)
+  if (!files.length) throw new Error('Selecione pelo menos um arquivo.')
+  const batchPath = '/projects/' + project + '/upload-batches'
+  const results: UploadResult[] = []
+  const send = async (group: File[], batch?: string): Promise<void> => {
+    const body = new FormData()
+    fields.forEach((value, key) => { if (key !== 'files') body.append(key, value) })
+    group.forEach((file) => body.append('files', file))
+    const partHeaders = new Headers(headers)
+    if (batch) {
+      partHeaders.set('X-Thesys-Upload-Batch', batch)
+      partHeaders.set('Idempotency-Key', crypto.randomUUID())
+    }
+    const submit = () => request(path, token, {method: 'POST', headers: partHeaders, body})
+    try {
+      const response = await submit().catch((reason) => {
+        if (batch && transientFailure(reason)) return submit()
+        throw reason
+      })
+      const received = await response.json() as {documents: UploadResult[]}
+      results.push(...received.documents)
+    } catch (reason) {
+      if (!(reason instanceof HttpFailure && reason.status === 413)) throw reason
+      if (group.length === 1) {
+        results.push({name: group[0].name, error: 'O arquivo excede o limite de tamanho do servidor.'})
+      } else {
+        const half = Math.ceil(group.length / 2)
+        await send(group.slice(0, half), batch)
+        await send(group.slice(half), batch)
+        return
+      }
+    }
+    progress?.(results.length, files.length)
+  }
+  if (files.length <= 1) {
+    await send(files)
+    return results
+  }
+
+  // Keep a single project batch while sending smaller HTTP requests through the gateway.
+  const limit = 20 * 1024 * 1024
+  const {id} = await json<{id: string}>(batchPath, token, 'POST', {files: files.length})
+  try {
+    let group: File[] = []
+    let size = 0
+    for (const file of files) {
+      if (group.length && size + file.size + 1024 > limit) {
+        await send(group, id)
+        group = []; size = 0
+      }
+      group.push(file)
+      size += file.size + 1024
+    }
+    if (group.length) await send(group, id)
+    return results
+  } finally {
+    const finish = () => request(batchPath + '/' + id, token, {method: 'DELETE'})
+    await finish().catch((reason) => transientFailure(reason) ? finish().catch(() => undefined) : undefined)
+  }
+}
+
 async function waitForChat(path: string, token: string, job: string, signal?: AbortSignal) {
   const deadline = Date.now() + 600_000
   let missed = 0
@@ -122,11 +190,11 @@ async function waitForChat(path: string, token: string, job: string, signal?: Ab
   throw new Error('A pergunta continua na fila ou em processamento. Consulte o histórico em instantes.')
 }
 
-export async function ask(path: string, token: string, question: string, session: string, mode: ChatMode, accepted: () => void, signal?: AbortSignal) {
+export async function ask(path: string, token: string, question: string, session: string, accepted: () => void, signal?: AbortSignal) {
   const requestKey = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16)).join('-')
   const headers = new Headers({Accept: 'application/json', Prefer: 'respond-async', 'Idempotency-Key': requestKey})
   if (session) headers.set(chatSessionHeader, session)
-  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question, mode}), signal})
+  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question, mode: 'question'}), signal})
   const response = await submit().catch((error) => {
     if (!transientFailure(error) || signal?.aborted) throw error
     return submit()

@@ -90,6 +90,15 @@ def initialize():
             document TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE,
             text TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS upload_batches (
+            project TEXT PRIMARY KEY REFERENCES projects ON DELETE CASCADE,
+            id TEXT NOT NULL UNIQUE, expected INTEGER NOT NULL, received INTEGER NOT NULL DEFAULT 0,
+            expires INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS upload_batch_parts (
+            batch TEXT NOT NULL REFERENCES upload_batches(id) ON DELETE CASCADE,
+            key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(batch,key)
+        );
         CREATE TABLE IF NOT EXISTS chunks (
             id TEXT PRIMARY KEY, document TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,
             page INTEGER NOT NULL, section TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,

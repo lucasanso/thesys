@@ -25,6 +25,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from .audit import CLASSES, citation_preview, metrics, split_thesis
 from .chat_answers import answer_chat, record_chat
 from .chat_sources import clean_chat_archives
+from .comparison import VERSION as COMPARISON_VERSION, comparison_summary, passages, source_batches
 from .confidence import estimate_confidence
 from .crossref import CrossrefUnavailable, lookup as lookup_crossref
 from .db import CHAT_RETENTION, create_chat_session, db, dump, identifier, initialize, original
@@ -36,6 +37,7 @@ from .style_analysis import MIN_SENTENCES, MIN_WORDS, VERSION as STYLE_VERSION, 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
 MAX_FILES = 100
 PDF_BATCH_BUSY = "Aguarde a conclusão do lote de PDFs deste projeto para enviar outro."
+UPLOAD_BATCH_SECONDS = 1800
 CHAT_SESSION_HEADER = "X-Thesys-Chat-Session"
 CHAT_PURGE_INTERVAL = 60
 TRIMMED = Annotated[str, StringConstraints(strip_whitespace=True)]
@@ -173,6 +175,21 @@ class ChatRequest(BaseModel):
     question: TRIMMED = Field(min_length=1, max_length=3000)
     language: str = Field(default="português", min_length=2, max_length=40)
     mode: Literal["question", "analysis"] = "question"
+
+
+class ComparisonRequest(BaseModel):
+    document: TRIMMED = Field(min_length=1, max_length=100)
+    sources: list[TRIMMED] = Field(min_length=1, max_length=MAX_FILES)
+
+    @model_validator(mode="after")
+    def distinct(self):
+        if self.document in self.sources or len(set(self.sources)) != len(self.sources):
+            raise ValueError("Selecione fontes distintas do material analisado.")
+        return self
+
+
+class UploadBatchRequest(BaseModel):
+    files: int = Field(ge=1, le=MAX_FILES)
 
 
 class StyleRequest(BaseModel):
@@ -325,16 +342,20 @@ async def upload(project: str, user: User, request: Request):
     return await receive_documents(project, user, request)
 
 
-async def receive_documents(project, user, request, session=None):
+async def receive_documents(project, user, request, session=None, *, analysis=False):
     limit = MAX_FILES * MAX_UPLOAD + 1024 * 1024
     too_large = "O lote excede o limite de upload."
     content_length = request.headers.get("content-length", "")
     if content_length.isdecimal() and int(content_length) > limit:
         raise HTTPException(413, too_large)
-    invalid = (f"Envie de 1 a {MAX_FILES} PDFs ou DOCX." if session else
+    invalid = (f"Envie de 1 a {MAX_FILES} PDFs ou DOCX." if session or analysis else
                f"Envie de 1 a {MAX_FILES} PDFs e selecione um tipo de documento válido.")
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
         raise HTTPException(422, invalid)
+    batch = request.headers.get("X-Thesys-Upload-Batch")
+    part = request.headers.get("Idempotency-Key")
+    if batch and (not part or len(part) > 100):
+        raise HTTPException(422, "Informe a chave da parte do lote.")
 
     async def limited_body():
         received = 0
@@ -345,7 +366,7 @@ async def receive_documents(project, user, request, session=None):
             yield chunk
 
     with pdf_upload_lock(project):
-        await run_in_threadpool(check_pdf_queue, project, user)
+        await run_in_threadpool(check_pdf_queue, project, user, batch)
         parser = MultiPartParser(request.headers, limited_body(), max_files=MAX_FILES, max_fields=1, max_part_size=1024)
         try:
             form = await parser.parse()
@@ -356,7 +377,12 @@ async def receive_documents(project, user, request, session=None):
             kind = form.get("kind", "article")
             if kind not in ("article", "thesis") or not files or not all(isinstance(file, UploadFile) for file in files):
                 raise HTTPException(422, invalid)
-            return {"documents": await run_in_threadpool(save_uploads, project, user, files, kind, session)}
+            kind = "analysis" if analysis else kind
+            if batch:
+                docs = await run_in_threadpool(save_upload_part, project, user, files, kind, session, batch, part)
+            else:
+                docs = await run_in_threadpool(save_uploads, project, user, files, kind, session)
+            return {"documents": docs}
         finally:
             await form.close()
 
@@ -379,12 +405,61 @@ def pdf_upload_lock(project):
         yield
 
 
-def check_pdf_queue(project, user):
+def check_pdf_queue(project, user, batch=None):
     with db() as conn:
         project_for(conn, project, user)
+        active = conn.execute("SELECT id FROM upload_batches WHERE project=? AND expires>unixepoch()", (project,)).fetchone()
+        if active:
+            if active["id"] == batch:
+                return
+            raise HTTPException(409, PDF_BATCH_BUSY)
+        if batch:
+            raise HTTPException(409, "O lote de envio expirou. Selecione os arquivos novamente.")
         if conn.execute("""SELECT 1 FROM documents WHERE project=? AND format='pdf'
                            AND status IN ('queued','running') LIMIT 1""", (project,)).fetchone():
             raise HTTPException(409, PDF_BATCH_BUSY)
+
+
+@app.post("/projects/{project}/upload-batches", status_code=201)
+def start_upload_batch(project: str, user: User, request: UploadBatchRequest):
+    check_project(project, user)
+    with pdf_upload_lock(project):
+        check_pdf_queue(project, user)
+        with db() as conn:
+            project_for(conn, project, user)
+            conn.execute("DELETE FROM upload_batches WHERE expires<=unixepoch()")
+            batch = identifier()
+            conn.execute("INSERT INTO upload_batches(project,id,expected,expires) VALUES (?,?,?,unixepoch()+?)",
+                         (project, batch, request.files, UPLOAD_BATCH_SECONDS))
+    return {"id": batch}
+
+
+@app.delete("/projects/{project}/upload-batches/{batch}", status_code=204)
+def finish_upload_batch(project: str, batch: str, user: User):
+    check_project(project, user)
+    with pdf_upload_lock(project), db() as conn:
+        project_for(conn, project, user)
+        conn.execute("DELETE FROM upload_batches WHERE project=? AND id=?", (project, batch))
+    return Response(status_code=204)
+
+
+def save_upload_part(project, user, files, kind, session, batch, part):
+    fingerprint = digest([kind, session, [(item.filename, item.size) for item in files]])
+    with db() as conn:
+        prior = conn.execute("SELECT fingerprint,result FROM upload_batch_parts WHERE batch=? AND key=?", (batch, part)).fetchone()
+        if prior:
+            if prior["fingerprint"] != fingerprint:
+                raise HTTPException(409, "A chave desta parte já foi utilizada com outro envio.")
+            return json.loads(prior["result"])
+        row = conn.execute("SELECT expected,received FROM upload_batches WHERE id=? AND project=?", (batch, project)).fetchone()
+        if not row or row["received"] + len(files) > row["expected"]:
+            raise HTTPException(422, "O envio ultrapassa a quantidade de arquivos declarada para o lote.")
+    result = save_uploads(project, user, files, kind, session)
+    with db() as conn:
+        conn.execute("""UPDATE upload_batches SET received=received+?, expires=unixepoch()+?
+                        WHERE project=? AND id=?""", (len(files), UPLOAD_BATCH_SECONDS, project, batch))
+        conn.execute("INSERT INTO upload_batch_parts VALUES (?,?,?,?)", (batch, part, fingerprint, dump(result)))
+    return result
 
 
 def save_uploads(project, user, files, kind, session=None):
@@ -392,7 +467,7 @@ def save_uploads(project, user, files, kind, session=None):
     for uploaded in files:
         name = Path(uploaded.filename or "documento.pdf").name[:180]
         content = uploaded.file.read(MAX_UPLOAD + 1)
-        word = bool(session and name.casefold().endswith(".docx"))
+        word = bool((session or kind == "analysis") and name.casefold().endswith(".docx"))
         signature = b"PK\x03\x04" if word else b"%PDF-"
         if len(content) > MAX_UPLOAD or not content.startswith(signature):
             results.append({"name": name, "error": "Arquivo acima do limite ou com formato inválido."})
@@ -413,6 +488,20 @@ def add_text(project: str, request: AuditableText, user: User):
         conn.execute("BEGIN IMMEDIATE")
         project_for(conn, project, user)
         return save(conn, project, "thesis", "txt", request.name, request.text.encode())
+
+
+@app.post("/projects/{project}/analysis/documents", status_code=202)
+async def upload_analysis_documents(project: str, user: User, request: Request):
+    await run_in_threadpool(check_project, project, user)
+    return await receive_documents(project, user, request, analysis=True)
+
+
+@app.post("/projects/{project}/analysis/text", status_code=202)
+def add_analysis_text(project: str, request: AuditableText, user: User):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project_for(conn, project, user)
+        return save(conn, project, "analysis", "txt", request.name, request.text.encode())
 
 
 @app.patch("/documents/{document}/metadata")
@@ -565,6 +654,31 @@ def summary(run):
             "scope": json.loads(run["scope"]), "corpus_size": len(json.loads(run["corpus"]))}
 
 
+def previous_audit(conn, project, key, fingerprint):
+    if key:
+        previous = conn.execute("""SELECT r.fingerprint,r.audit,a.status FROM audit_requests r
+                                  JOIN audits a ON a.id=r.audit WHERE r.project=? AND r.key=?""", (project, key)).fetchone()
+        if previous:
+            if previous["fingerprint"] != fingerprint:
+                raise HTTPException(409, "A chave de criação já foi utilizada com outro escopo.")
+            return {"id": previous["audit"], "status": previous["status"]}
+    return None
+
+
+def save_audit(conn, project, document, scope, parts, bibliography, corpus, version, key, fingerprint):
+    run = identifier()
+    conn.execute("""INSERT INTO audits(id,project,document,scope,corpus,bibliography,model,prompt,total)
+                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                 (run, project, document, dump(scope), dump(corpus), bibliography, model(), version, len(parts)))
+    conn.executemany("INSERT INTO audit_parts(audit,part,payload) VALUES (?,?,?)",
+                     [(run, index, dump(part)) for index, part in enumerate(parts)])
+    if model() and os.environ.get("LLM_BASE_URL"):
+        conn.execute("INSERT INTO audit_inference VALUES (?,?)", (run, digest(inference_identity())))
+    if key:
+        conn.execute("INSERT INTO audit_requests VALUES (?,?,?,?)", (project, key, fingerprint, run))
+    return {"id": run, "status": "queued"}
+
+
 def scope_plan(conn, project, user, scope):
     own = project_for(conn, project, user)
     thesis = document_for(conn, scope.document, user)
@@ -607,32 +721,52 @@ def queue(project: str, scope: Scope, user: User,
         conn.execute("BEGIN IMMEDIATE")
         own = project_for(conn, project, user)
         fingerprint = digest(scope.model_dump())
-        if idempotency_key:
-            previous = conn.execute("""SELECT r.fingerprint,r.audit,a.status FROM audit_requests r
-                                      JOIN audits a ON a.id=r.audit WHERE r.project=? AND r.key=?""",
-                                    (project, idempotency_key)).fetchone()
-            if previous:
-                if previous["fingerprint"] != fingerprint:
-                    raise HTTPException(409, "A chave de criação já foi utilizada com outro escopo.")
-                return {"id": previous["audit"], "status": previous["status"]}
+        if previous := previous_audit(conn, project, idempotency_key, fingerprint):
+            return previous
         if not own["consent"]:
             raise HTTPException(409, "Autorize o envio de trechos antes de iniciar a auditoria.")
         _, fields, parts, bibliography = scope_plan(conn, project, user, scope)
         if not bibliography and not scope.context.strip():
             raise HTTPException(422, "Informe as referências bibliográficas ou descreva o contexto do trecho.")
         corpus = corpus_for(conn, project, scope.document)
-        run = identifier()
-        conn.execute("""INSERT INTO audits(id,project,document,scope,corpus,bibliography,model,prompt,total)
-                        VALUES (?,?,?,?,?,?,?,?,?)""",
-                     (run, project, scope.document, dump(fields), dump(corpus), bibliography,
-                      model(), PROMPT_VERSION, len(parts)))
-        conn.executemany("INSERT INTO audit_parts(audit,part,payload) VALUES (?,?,?)",
-                         [(run, index, dump(part)) for index, part in enumerate(parts)])
-        if model() and os.environ.get("LLM_BASE_URL"):
-            conn.execute("INSERT INTO audit_inference VALUES (?,?)", (run, digest(inference_identity())))
-        if idempotency_key:
-            conn.execute("INSERT INTO audit_requests VALUES (?,?,?,?)", (project, idempotency_key, fingerprint, run))
-        return {"id": run, "status": "queued"}
+        return save_audit(conn, project, scope.document, fields, parts, bibliography, corpus, PROMPT_VERSION,
+                          idempotency_key, fingerprint)
+
+
+@app.post("/projects/{project}/analysis", status_code=202)
+def queue_comparison(project: str, selection: ComparisonRequest, user: User,
+                     idempotency_key: Annotated[str | None, Header(min_length=1, max_length=100)] = None):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        own = project_for(conn, project, user)
+        fingerprint = digest([COMPARISON_VERSION, selection.model_dump()])
+        if previous := previous_audit(conn, project, idempotency_key, fingerprint):
+            return previous
+        if not own["consent"]:
+            raise HTTPException(409, "Autorize o envio de trechos antes de iniciar a análise.")
+        corpus = []
+        for doc in (selection.document, *selection.sources):
+            document = document_for(conn, doc, user)
+            if document["project"] != project or document["chat_session"] is not None or document["status"] != "ready":
+                raise HTTPException(422, "Selecione documentos deste projeto com extração concluída.")
+            checked = conn.execute("""SELECT count(*) pages, count(CASE WHEN review=1 THEN 1 END) flagged
+                                    FROM pages WHERE document=?""", (doc,)).fetchone()
+            readable = any(row["text"].strip() for row in conn.execute("SELECT text FROM pages WHERE document=?", (doc,)))
+            if checked["flagged"] or not readable:
+                raise HTTPException(422, f"{document['name']} tem páginas que exigem revisão. Envie uma versão com texto extraível ou cole a transcrição.")
+            corpus.append({key: document[key] for key in ("id", "name", "format", "sha")} | {"pages": checked["pages"]})
+        target, *sources = corpus
+        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (target["id"],))
+        parts = list(passages(pages, 1400))
+        if not parts:
+            raise HTTPException(422, "O material não contém texto extraível para comparar.")
+        batches = sum(1 for _ in source_batches(conn, sources))
+        if not batches:
+            raise HTTPException(422, "As fontes não contêm texto extraível para comparar.")
+        scope = {"mode": "analysis", "first": 1, "last": target["pages"], "chapter": "",
+                 "paragraph_first": 1, "paragraph_last": len(parts), "source_pages": sum(source["pages"] for source in sources),
+                 "source_batches": batches}
+        return save_audit(conn, project, target["id"], scope, parts, "", sources, COMPARISON_VERSION, idempotency_key, fingerprint)
 
 
 @app.get("/audits/{audit}")
@@ -688,7 +822,12 @@ def report(conn, run):
                               (run["project"], run["id"])).fetchone())
     literal = conn.execute("""SELECT json_extract(payload,'$.literal_overlap') FROM audit_parts WHERE audit=?
                               AND json_type(payload,'$.literal_overlap') IS NOT NULL ORDER BY part""", (run["id"],)).fetchall()
-    return {**summary(run), "metrics": metrics(results), "pending_review": sum(
+    details = summary(run)
+    if details["scope"].get("mode") == "analysis":
+        details["sources"] = json.loads(run["corpus"])
+        if run["status"] == "completed":
+            details["comparison"] = comparison_summary(results)
+    return {**details, "metrics": metrics(results), "pending_review": sum(
         r["needs_review"] and not r["review"] for r in results
     ), "pages_processed": pages_processed, "pages_in_scope": pages_in_scope,
         "results": results, "usage": usage, "literal_check": {
@@ -869,6 +1008,8 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
                 ):
                     raise HTTPException(409, "Esta solicitação já foi usada com outra pergunta.")
                 return JSONResponse({"job": previous["id"]}, status_code=202)
+        if request.mode == "analysis":
+            raise HTTPException(422, "Use o modo Análise para comparar material e fontes fora do chat.")
         if conn.execute("""SELECT 1 FROM documents WHERE chat_session=? AND chat_consumed=0
                           AND status IN ('queued','running') LIMIT 1""",
                         (session,)).fetchone():

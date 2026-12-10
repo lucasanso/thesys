@@ -109,6 +109,33 @@ def test_chunked_pdf_upload_enforces_total_body_limit(project, monkeypatch):
     assert retry.status_code == 202
 
 
+def test_project_upload_reservation_accepts_82_files_across_requests(project):
+    client, path = project
+    route = path + "/upload-batches"
+    endpoint = path + "/documents"
+    opened = client.post(route, json={"files": 82})
+    assert opened.status_code == 201
+    batch = opened.json()["id"]
+
+    def files(start, end):
+        return [("files", (f"artigo-{index}.pdf", b"%PDF-1.7\n" + str(index).encode(), "application/pdf"))
+                for index in range(start, end)]
+
+    assert client.post(endpoint, files=files(0, 1)).status_code == 409
+    part_one = {"X-Thesys-Upload-Batch": batch, "Idempotency-Key": "first"}
+    first = client.post(endpoint, headers=part_one, files=files(0, 41))
+    assert first.status_code == 202
+    assert client.post(endpoint, headers=part_one, files=files(0, 41)).json() == first.json()
+    assert client.post(endpoint, headers=part_one, files=files(0, 42)).status_code == 409
+    assert client.post(route, json={"files": 1}).status_code == 409
+    part_two = {**part_one, "Idempotency-Key": "second"}
+    assert client.post(endpoint, headers=part_two, files=files(41, 83)).status_code == 422
+    assert client.post(endpoint, headers=part_two, files=files(41, 82)).status_code == 202
+    assert len(client.get(endpoint).json()) == 82
+    assert client.delete(route + "/" + batch).status_code == 204
+    assert client.post(route, json={"files": 1}).status_code == 409
+
+
 def test_duplicate_pdf_is_identified_by_contents_across_document_types(project):
     client, path = project
     endpoint = path + "/documents"

@@ -168,10 +168,11 @@ summary { color: var(--green); font-size: 14px; font-weight: 650; }
 .chat-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
 .chat-tabs button { padding: 7px 9px; border-radius: 8px; font-size: 13px; color: var(--muted); }
 .chat-tabs button[aria-pressed="true"], .chat-tabs button:hover { background: #eaf2e9; color: var(--ink); }
-.composer-modes { display: flex; flex-wrap: wrap; gap: 4px; }
-.composer-modes button { padding: 6px 10px; border-radius: 8px; font-size: 13px; color: var(--muted); }
-.composer-modes button[aria-pressed="true"], .composer-modes button:hover { background: #eaf2e9; color: var(--ink); }
-.analysis-mode-help { color: var(--muted); font-size: 13px; }
+.research-modes { display: flex; width: fit-content; flex-wrap: wrap; gap: 4px; padding: 3px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.research-modes button { padding: 6px 10px; border-radius: 7px; font-size: 13px; color: var(--muted); }
+.research-modes button[aria-pressed="true"], .research-modes button:hover { background: #eaf2e9; color: var(--ink); }
+.chat-documents ul { display: grid; gap: 4px; margin-top: 6px; }
 .chat-new { min-height: 36px; }
 .chat-transcript { min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable both-edges;
   padding: 20px clamp(14px, 3vw, 32px); }

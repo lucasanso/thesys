@@ -1,6 +1,6 @@
 import {useState, type FormEvent} from 'react'
 import {FileText, Upload} from 'lucide-react'
-import {chatSessionHeader, request, type Document, type Source} from './client'
+import {chatSessionHeader, request, uploadFiles, type Document, type Source, type UploadResult} from './client'
 
 export const chatTextLimit = 3000
 
@@ -16,10 +16,8 @@ export function ChatSourceList({sources, open}: {sources: Document[]; open: (sou
   </li>)}</ul>
 }
 
-type ImportResult = {name: string; error?: string; duplicate?: boolean}
-
-export function ChatSources({path, token, session, sources, text, setText, disabled, busy, setBusy, changed, open}: {
-  path: string; token: string; session: string; sources: Document[]; text: string; setText: (text: string) => void;
+export function ChatSources({project, path, token, session, sources, text, setText, disabled, busy, setBusy, changed, open}: {
+  project: string; path: string; token: string; session: string; sources: Document[]; text: string; setText: (text: string) => void;
   disabled: boolean; busy: boolean; setBusy: (busy: boolean) => void; changed: (close: boolean) => Promise<void>; open: (source: Source) => void;
 }) {
   const [feedback, setFeedback] = useState('')
@@ -29,14 +27,16 @@ export function ChatSources({path, token, session, sources, text, setText, disab
     event.preventDefault()
     if (busy || disabled) return
     const form = event.currentTarget
-    const body = mode === 'files' ? new FormData(form) : JSON.stringify({name: 'Texto colado', text})
+    const headers = {[chatSessionHeader]: session}
     setBusy(true)
     setError('')
     setFeedback('')
     try {
-      const response = await request(`${path}/sources/${mode}`, token, {method: 'POST', body, headers: {[chatSessionHeader]: session}})
-      const result = await response.json() as ImportResult | {documents: ImportResult[]}
-      const files = 'documents' in result ? result.documents : [result]
+      const files = mode === 'files'
+        ? await uploadFiles(project, `${path}/sources/files`, token, new FormData(form),
+            (sent, total) => setFeedback(`${sent}/${total} arquivos enviados.`), headers)
+        : [await (await request(`${path}/sources/text`, token, {method: 'POST', headers,
+            body: JSON.stringify({name: 'Texto colado', text})})).json() as UploadResult]
       const accepted = files.filter((file) => !file.error && !file.duplicate).length
       const duplicates = files.filter((file) => file.duplicate).length
       const errors = files.filter((file) => file.error).map((file) => `${file.name} · ${file.error}`)

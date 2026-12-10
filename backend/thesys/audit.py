@@ -231,14 +231,16 @@ def citation_preview(parts, bibliography, corpus):
     return {"counts": counts, "pending": pending, "truncated": truncated}
 
 
-def literal_evidence(quotes, rows):
+def literal_evidence(quotes, rows, *, allow_short_source=False):
     if len(quotes) > 8:
         return None
     by_id = {row["id"]: row for row in rows}
     evidence = []
     for quote in quotes:
         row = by_id.get(quote.chunk_id)
-        if not row or not 15 <= len(quote.quote) <= 1800 or quote.quote not in row["text"]:
+        if not row or not quote.quote.strip() or len(quote.quote) > 1800 or quote.quote not in row["text"]:
+            return None
+        if len(quote.quote) < 15 and not (allow_short_source and quote.quote == row["text"].strip()):
             return None
         start = row["start"] + row["text"].index(quote.quote)
         evidence.append({"chunk_id": row["id"], "quote": quote.quote, "document": row["document"],

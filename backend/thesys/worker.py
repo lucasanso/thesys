@@ -10,6 +10,7 @@ from pathlib import Path
 from .audit import audit_claim, draft_claims, split_thesis
 from .chat_answers import process_chat_job
 from .chat_sources import docx_sections
+from .comparison import VERSION as COMPARISON_VERSION, comparison_finding, source_batches
 from .db import DATA, chat_source_lock, db, dump, identifier, initialize, original
 from .llm import PROMPT_VERSION, Paused, digest, inference_identity, model
 from .literal_overlap import document_matches
@@ -79,12 +80,14 @@ def running(conn, run_id):
 
 def audit(run):
     run_id = run["id"]
-    if run["prompt"] != PROMPT_VERSION or (run["model"] and run["model"] != model()):
+    for field in ("scope", "corpus"):
+        run[field] = json.loads(run[field])
+    comparing = run["scope"].get("mode") == "analysis"
+    expected_version = COMPARISON_VERSION if comparing else PROMPT_VERSION
+    if run["prompt"] != expected_version or (run["model"] and run["model"] != model()):
         raise Paused("A configuração do modelo ou do prompt mudou. Use a configuração original ou crie nova auditoria.")
     if not model():
         raise Paused("Configure um modelo de linguagem no servidor para executar esta auditoria.")
-    for field in ("scope", "corpus"):
-        run[field] = json.loads(run[field])
     run["model"] = model()
     # Older runs predate stored scope plans. Reconstruct only once using their original scope rules.
     with db() as conn:
@@ -130,7 +133,13 @@ def audit(run):
                 conn.execute("""UPDATE audit_parts SET payload=? WHERE audit=? AND part=?
                                 AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
                              (dump(part), run_id, index, run_id))
-        if entry["drafts"] is not None:
+        if comparing:
+            if saved:
+                drafts = []
+            else:
+                with db() as conn:
+                    drafts = [comparison_finding(run, part, index, source_batches(conn, run["corpus"]))]
+        elif entry["drafts"] is not None:
             drafts = json.loads(entry["drafts"])
         else:
             drafts = draft_claims(run, part)
@@ -144,7 +153,7 @@ def audit(run):
             with db() as conn:
                 if not running(conn, run_id):
                     return
-            result = audit_claim(run, claim)
+            result = claim if comparing else audit_claim(run, claim)
             with db() as conn:
                 conn.execute("""INSERT OR IGNORE INTO results(audit,claim_id,part,payload)
                                 SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",

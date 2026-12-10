@@ -90,6 +90,11 @@ def answer_chat(project, session, question, language, documents, consent, run, *
     if analyzing:
         response["analysis"] = {"verdict": verdict, "confidence": estimate_confidence(verdict, response["evidence"])}
         response["analysis"]["literal_overlap"] = document_matches(project, question, documents)
+    else:
+        found = {}
+        for source in local_evidence:
+            found.setdefault(source["document"], source)
+        response["documents"] = list(found.values())
     return response
 
 

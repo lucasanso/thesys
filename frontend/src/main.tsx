@@ -5,8 +5,8 @@ import {
   FolderOpen, GitCompareArrows, LibraryBig, LockKeyhole, LogOut, MessageSquare, Paperclip, Plus, ScanText, Send, Settings2, Upload, Wrench, X,
 } from 'lucide-react'
 import {
-  ask, chatSessionHeader, classes, json, request, type ArchiveDetails, type ArchivedConversation, type AuditPreview,
-  type ChatMode, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
+  ask, chatSessionHeader, classes, json, request, uploadFiles, type ArchiveDetails, type ArchivedConversation, type AuditPreview,
+  type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
   type Run, type Source, type Verdict,
 } from './client'
 import './style.css'
@@ -16,6 +16,7 @@ import { DoiCheck } from './DoiCheck'
 import { ChatSourceList, ChatSources, chatTextLimit } from './ChatSources'
 import { Tutorial } from './Tutorial'
 import { AnalysisLegend, VerdictBadge, plagiarismRisk, quotedOverlap } from './AnalysisLegend'
+import { ComparisonMode, ResearchModes } from './ComparisonMode'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -33,7 +34,7 @@ const toolTabs = [
   {key: 'revisions', label: 'Comparar versões', icon: GitCompareArrows},
   {key: 'style', label: 'Análise de estilo', icon: Activity},
 ] as const
-type Tab = typeof primaryTabs[number]['key'] | typeof toolTabs[number]['key'] | 'settings'
+type Tab = typeof primaryTabs[number]['key'] | typeof toolTabs[number]['key'] | 'settings' | 'analysis'
 type ThesisLocation = Pick<Finding, 'quote' | 'location'>
 
 function Mark() { return <div className="mark"><BookOpen size={22} strokeWidth={1.8}/></div> }
@@ -145,7 +146,7 @@ function App() {
   }, [reload, projectId, token, projectHasWork, fail])
 
   useEffect(() => {
-    if (!runId || tab !== 'audit') return
+    if (!runId || (tab !== 'audit' && tab !== 'analysis')) return
     let active = true
     const refresh = () => { if (active) void reloadReport().catch((reason) => { if (active) fail(reason) }) }
     refresh()
@@ -171,10 +172,10 @@ function App() {
     } catch (reason) { fail(reason) }
   }
 
-  function openRun(id: string) {
+  function openRun(id: string, destination: 'audit' | 'analysis' = 'audit') {
     if (current.current.project !== projectId) return
     current.current.run = id
-    setRunId(id); setReport(undefined); setTab('audit')
+    setRunId(id); setReport(undefined); setTab(destination)
   }
 
   function closeRun() {
@@ -192,7 +193,7 @@ function App() {
     try {
       const page = await json<{text: string}>('/documents/' + finding.location.document + '/pages/' + finding.location.page, token)
       if (current.current.project !== projectId) return
-      setDocumentSource({name: doc?.name ?? 'Tese', text: page.text, page: finding.location.page})
+      setDocumentSource({name: doc?.name ?? 'Material analisado', text: page.text, page: finding.location.page, chat: tab === 'analysis'})
     } catch (reason) { fail(reason) }
   }
 
@@ -219,7 +220,12 @@ function App() {
 
   const onTool = toolTabs.some((item) => item.key === tab)
   const chatOpen = Boolean(project && tab === 'chat')
-  function navigate(target: Tab) { setTab(target); setError('') }
+  const standardRuns = runs.filter((run) => run.scope.mode !== 'analysis')
+  const analysisRuns = runs.filter((run) => run.scope.mode === 'analysis')
+  function navigate(target: Tab) {
+    if (target !== tab && (target === 'analysis' || tab === 'analysis')) closeRun()
+    setTab(target); setError('')
+  }
   return <div className={chatOpen ? 'workspace workspace-chat' : 'workspace'}>
     <aside className="sidebar">
       <div className="brand"><Mark/><strong>Thesys</strong></div>
@@ -232,7 +238,8 @@ function App() {
         <button className="new-project" onClick={() => setNewProject(true)}><Plus size={16}/> Novo projeto</button>
       </div>
       <nav aria-label="Área de trabalho">{primaryTabs.map(({key, label, icon: Icon}) =>
-        <button key={key} className={key === tab ? 'nav-active' : ''} aria-current={key === tab ? 'page' : undefined}
+        <button key={key} className={key === tab || (key === 'chat' && tab === 'analysis') ? 'nav-active' : ''}
+          aria-current={key === tab || (key === 'chat' && tab === 'analysis') ? 'page' : undefined}
           onClick={() => navigate(key)}><Icon size={19}/><span>{label}</span></button>)}
         <details className="nav-tools" open={onTool || undefined}>
           <summary><Wrench size={18}/><span>Ferramentas</span><ChevronDown size={14}/></summary>
@@ -256,16 +263,27 @@ function App() {
         </Panel>}
         {tab === 'tutorial' ? <Tutorial/>
         : !project ? <section className="empty large"><Mark/><h1>Seu espaço de pesquisa</h1><p>Crie um projeto para organizar suas fontes e auditar a tese.</p><button className="primary" onClick={() => setNewProject(true)}><Plus size={17}/> Criar projeto</button></section>
-        : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={navigate} openRun={openRun}
+        : tab === 'overview' ? <Overview project={project} documents={documents} runs={standardRuns} go={navigate} openRun={openRun}
           startAudit={() => { closeRun(); navigate('audit') }}/>
         : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}
           compare={() => navigate('revisions')}/>
-        : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}/>
+        : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}
+          analysisMode={() => navigate('analysis')}/>
+        : tab === 'analysis' ? <>
+          <ResearchModes analysis select={(analysis) => navigate(analysis ? 'analysis' : 'chat')}/>
+          {runId ? <Audits key={runId} project={project} documents={documents} runs={analysisRuns} report={report} runId={runId} token={token}
+            choose={(id) => openRun(id, 'analysis')} back={closeRun} refresh={reload} refreshReport={reloadReport}
+            open={openChatSource} showThesis={showThesis} fail={fail} consentSettings={() => navigate('settings')}/>
+          : <><ComparisonMode key={projectId} project={project} documents={documents} token={token} refresh={reload}
+            open={(id) => openRun(id, 'analysis')} settings={() => navigate('settings')} fail={fail}/>
+            {analysisRuns.length > 0 && <Panel title="Análises anteriores"><RunList runs={analysisRuns} documents={documents}
+              choose={(id) => openRun(id, 'analysis')}/></Panel>}</>}
+        </>
         : tab === 'style' ? <StyleAnalysis key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : tab === 'revisions' ? <RevisionComparison key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : tab === 'settings' ? <Settings project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
           remove={() => { const remaining = projects.filter((item) => item.id !== projectId); setProjects(remaining); chooseProject(remaining[0]?.id ?? '') }}/>
-        : <Audits key={projectId} project={project} documents={documents} runs={runs} report={report} runId={runId} token={token}
+        : <Audits key={projectId} project={project} documents={documents} runs={standardRuns} report={report} runId={runId} token={token}
           choose={openRun} back={closeRun} refresh={reload} refreshReport={reloadReport}
           open={setSource} showThesis={showThesis} fail={fail} consentSettings={() => navigate('settings')}/>}
       </div>
@@ -333,11 +351,11 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
     const data = new FormData(form)
     setBusy(true); setMessage('')
     try {
-      const response = await request('/projects/' + project.id + '/documents', token, {method: 'POST', body: data})
-      const result = await response.json() as {documents: {name: string; error?: string; duplicate?: boolean}[]}
-      const failures = result.documents.filter((doc) => doc.error)
-      const duplicates = result.documents.filter((doc) => doc.duplicate).length
-      const accepted = result.documents.length - failures.length - duplicates
+      const result = await uploadFiles(project.id, '/projects/' + project.id + '/documents', token, data,
+        (sent, total) => setMessage(`${sent}/${total} arquivos enviados.`))
+      const failures = result.filter((doc) => doc.error)
+      const duplicates = result.filter((doc) => doc.duplicate).length
+      const accepted = result.length - failures.length - duplicates
       const summary = `${accepted} na fila · ${duplicates} ${duplicates === 1 ? 'duplicado' : 'duplicados'} · `
         + `${failures.length} ${failures.length === 1 ? 'recusado' : 'recusados'}`
       setMessage([summary, ...failures.map((doc) => doc.name + ' · ' + doc.error)].join('\n'))
@@ -399,7 +417,7 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
       {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{filter || shownKind !== 'all' ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
         : <div className="list">{options.map((doc) => <div className="entry" key={doc.id}>
           <div className="entry-row"><FileText size={19}/><div className="entry-content"><strong>{doc.metadata.title || doc.name}</strong>
-            <p>{doc.kind === 'article' ? 'Artigo' : 'Tese'}{doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
+            <p>{doc.kind === 'article' ? 'Artigo' : doc.kind === 'thesis' ? 'Tese' : 'Material de análise'}{doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
             {Boolean(doc.metadata.review_pages?.length) && <p>Revisar extração nas páginas {doc.metadata.review_pages?.join(', ')}.</p>}
             {doc.error && <p role="status">{doc.error}</p>}</div>
             {status(doc.status)}
@@ -458,6 +476,7 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
   const articles = documents.filter((doc) => doc.kind === 'article' && doc.status === 'ready')
   const visibleFindings = report?.results.filter((row) => (!filter || row.verdict === filter) &&
     (!pendingOnly || (row.needs_review && !row.review))) ?? []
+  const comparison = report?.scope.mode === 'analysis'
   async function download(format: 'csv' | 'json') {
     const response = await request('/audits/' + runId + '/export/' + format, token)
     const url = URL.createObjectURL(await response.blob())
@@ -467,13 +486,22 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
   }
   if (runId && !report) return <div className="notice" role="status">Carregando auditoria…</div>
   if (report && runId) return <>
-    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
-    <div className="page-heading"><div><h1>Relatório de auditoria</h1><p>{documents.find((doc) => doc.id === report.document)?.name} · {report.corpus_size} artigos no corpus</p></div>{status(report.status)}</div>
-    <div className="cards">
+    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); back() }}><ArrowLeft size={16}/> {comparison ? 'Todas as análises' : 'Todas as auditorias'}</button>
+    <div className="page-heading"><div><h1>{comparison ? 'Relatório de análise' : 'Relatório de auditoria'}</h1>
+      <p>{documents.find((doc) => doc.id === report.document)?.name} · {report.corpus_size} {comparison ? 'fontes selecionadas' : 'artigos no corpus'}</p></div>{status(report.status)}</div>
+    {comparison ? <Panel title="Cobertura da análise">
+      <div className="stack">
+        <p>{report.pages_processed}/{report.pages_in_scope} páginas do material processadas · {report.scope.source_pages} páginas das fontes selecionadas</p>
+        <p>{report.next_part * (report.scope.source_batches ?? 0)}/{report.total * (report.scope.source_batches ?? 0)} comparações de blocos concluídas</p>
+        <ul>{report.sources?.map((item) => <li key={item.id}>{item.name} · {item.pages} pág.</li>)}</ul>
+        {report.comparison && <><p><strong>Classificação geral</strong> <VerdictBadge verdict={report.comparison.verdict}/></p>
+          <ConfidenceNote confidence={report.comparison.confidence}/></>}
+      </div>
+    </Panel> : <div className="cards">
       <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.verified} afirmações no denominador</small></div>
       <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified} de {report.metrics.total} afirmações</small></div>
       <div className="metric"><span>Páginas processadas</span><strong>{report.pages_processed}/{report.pages_in_scope}</strong><small>{report.pending_review} pendências de revisão</small></div>
-    </div>
+    </div>}
     <Panel title="Progresso e escopo" description={report.scope.chapter || 'Intervalo selecionado da tese'}>
       <div className="stack progress-panel">
         <progress value={report.next_part} max={report.total || 1} aria-label="Progresso da auditoria"/>
@@ -500,17 +528,17 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
         <LiteralRisk key={`${overlap.location?.page}-${overlap.location?.start}`} overlap={overlap} open={open} showThesis={showThesis}/>)}</div>
         : <p className="notice">Nenhuma coincidência de 15 palavras encontrada nos artigos indexados que foram examinados.</p>}
     </Panel>}
-    <Panel title="Afirmações" action={<select aria-label="Filtrar por classe" value={filter} onChange={(e) => setFilter(e.target.value as Verdict | '')}>
+    <Panel title={comparison ? 'Trechos analisados' : 'Afirmações'} action={<select aria-label="Filtrar por classe" value={filter} onChange={(e) => setFilter(e.target.value as Verdict | '')}>
       <option value="">Todas as classes</option>{classes.map((value) => <option key={value}>{value}</option>)}</select>}>
       <div className="distribution">{classes.map((value) => <button data-analysis={value} aria-pressed={filter === value} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
         {value} <strong>{report.metrics.counts[value]}</strong></button>)}</div>
       <label className="toggle"><input type="checkbox" checked={pendingOnly} onChange={(event) => setPendingOnly(event.target.checked)}/> Somente pendências de revisão</label>
-      {!visibleFindings.length && <div className="empty"><h3>Nenhuma afirmação neste filtro</h3></div>}
+      {!visibleFindings.length && <div className="empty"><h3>{comparison ? 'Nenhum trecho neste filtro' : 'Nenhuma afirmação neste filtro'}</h3></div>}
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
         <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
         <h3>{row.claim}</h3><p><strong>Justificativa</strong> {row.rationale}</p>
         {row.confidence && <ConfidenceNote confidence={row.confidence}/>}
-        <button className="text-button" onClick={() => showThesis(row)}>Trecho da tese · p. {row.location.page}<ArrowUpRight size={14}/></button>
+        <button className="text-button" onClick={() => showThesis(row)}>{comparison ? 'Trecho analisado' : 'Trecho da tese'} · p. {row.location.page}<ArrowUpRight size={14}/></button>
         {row.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/></div>)}
         {row.review?.evidence && <div className="citation">
           <strong>Evidência da revisão humana</strong>
@@ -637,6 +665,9 @@ function ChatTurns({items, open}: {items: Conversation[]; open: (source: Source)
       {item.response.evidence.map((evidence, j) => <div className="citation" key={j}>
         <blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/>
       </div>)}
+      {!!item.response.documents?.length && <details className="chat-documents"><summary>Documentos encontrados</summary>
+        <ul>{item.response.documents.map((doc) => <li key={doc.document}><SourceLink source={doc} open={open}/></li>)}</ul>
+      </details>}
     </div>
   </div>)
 }
@@ -693,11 +724,12 @@ function ChatArchive({path, token, open}: {path: string; token: string; open: (s
   </div>
 }
 
-function Chat({project, token, fail, open}: {project: Project; token: string; fail: Fail; open: (source: Source) => void}) {
+function Chat({project, token, fail, open, analysisMode}: {
+  project: Project; token: string; fail: Fail; open: (source: Source) => void; analysisMode: () => void
+}) {
   const [items, setItems] = useState<Conversation[]>([])
   const [session, setSession] = useState('')
   const [view, setView] = useState<'current' | 'archive'>('current')
-  const [mode, setMode] = useState<ChatMode>('question')
   const [question, setQuestion] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [loadingHistory, setLoadingHistory] = useState(true)
@@ -791,7 +823,7 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
     setSendError('')
     composerInput.current?.focus()
     try {
-      const response = await ask(path, token, sent, session, mode, () => {
+      const response = await ask(path, token, sent, session, () => {
         void readSources().then(setSources).catch(() => undefined)
       }, controller.signal)
       setItems((old) => [...old, {question: sent, response}])
@@ -812,6 +844,7 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
   return <section className="chat-window" aria-labelledby="chat-title">
     <header className="chat-header">
       <div className="chat-heading"><MessageSquare size={19}/><h1 id="chat-title">Chat</h1></div>
+      <ResearchModes analysis={false} select={(analysis) => { if (analysis) analysisMode() }}/>
       <div className="chat-tabs" role="group" aria-label="Visualização do chat">
         <button type="button" aria-pressed={view === 'current'} onClick={() => setView('current')}>Conversa atual</button>
         <button type="button" aria-pressed={view === 'archive'} onClick={() => setView('archive')}>Conversas anteriores</button>
@@ -836,13 +869,6 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
     </div>
     <footer className="chat-footer">
       <div className="composer">
-        <div className="composer-modes" role="group" aria-label="Modo da mensagem">
-          <button type="button" aria-pressed={mode === 'question'} onClick={() => setMode('question')}>Perguntar</button>
-          <button type="button" aria-pressed={mode === 'analysis'} onClick={() => setMode('analysis')}>Analisar afirmação</button>
-        </div>
-        {mode === 'analysis' && <p className="analysis-mode-help" id="analysis-mode-help">
-          Envie uma frase verificável. A resposta traz classificação, justificativa e confiança estimada a partir das fontes.
-        </p>}
         {sendError && <p className="notice error" role="alert">{sendError}</p>}
         {pasteNotice && <p className="notice" role="status">{pasteNotice}</p>}
         {pendingSources && <p className="chat-status" role="status">Aguardando a indexação das fontes.</p>}
@@ -860,7 +886,7 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
               const pointer = event.nativeEvent instanceof PointerEvent ? event.nativeEvent.pointerType : ''
               setShowSources((visible) => pointer === 'mouse' || !visible)
             }} aria-expanded={showSources} aria-controls="chat-sources"><Paperclip size={16}/> Fontes</button>
-            {showSources && <ChatSources key={session} path={path} token={token} session={session} sources={sources}
+            {showSources && <ChatSources key={session} project={project.id} path={path} token={token} session={session} sources={sources}
               text={sourceText} setText={setSourceText} disabled={!session || archiving} busy={importing} setBusy={setImporting}
               changed={async (close) => {
                 if (close) {
@@ -872,10 +898,10 @@ function Chat({project, token, fail, open}: {project: Project; token: string; fa
               }} open={open}/>}
           </div>
           <form className="composer-message" onSubmit={submit}>
-            <textarea ref={composerInput} aria-label="Pergunta" aria-describedby={mode === 'analysis' ? 'analysis-mode-help' : undefined}
+            <textarea ref={composerInput} aria-label="Pergunta"
               enterKeyHint="send" value={question}
               onChange={(event) => { setQuestion(event.target.value); setPasteNotice('') }} maxLength={chatTextLimit}
-              placeholder={mode === 'analysis' ? 'Escreva a afirmação que deseja verificar…' : 'Escreva uma pergunta…'} rows={2}
+              placeholder="Escreva uma pergunta…" rows={2}
               onPaste={(event) => {
                 const pasted = event.clipboardData.getData('text/plain')
                 const {selectionStart, selectionEnd} = event.currentTarget
