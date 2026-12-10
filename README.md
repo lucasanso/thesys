@@ -37,6 +37,10 @@ Abra `http://127.0.0.1:8080`, entre com o token e crie um projeto.
 
 Envie o documento a ser auditado como **Tese** ou cole o texto na biblioteca. As teses passam pela extração de texto, e os documentos classificados como artigos compõem a base de evidências. Para auditar, ative o consentimento do projeto e selecione a tese e o escopo. Use **Prévia do escopo** para conferir páginas, trechos e artigos disponíveis antes de qualquer chamada ao modelo. No relatório, acompanhe chamadas, tokens e custo, filtre pendências, revise as classificações e exporte CSV ou JSON. A revisão humana pode acrescentar um trecho literal validado de um artigo da biblioteca.
 
+### Analisar padrões de escrita
+
+Em **Análise de estilo**, cole um trecho ou selecione páginas da biblioteca. A análise local apresenta sinais estilísticos e um índice por trecho. O percentual fica disponível quando o operador instala uma calibração validada para um corpus comparável. [Método e configuração](docs/analise-de-estilo.md)
+
 ### Controlar o custo do modelo
 
 O Thesys registra o consumo efetivo informado pelo provedor. O orçamento reserva capacidade antes de iniciar cada chamada e distingue consumo registrado de solicitações sem confirmação. A retomada reaproveita as afirmações já extraídas e os julgamentos gravados. Em reexecuções idênticas, o cache reutiliza extrações e respostas validadas dentro do mesmo projeto. Mudanças em texto, evidências, provedor ou modelo invalidam as entradas correspondentes. Se o provedor atualizar um modelo sob o mesmo identificador, altere `LLM_MODEL_REVISION` em `.env`. Para escolher um modelo mais econômico, compare a qualidade e o custo no mesmo [benchmark](docs/benchmark.md).

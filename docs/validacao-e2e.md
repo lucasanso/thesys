@@ -40,4 +40,4 @@ Na rodada de revisão, a primeira execução com o mesmo modelo real registrou 6
 
 Os testes exercitaram retomada após pausa, validação de trechos literais, isolamento entre usuários, resposta atrasada após trocar de projeto, índice vetorial, reconstrução do Qdrant e OCR de um PDF rasterizado. Um backup sintético criptografado foi restaurado em uma pasta separada, com verificação dos hashes dos PDFs, igualdade do relatório e recuperação após reconstruir os vetores em uma instância vazia do Qdrant.
 
-Os critérios de qualidade científica, latência e consumo de memória em produção dependem do corpus anotado, do provedor escolhido e do notebook de destino. As funções evolutivas de consulta bibliográfica externa, análise metodológica e estilística e comparação entre versões ainda estão pendentes.
+Os critérios de qualidade científica, latência e consumo de memória em produção dependem do corpus anotado, do provedor escolhido e do notebook de destino. A [análise de estilo](analise-de-estilo.md) tem avaliação separada. As funções evolutivas de consulta bibliográfica externa, análise metodológica e comparação entre versões ainda estão pendentes.

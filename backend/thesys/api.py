@@ -22,6 +22,7 @@ from .db import db, dump, identifier, initialize, original
 from .llm import (PROMPT_VERSION, STRING, Paused, array, cached_response, call, digest,
                   inference_identity, model, object_schema, save_response)
 from .retrieval import clear_vectors, retrieve
+from .style_analysis import MIN_SENTENCES, MIN_WORDS, VERSION as STYLE_VERSION, configured_calibration, inspect_excerpt, windows
 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
 MAX_FILES = 10
@@ -129,6 +130,24 @@ class Scope(BaseModel):
 class ChatRequest(BaseModel):
     question: TRIMMED = Field(min_length=1, max_length=2000)
     language: str = Field(default="português", min_length=2, max_length=40)
+
+
+class StyleRequest(BaseModel):
+    document: str | None = Field(default=None, min_length=1, max_length=100)
+    text: str | None = Field(default=None, min_length=1, max_length=60_000)
+    first: int = Field(default=1, ge=1, le=1500)
+    last: int | None = Field(default=None, ge=1, le=1500)
+    profile_confirmed: bool = False
+
+    @model_validator(mode="after")
+    def valid_source(self):
+        if (self.document is None) == (self.text is None) or (self.text is not None and not self.text.strip()):
+            raise ValueError("Selecione um documento ou informe um trecho em texto.")
+        if not self.first <= (self.last or self.first) <= self.first + 9:
+            raise ValueError("Selecione até 10 páginas consecutivas em ordem crescente.")
+        if not self.document and (self.first != 1 or self.last is not None):
+            raise ValueError("Intervalos de páginas exigem um documento.")
+        return self
 
 
 class ReviewEvidence(BaseModel):
@@ -306,6 +325,46 @@ def page_preview(document: str, page: int, user: User):
         if not page_data:
             raise HTTPException(404, "Página indisponível.")
         return dict(page_data)
+
+
+@app.post("/projects/{project}/style-analysis")
+def style_analysis(project: str, request: StyleRequest, user: User):
+    with db() as conn:
+        project_for(conn, project, user)
+        if request.document:
+            item = document_for(conn, request.document, user)
+            if item["project"] != project:
+                raise HTTPException(404, "Documento não encontrado.")
+            if item["status"] != "ready":
+                raise HTTPException(409, "Aguarde a extração do documento.")
+            last = request.last or request.first
+            pages = conn.execute("""SELECT number,text,review FROM pages WHERE document=?
+                                    AND number BETWEEN ? AND ? ORDER BY number""",
+                                 (item["id"], request.first, last)).fetchall()
+            if len(pages) != last - request.first + 1:
+                raise HTTPException(422, "O intervalo contém páginas fora do documento.")
+        else:
+            pages = [{"number": None, "text": request.text, "review": False}]
+    if sum(len(page["text"]) for page in pages) > 60_000:
+        raise HTTPException(413, "Selecione um intervalo com até 60 mil caracteres extraídos.")
+
+    calibration = configured_calibration()
+    active = calibration if request.profile_confirmed else None
+    results = []
+    for page in pages:
+        if page["review"]:
+            results.append({"page": page["number"], "start": None, "end": None, "excerpt": "", "words": 0,
+                            "sentences": 0, "score": None, "estimate": None, "signals": [], "reason": "extracao_em_revisao"})
+            continue
+        segments = list(windows(page["text"])) or [(0, 0, "")]
+        for start, end, excerpt in segments:
+            entry = inspect_excerpt(excerpt, active)
+            if entry["reason"] == "sem_calibracao" and calibration:
+                entry["reason"] = "perfil_nao_confirmado"
+            results.append({"page": page["number"], "start": start, "end": end, "excerpt": excerpt, **entry})
+    return {"version": STYLE_VERSION, "minimum_words": MIN_WORDS, "minimum_sentences": MIN_SENTENCES,
+            "calibration": {"corpus": calibration["corpus"], **calibration["validation"]} if calibration else None,
+            "results": results}
 
 
 @app.get("/projects/{project}/audits")

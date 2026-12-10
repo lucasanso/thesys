@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, CircleHelp, FileText,
+  Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, CircleHelp, FileText,
   FolderOpen, LibraryBig, LockKeyhole, LogOut, MessageSquare, Plus, ScanText, Send, Settings2, Upload, X,
 } from 'lucide-react'
 import {
@@ -9,6 +9,7 @@ import {
   type Run, type Source, type Verdict,
 } from './client'
 import './style.css'
+import { StyleAnalysis } from './StyleAnalysis'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -19,6 +20,7 @@ const tabs = [
   {key: 'overview', label: 'Visão geral', icon: FolderOpen},
   {key: 'library', label: 'Biblioteca', icon: LibraryBig},
   {key: 'audit', label: 'Auditorias', icon: ScanText},
+  {key: 'style', label: 'Análise de estilo', icon: Activity},
   {key: 'chat', label: 'Chat', icon: MessageSquare},
   {key: 'settings', label: 'Configurações', icon: Settings2},
 ] as const
@@ -196,6 +198,7 @@ function App() {
         : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={setTab} openRun={openRun}/>
         : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}/>
         : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={setSource}/>
+        : tab === 'style' ? <StyleAnalysis key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : tab === 'settings' ? <Settings project={project} token={token} fail={fail} update={(updated) => setProjects((old) => old.map((p) => p.id === updated.id ? updated : p))}
           remove={() => { const remaining = projects.filter((item) => item.id !== projectId); setProjects(remaining); chooseProject(remaining[0]?.id ?? '') }}/>
         : <Audits key={projectId} project={project} documents={documents} runs={runs} report={report} runId={runId} token={token}
