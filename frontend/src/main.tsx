@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChevronDown, FileText,
@@ -180,8 +180,9 @@ function App() {
   </div></main>
 
   const onTool = toolTabs.some((item) => item.key === tab)
+  const chatOpen = Boolean(project && tab === 'chat')
   function navigate(target: Tab) { setTab(target); setError('') }
-  return <div className="workspace">
+  return <div className={chatOpen ? 'workspace workspace-chat' : 'workspace'}>
     <aside className="sidebar">
       <div className="brand"><Mark/><strong>Thesys</strong></div>
       <div className="project-select">
@@ -209,7 +210,7 @@ function App() {
       </div>
     </aside>
     <main className="main">
-      <div className="content">
+      <div className={chatOpen ? 'content content-chat' : 'content'}>
         {error && <div className="notice error" role="alert">{error}<button className="icon" onClick={() => setError('')} aria-label="Fechar aviso"><X size={16}/></button></div>}
         {newProject && <Panel title="Novo projeto" action={<button className="icon" onClick={() => setNewProject(false)} aria-label="Fechar"><X size={18}/></button>}>
           <form className="inline-form" onSubmit={makeProject}><label>Nome do projeto<input name="name" maxLength={100} required autoFocus/></label><button className="primary">Criar projeto</button></form>
@@ -563,34 +564,82 @@ function Audits({project, documents, runs, report, runId, token, choose, back, r
 function Chat({project, token, fail, open}: {project: Project; token: string; fail: Fail; open: (source: Source) => void}) {
   const [items, setItems] = useState<Conversation[]>([])
   const [question, setQuestion] = useState('')
-  const [language, setLanguage] = useState('português')
-  const [busy, setBusy] = useState(false)
+  const [pendingQuestion, setPendingQuestion] = useState('')
+  const [loadingHistory, setLoadingHistory] = useState(true)
   const [sendError, setSendError] = useState('')
+  const transcript = useRef<HTMLDivElement>(null)
+  const followLatest = useRef(true)
+  const busy = Boolean(pendingQuestion)
+  const canSend = !busy && !loadingHistory && Boolean(question.trim())
   const path = '/projects/' + project.id + '/chat'
   useEffect(() => { let active = true; void json<Conversation[]>(path, token).then((history) => {
     if (active) setItems(history)
-  }).catch(fail); return () => { active = false } }, [path, token, fail])
-  return <>
-    <div className="page-heading"><div><h1>Chat</h1><p>Consulte sua biblioteca e abra a fonte original das evidências.</p></div></div>
-    <Panel title="Conversa">
-      {!items.length && <div className="empty"><MessageSquare size={30}/><h3>O que você quer verificar?</h3><p>Inclua o autor, ano ou DOI quando souber a referência.</p></div>}
-      <div className="messages" aria-live="polite">{items.map((item, i) => <div className="turn" key={i}>
-        <div className="question">{item.question}</div><div className="answer"><p>{item.response.text}</p>
-          {item.response.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/></div>)}</div></div>)}
-      {busy && <p role="status">Buscando evidências…</p>}</div>
-      <form className="stack composer" onSubmit={async (event) => {
-        event.preventDefault(); if (busy || !question.trim()) return; setBusy(true); setSendError('')
-        try { const answer = await ask(path, token, question.trim(), language); setItems((old) => [...old, {question: question.trim(), response: answer}]); setQuestion('') }
-        catch (reason) { setSendError(reason instanceof Error ? reason.message : 'O chat não conseguiu enviar a pergunta.') }
-        finally { setBusy(false) }
-      }}>
+  }).catch((reason) => { if (active) fail(reason) }).finally(() => {
+    if (active) setLoadingHistory(false)
+  }); return () => { active = false } }, [path, token, fail])
+  useLayoutEffect(() => {
+    const node = transcript.current
+    if (node && followLatest.current) node.scrollTop = node.scrollHeight
+  }, [items, pendingQuestion])
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!canSend) return
+    const sent = question.trim()
+    followLatest.current = true
+    setPendingQuestion(sent)
+    setSendError('')
+    try {
+      const response = await ask(path, token, sent)
+      setItems((old) => [...old, {question: sent, response}])
+      setQuestion('')
+    } catch (reason) {
+      setSendError(reason instanceof Error ? reason.message : 'O chat não conseguiu enviar a pergunta.')
+    } finally {
+      setPendingQuestion('')
+    }
+  }
+
+  return <section className="chat-window" aria-labelledby="chat-title">
+    <header className="chat-header"><MessageSquare size={19}/><h1 id="chat-title">Chat</h1></header>
+    <div className="chat-transcript" ref={transcript} tabIndex={0} aria-label="Histórico da conversa" onScroll={(event) => {
+      const {scrollHeight, scrollTop, clientHeight} = event.currentTarget
+      followLatest.current = scrollHeight - scrollTop - clientHeight < 64
+    }}>
+      {loadingHistory ? <p className="chat-empty" role="status">Carregando conversa…</p>
+        : !items.length && !busy && <div className="chat-empty">
+          <Mark/><h2>O que você quer verificar?</h2><p>Pergunte sobre os artigos da sua biblioteca.</p>
+        </div>}
+      <div className="messages" role="log" aria-label="Mensagens">
+        {items.map((item, i) => <div className="turn" key={i}>
+          <div className="question">{item.question}</div>
+          <div className="answer"><p>{item.response.text}</p>
+            {item.response.evidence.map((evidence, j) => <div className="citation" key={j}>
+              <blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/>
+            </div>)}
+          </div>
+        </div>)}
+        {busy && <div className="turn"><div className="question">{pendingQuestion}</div>
+          <p className="chat-status" role="status">Buscando evidências…</p></div>}
+      </div>
+    </div>
+    <footer className="chat-footer">
+      <form className="composer" onSubmit={submit}>
         {sendError && <p className="notice error" role="alert">{sendError}</p>}
-        <label>Pergunta<textarea value={question} onChange={(e) => setQuestion(e.target.value)} maxLength={2000} placeholder="Ex. Quais limitações o artigo relata?" rows={3} required/></label>
-        <div className="composer-actions"><label>Idioma da resposta<input value={language} onChange={(e) => setLanguage(e.target.value)} minLength={2} maxLength={40} required/></label>
-          <button className="primary" disabled={busy}><Send size={16}/> Enviar</button></div>
+        <div className="composer-box">
+          <textarea aria-label="Pergunta" enterKeyHint="send" value={busy ? '' : question} readOnly={busy}
+            onChange={(event) => setQuestion(event.target.value)} maxLength={2000} placeholder="Escreva uma pergunta…" rows={2}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              event.preventDefault()
+              if (canSend && !event.repeat) event.currentTarget.form?.requestSubmit()
+            }}/>
+          <button className="primary composer-send" aria-label="Enviar" title="Enviar" disabled={!canSend}><Send size={18}/></button>
+        </div>
+        <small className="composer-hint">Enter para enviar · Shift+Enter para nova linha</small>
       </form>
-    </Panel>
-  </>
+    </footer>
+  </section>
 }
 
 function Settings({project, token, fail, update, remove}: {

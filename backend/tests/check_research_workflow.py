@@ -113,20 +113,36 @@ def check(url, token, folder, chromium, verify_crossref):
             page.get_by_role("button", name="Consultar registro", exact=True).click()
             expect(page.get_by_text("Markus Aspelmeyer", exact=False)).to_be_visible()
             page.get_by_role("button", name="Chat", exact=True).click()
-            question = "Qual artigo menciona Measured measurement e o DOI 10.1038/nphys1170?"
             question_field = page.get_by_role("textbox", name="Pergunta", exact=True)
             send = page.get_by_role("button", name="Enviar", exact=True)
-            question_field.fill(question)
+            expect(page.get_by_label("Idioma da resposta")).to_have_count(0)
+            expect(send).to_be_disabled()
+            first_line = "Qual artigo menciona Measured measurement?"
+            second_line = "Confira o DOI 10.1038/nphys1170."
+            question = f"{first_line}\n{second_line}"
+            sent_questions = []
 
             def incomplete_answer(route):
                 if route.request.method == "POST":
+                    sent_questions.append(route.request.post_data_json)
                     route.fulfill(status=200, content_type="application/json", body='{"text":')
                 else:
                     route.continue_()
 
             page.route("**/api/projects/*/chat", incomplete_answer)
-            send.click()
+            question_field.fill("  ")
+            question_field.press("Enter")
+            question_field.fill(first_line)
+            question_field.press("End")
+            question_field.press("Shift+Enter")
+            expect(question_field).to_have_value(first_line + "\n")
+            assert not sent_questions
+            question_field.press("End")
+            page.keyboard.insert_text(second_line)
+            expect(question_field).to_have_value(question)
+            question_field.press("Enter")
             expect(page.get_by_role("alert")).to_have_text("O chat recebeu uma resposta incompleta ou em formato inesperado.")
+            assert sent_questions == [{"question": question}]
             expect(question_field).to_have_value(question)
             page.unroute("**/api/projects/*/chat", incomplete_answer)
 
@@ -138,6 +154,14 @@ def check(url, token, folder, chromium, verify_crossref):
             page.get_by_role("button", name="artigo-doi.pdf · p. 1", exact=True).click()
             expect(page.get_by_role("dialog", name="Visualizador de evidência").get_by_label("Página 1 do PDF")).to_be_visible()
             page.keyboard.press("Escape")
+            expect(question_field).to_have_value("")
+            for width, height in ((1280, 850), (390, 844)):
+                page.set_viewport_size({"width": width, "height": height})
+                composer = page.locator(".composer-box").bounding_box()
+                assert composer and composer["y"] + composer["height"] <= height
+                assert composer["width"] >= min(360, width - 24)
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            page.set_viewport_size({"width": 1280, "height": 850})
 
         page.locator(".nav-tools summary").click()
         page.get_by_role("button", name="Análise de estilo", exact=True).click()

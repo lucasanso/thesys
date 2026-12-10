@@ -82,9 +82,9 @@ export async function json<T>(path: string, token: string, method?: string, body
   }) as Promise<T>
 }
 
-export async function ask(path: string, token: string, question: string, language: string) {
+export async function ask(path: string, token: string, question: string) {
   const response = await request(path, token, {
-    method: 'POST', headers: {Accept: 'application/json'}, body: JSON.stringify({question, language}),
+    method: 'POST', headers: {Accept: 'application/json'}, body: JSON.stringify({question}),
   })
   const content = await response.text().catch((error) => {
     throw new Error('A conexão foi interrompida enquanto o chat recebia a resposta.', {cause: error})
