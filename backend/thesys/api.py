@@ -1289,6 +1289,16 @@ def review(audit: str, claim: str, request: Review, user: User):
     return reviewed
 
 
+@app.get("/audits/{audit}/diagnostic")
+def diagnostic(audit: str, user: User):
+    """Diagnostic report of one analysis (results, failures, model calls, timings and log errors) in Markdown."""
+    with db() as conn:
+        audit_for(conn, audit, user)
+    from .run_report import report as diagnostic_report
+    return Response(diagnostic_report(audit), media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="thesys-diagnostico-{audit}.md"'})
+
+
 @app.get("/audits/{audit}/export/{format}")
 def export(audit: str, format: Literal["csv", "json", "pdf", "docx"], user: User, chapter: str | None = None):
     with db() as conn:

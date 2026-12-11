@@ -33,3 +33,20 @@ def test_report_gathers_results_and_persistent_log(tmp_path, monkeypatch):
                 handler.close()
     assert "sem_trechos_recuperados 1" in text and "Sem evidência: 1" in text
     assert "Semantic retrieval failed" in text and "Unrelated" not in text
+
+
+def test_diagnostic_endpoint_requires_the_owner(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from thesys import api, db as database
+    monkeypatch.setattr(database, "DATA", tmp_path)
+    monkeypatch.setenv("THESYS_USERS", database.dump({"a": "token-diagnostico-a-0123456789", "b": "token-diagnostico-b-0123456789"}))
+    with TestClient(api.app, headers={"Authorization": "Bearer token-diagnostico-a-0123456789"}) as client:
+        project = client.post("/projects", json={"name": "P"}).json()["id"]
+        with database.db() as conn:
+            conn.execute("INSERT INTO documents(id,project,kind,format,name,sha,status) VALUES('t',?,'thesis','pdf','T','x','ready')", (project,))
+            conn.execute("""INSERT INTO audits(id,project,document,scope,corpus,bibliography,model,prompt,status)
+                            VALUES('a1',?,'t','{}','[]','','m','p','completed')""", (project,))
+        response = client.get("/audits/a1/diagnostic")
+        assert response.status_code == 200 and "# Relatório da análise a1" in response.text
+        other = client.get("/audits/a1/diagnostic", headers={"Authorization": "Bearer token-diagnostico-b-0123456789"})
+        assert other.status_code == 404
