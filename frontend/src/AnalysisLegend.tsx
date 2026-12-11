@@ -11,6 +11,8 @@ const meanings: Record<typeof labels[number], string> = {
   parcial: 'As fontes confirmam apenas parte da afirmação.',
   contraditória: 'Uma fonte apresenta evidência incompatível com a afirmação.',
   'não sustentada': 'A fonte pertinente não oferece base para a afirmação.',
+  'fora do escopo da fonte': 'A referência localizada trata de outra população, medida ou condição.',
+  'fonte não disponível': 'A fonte citada precisa ser importada ou identificada na biblioteca.',
   indeterminada: 'A evidência disponível é insuficiente para concluir.',
   [plagiarismRisk]: 'Trecho sem aspas coincide com um artigo indexado. Confira a atribuição.',
   [quotedOverlap]: 'Trecho entre aspas coincide com um artigo indexado.',

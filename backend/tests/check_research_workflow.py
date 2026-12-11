@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 from pathlib import Path
+from zipfile import ZipFile
 
 import pymupdf
 from playwright.sync_api import expect, sync_playwright
@@ -113,7 +114,8 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(page.get_by_role("main").get_by_text("Risco de plágio", exact=True)).to_be_visible()
         legend = page.locator(".sidebar .analysis-legend")
         expect(legend.locator("dt")).to_have_text([
-            "sustentada", "parcial", "contraditória", "não sustentada", "indeterminada",
+            "sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte",
+            "fonte não disponível", "indeterminada",
             "Risco de plágio", "Coincidência literal entre aspas",
         ])
         expect(legend.get_by_text("As fontes confirmam a afirmação.", exact=True)).to_be_visible()
@@ -130,6 +132,14 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(page.get_by_role("heading", name="Relatório de análise profunda")).to_be_visible(timeout=30_000)
         page.get_by_text("Sinais de escrita e estimativa estilística", exact=True).click(timeout=30_000)
         expect(page.get_by_text("Índice estilístico", exact=False)).to_be_visible()
+        with page.expect_download() as pdf_download:
+            page.get_by_role("button", name="PDF", exact=True).click()
+        with pymupdf.open(pdf_download.value.path()) as exported:
+            assert "Relatório de auditoria Thesys" in exported[0].get_text()
+        with page.expect_download() as docx_download:
+            page.get_by_role("button", name="DOCX", exact=True).click()
+        with ZipFile(docx_download.value.path()) as exported:
+            assert "Relatório de auditoria Thesys" in exported.read("word/document.xml").decode()
         page.get_by_role("button", name="Auditorias", exact=True).click()
         page.get_by_label("Filtrar por tipo de material").select_option("thesis")
         page.get_by_label("Filtrar por idioma").select_option("pt")

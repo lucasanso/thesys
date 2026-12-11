@@ -1,4 +1,5 @@
 """Compare every extracted target passage with every selected source batch."""
+import logging
 import re
 from decimal import Decimal
 from itertools import chain
@@ -8,9 +9,11 @@ from pydantic import ValidationError
 from .audit import CLASSES, Judgment, Quote, excerpt_spans, indeterminate, literal_evidence, normalize
 from .confidence import estimate_confidence
 from .db import dump
-from .llm import BOOLEAN, STRING, Paused, array, cached_response, call, digest, object_schema, save_response
+from .evidence import MODEL_CLASSES
+from .llm import BOOLEAN, STRING, InvalidJSON, Paused, Refused, Truncated, array, cached_response, call, digest, object_schema, save_response
 
 VERSION = "comparison-1"
+LOG = logging.getLogger(__name__)
 EVIDENCE_SCOPES = ("direto", "parcial", "incompatível", "incerto")
 RATE = re.compile(r"(?<![\w.,])[+−-]?\d+(?:[.,]\d+)?\s*%")
 QUALIFIED_RATE = re.compile(
@@ -194,8 +197,9 @@ def source_batches(conn, corpus):
         yield batch
 
 
-def compare_batch(run, target, rows, *, purpose="comparison", second_reading=False, target_excerpt=None):
-    aliases = {str(index): row for index, row in enumerate(rows, 1)}
+def compare_batch(run, target, rows, *, purpose="comparison", second_reading=False, target_excerpt=None, tiebreak=False):
+    order = [*rows[1::2], *rows[::2]] if tiebreak else list(reversed(rows)) if second_reading else rows
+    aliases = {str(index): row for index, row in enumerate(order, 1)}
     payload = {"material": target, "sources": [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]}
     deep = purpose == "deep_analysis"
     original_excerpt = deep and target_excerpt is None
@@ -203,16 +207,16 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
     if deep:
         if original_excerpt:
             payload["original_excerpt"] = True
-            revision = f"{run['prompt']}:original-excerpt-1"
+            revision = f"{run['prompt']}:original-excerpt-2"
         else:
             payload["target_excerpt"] = target_excerpt
-            revision = f"{run['prompt']}:evidence-scope-6"
-    key, cached = cached_response(run["project"], purpose, revision, [payload, rows, second_reading])
+            revision = f"{run['prompt']}:evidence-scope-7"
+    key, cached = cached_response(run["project"], purpose, revision, [payload, rows, second_reading, tiebreak])
     if cached is not None:
         return cached
-    schema = object_schema(verdict={"type": "string", "enum": list(CLASSES)},
+    schema = object_schema(verdict={"type": "string", "enum": list(MODEL_CLASSES)},
                            evidence={**array(object_schema(chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING)),
-                                     "minItems": 1, "maxItems": 3},
+                                     "maxItems": 3},
                            rationale=STRING, recommendation=STRING, needs_review=BOOLEAN,
                            issue_types=array(STRING), missing_information=array(STRING))
     if deep:
@@ -254,23 +258,46 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
             "pertinente contiver informação que não justifique a alegação; silêncio ou falta de contexto é indeterminada. "
             "Justifique em português em até duas frases, citando população, medida e valores relevantes."
         )
-    if second_reading:
+    instruction += " Para indeterminada, evidence pode ser vazio se não houver passagem pertinente. Explique a lacuna em rationale."
+    if tiebreak:
+        instruction += " Faça uma leitura independente. Confira se a população, a medida e o desenho do estudo são comparáveis."
+    elif second_reading:
         instruction += " Faça uma segunda leitura e confira separadamente o escopo e os resultados numéricos."
+    failure = "A avaliação não produziu uma citação que pudesse ser conferida no texto da fonte."
+
+    def rejected(attempt, code):
+        LOG.info("Judgment rejected %s", dump({"run_id": run["id"], "page": run.get("current_page"), "step": purpose,
+                                               "attempt": attempt + 1, "code": code}))
+
     for attempt in range(2):
         retry = " Copie a citação exatamente como aparece na fonte, sem alterar pontuação ou números." if attempt else ""
-        raw = call(run["project"], run["id"], purpose, instruction + retry, payload, schema)
         try:
+            raw = call(run["project"], run["id"], purpose, instruction + retry, payload, schema,
+                       **({"page": run["current_page"]} if run.get("current_page") else {}))
             judgment = Judgment.model_validate(raw)
         except ValidationError:
+            failure = "O modelo devolveu um julgamento fora do formato esperado."
+            rejected(attempt, "schema_invalido")
+            continue
+        except (InvalidJSON, Refused, Truncated) as error:
+            failure = str(error)
+            rejected(attempt, error.code)
             continue
         checks = raw.get("scope_checks") if deep else None
         scope_match = scope_of(checks) if deep else None
         if deep and (not scope_match or checks.get("result_form") not in {"percentuais pontuais", "outro"}):
+            failure = "O modelo não descreveu o escopo da evidência no formato esperado."
+            rejected(attempt, "escopo_invalido")
+            continue
+        if any(item.chunk_id not in aliases for item in judgment.evidence):
+            failure = "O modelo indicou um identificador de fonte que não existe na busca."
+            rejected(attempt, "fonte_id_invalido")
             continue
         evidence = literal_evidence([
             Quote(chunk_id=aliases.get(item.chunk_id, {}).get("id", ""), quote=item.quote) for item in judgment.evidence
         ], rows, allow_short_source=True)
-        if judgment.verdict in CLASSES and evidence and judgment.rationale.strip() and not any(e["review_required"] for e in evidence):
+        if (judgment.verdict in MODEL_CLASSES and (evidence or (evidence == [] and judgment.verdict == "indeterminada"))
+                and judgment.rationale.strip() and not any(e["review_required"] for e in evidence)):
             result = {**judgment.model_dump(), "evidence": evidence}
             if deep:
                 result["scope_match"] = scope_match
@@ -292,6 +319,7 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
                             result.update(verdict="contraditória", scope_match="direto",
                                           rationale=f"A afirmação informa {claimed} e a fonte informa {reported} para a mesma medida.",
                                           recommendation="Confira o percentual e corrija a afirmação com base no artigo.",
+                                          numeric_comparison={"target": original, "source": quote, "claimed": claimed, "reported": reported},
                                           issue_types=["divergência numérica"], missing_information=[], needs_review=True)
                         elif confirmed_scope:
                             result.update(verdict="sustentada", scope_match="direto",
@@ -305,10 +333,12 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
                             result.update(issue_types=[], missing_information=[], **limits)
             save_response(run["project"], key, result)
             return result
+        failure = "A avaliação não produziu uma citação que pudesse ser conferida no texto da fonte."
+        rejected(attempt, "evidencia_invalida")
     if deep:
         return {"verdict": "indeterminada", "scope_match": "incerto", "evidence": [],
-                "rationale": "A avaliação não produziu uma citação que pudesse ser conferida no texto da fonte."}
-    raise Paused("O modelo não devolveu evidência verificável para um bloco. Retome para tentar novamente.")
+                "rationale": failure}
+    raise Paused(f"{failure} Retome para tentar novamente.")
 
 
 def comparison_finding(run, part, index, batches):

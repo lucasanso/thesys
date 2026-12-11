@@ -3,12 +3,14 @@ import os
 import re
 import unicodedata
 from hashlib import sha256
-from functools import lru_cache
+from functools import lru_cache, wraps
+from contextvars import ContextVar
 
 from .db import db, dump
 from .llm import Paused
 
 LOG = logging.getLogger(__name__)
+QUERY_VECTORS = ContextVar("audit_query_vectors", default=None)
 
 REFERENCES = re.compile(r"(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references|referências(?: bibliográficas)?|bibliografia)\s*$")
 HEADINGS = re.compile(
@@ -174,6 +176,29 @@ def clear_vectors(project, document=None):
         ])), wait=True)
 
 
+def query_embedding_scope(func):
+    @wraps(func)
+    def scoped(*args, **kwargs):
+        token = QUERY_VECTORS.set({})
+        try:
+            return func(*args, **kwargs)
+        finally:
+            QUERY_VECTORS.reset(token)
+    return scoped
+
+
+def query_vector(query):
+    cache = QUERY_VECTORS.get()
+    if cache is not None and query in cache:
+        return cache[query]
+    encoder = embedding()
+    vectors = encoder.embed("query: " + query) if EMBEDDING == "intfloat/multilingual-e5-small" else encoder.query_embed(query)
+    vector = next(iter(vectors)).tolist()
+    if cache is not None:
+        cache[query] = vector
+    return vector
+
+
 def semantic_ids(project, query, documents, limit):
     if not os.environ.get("QDRANT_URL"):
         return []
@@ -181,10 +206,7 @@ def semantic_ids(project, query, documents, limit):
     client = vector_client()
     if not client.collection_exists(COLLECTION):
         raise RuntimeError("Índice vetorial indisponível.")
-    encoder = embedding()
-    vectors = encoder.embed("query: " + query) if EMBEDDING == "intfloat/multilingual-e5-small" else encoder.query_embed(query)
-    vector = next(iter(vectors)).tolist()
-    hits = client.query_points(COLLECTION, query=vector, limit=limit, query_filter=models.Filter(must=[
+    hits = client.query_points(COLLECTION, query=query_vector(query), limit=limit, query_filter=models.Filter(must=[
         models.FieldCondition(key="project", match=models.MatchValue(value=project)),
         models.FieldCondition(key="document", match=models.MatchAny(any=documents))
     ])).points
@@ -236,7 +258,8 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
     if ordered and use_reranker:
         try:
             scores = reranker().rerank(query, [row["text"] for row in ordered], batch_size=4)
-            ordered = [row for _, row in sorted(zip(scores, ordered), key=lambda pair: pair[0], reverse=True)]
+            ordered = [{**row, "rerank_score": round(float(score), 4)}
+                       for score, row in sorted(zip(scores, ordered), key=lambda pair: pair[0], reverse=True)]
         except Exception as error:
             LOG.warning("Reranking failed project=%s type=%s", project, type(error).__name__)
             if not allow_lexical_fallback:

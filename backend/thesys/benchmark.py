@@ -1,11 +1,13 @@
 """Evaluate retrieval and recorded classifications against a local annotated JSON set."""
 import argparse
 import json
+import os
 import random
 from collections import Counter
 from pathlib import Path
 
 from .audit import CLASSES
+from .calibration import expected_error, fit_calibration
 from .db import db
 from .retrieval import retrieve
 
@@ -30,13 +32,14 @@ def interval(samples):
 
 def score(items):
     hits = [item["recall"] for item in items if item["recall"] is not None]
+    top_eight = [item["recall_at_8"] for item in items if item.get("recall_at_8") is not None]
     pairs = [(item["verdict"], item["prediction"]) for item in items]
     macro, contradiction = classification(pairs)
-    return (sum(hits) / len(hits) if hits else None, macro, contradiction)
+    return (sum(hits) / len(hits) if hits else None, sum(top_eight) / len(top_eight) if top_eight else None, macro, contradiction)
 
 
 def aggregate(items):
-    names = ("recall_at_20", "macro_f1", "contradiction_precision")
+    names = ("recall_at_20", "recall_at_8", "macro_f1", "contradiction_precision")
     rng = random.Random(4680)
     by_group = {}
     for item in items:
@@ -44,13 +47,21 @@ def aggregate(items):
     groups = list(by_group)
     draws = [score([item for group in rng.choices(groups, k=len(groups)) for item in by_group[group]])
              for _ in range(1000)] if groups else []
+    bands = {}
+    for low, high in ((0, 54), (55, 74), (75, 100)):
+        sample = [item for item in items if (value := item.get("confidence")) is not None and low <= value <= high]
+        bands[f"{low}-{high}"] = {"sample": len(sample), "accuracy":
+                                sum(item["prediction"] == item["verdict"] for item in sample) / len(sample) if sample else None}
     return {"sample": len(items), "retrieval_sample": sum(item["recall"] is not None for item in items),
             "groups": len(groups), "missing_predictions": sum(item["prediction"] is None for item in items),
+            "confidence_bands": bands, "fallback_rate": sum(bool(item.get("fallback")) for item in items) / len(items) if items else None,
+            "ece": expected_error([(item["confidence"] / 100, item["prediction"] == item["verdict"])
+                                   for item in items if item.get("confidence") is not None]),
             "metrics": {name: {"value": score(items)[index], "ci_95": interval([draw[index] for draw in draws])}
                         for index, name in enumerate(names)}}
 
 
-def run_benchmark(project, annotation):
+def run_benchmark(project, annotation, *, calibrate=False):
     with db() as conn:
         run = conn.execute("SELECT corpus,status FROM audits WHERE id=? AND project=?",
                            (annotation["audit"], project)).fetchone()
@@ -60,7 +71,7 @@ def run_benchmark(project, annotation):
         existing_pages = {(row[0], row[1]) for row in conn.execute("""
             SELECT p.document,p.number FROM pages p JOIN documents d ON d.id=p.document WHERE d.project=?
         """, (project,))}
-        predictions = {row[0]: json.loads(row[1])["verdict"] for row in conn.execute("""
+        predictions = {row[0]: json.loads(row[1]) for row in conn.execute("""
             SELECT r.claim_id,r.payload FROM results r JOIN audits a ON a.id=r.audit
             WHERE a.id=? AND a.project=?
         """, (annotation["audit"], project))}
@@ -76,8 +87,20 @@ def run_benchmark(project, annotation):
             raise ValueError("A anotação contém uma página inexistente.")
         candidates = retrieve(project, item["claim"], docs, candidate_limit=20, limit=20) if expected else []
         locations = {(row["document"], row["page"]) for row in candidates}
+        first_pages = {(row["document"], row["page"]) for row in candidates[:8]}
+        prediction = predictions.get(item.get("claim_id"), {})
+        confidence = prediction.get("confidence", {})
         cases.append({**item, "recall": len(locations & expected) / len(expected) if expected else None,
-                      "prediction": predictions.get(item.get("claim_id"))})
+                      "recall_at_8": len(first_pages & expected) / len(expected) if expected else None,
+                      "prediction": prediction.get("verdict"), "confidence": confidence.get("score"),
+                      "raw_confidence": confidence.get("base_score", confidence.get("score")),
+                      "fallback": prediction.get("extraction_issue") is not None
+                      or prediction.get("extraction_status") in {"localizacao_nao_confirmada", "trecho_original"}})
+    if calibrate:
+        records = [{"group": row["group"], "score": row["raw_confidence"], "correct": row["prediction"] == row["verdict"]}
+                   for row in cases if row["raw_confidence"] is not None]
+        return {**fit_calibration(records), "model": os.environ.get("LLM_MODEL", ""),
+                "revision": os.environ.get("LLM_MODEL_REVISION", "")}
     subsets = {}
     for item in cases:
         for field in ("language", "type"):
@@ -85,13 +108,55 @@ def run_benchmark(project, annotation):
     return {"overall": aggregate(cases), "subsets": {label: aggregate(items) for label, items in subsets.items()}}
 
 
+def reviewed_annotations(project, audit):
+    with db() as conn:
+        run = conn.execute("SELECT document,scope,corpus FROM audits WHERE id=? AND project=? AND status='completed'",
+                           (audit, project)).fetchone()
+        if not run:
+            raise ValueError("Selecione uma auditoria concluída deste projeto.")
+        corpus = {row["id"] for row in json.loads(run["corpus"])}
+        scope = json.loads(run["scope"])
+        reviewed = conn.execute("SELECT claim_id,payload,review FROM results WHERE audit=? AND review IS NOT NULL", (audit,))
+        cases = []
+        for row in reviewed:
+            prediction, review = json.loads(row["payload"]), json.loads(row["review"])
+            evidence = [review["evidence"]] if review.get("evidence") and review["evidence"]["document"] in corpus else []
+            cases.append({"claim_id": row["claim_id"], "claim": prediction["claim"], "group": run["document"],
+                          "language": scope.get("language", "und"), "type": scope.get("material_kind", "thesis"),
+                          "verdict": review["verdict"], "false_positive": bool(review.get("false_positive")),
+                          "evidence": [{k: item[k] for k in ("document", "page")} for item in evidence],
+                          "cited_documents": [item["document"] for item in evidence]})
+        return {"audit": audit, "cases": cases}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project")
-    parser.add_argument("annotations", type=Path)
+    parser.add_argument("annotations", type=Path, nargs="?")
+    parser.add_argument("--max-fallback", type=float)
+    parser.add_argument("--max-ece", type=float)
+    parser.add_argument("--min-recall-at-8", type=float)
+    parser.add_argument("--from-reviews", metavar="AUDIT")
+    parser.add_argument("--calibrate", action="store_true")
     args = parser.parse_args()
-    result = run_benchmark(args.project, json.loads(args.annotations.read_text()))
+    if args.from_reviews:
+        print(json.dumps(reviewed_annotations(args.project, args.from_reviews), ensure_ascii=False, indent=2))
+        return
+    if args.annotations is None:
+        parser.error("indique um arquivo de anotações ou --from-reviews")
+    result = run_benchmark(args.project, json.loads(args.annotations.read_text()), calibrate=args.calibrate)
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.calibrate:
+        raise SystemExit(0 if result["ece"] <= .10 else 1)
+    fallback = result["overall"]["fallback_rate"]
+    if args.max_fallback is not None and (fallback is None or fallback > args.max_fallback):
+        raise SystemExit(1)
+    calibration = result["overall"]["ece"]
+    if args.max_ece is not None and (calibration is None or calibration > args.max_ece):
+        raise SystemExit(1)
+    recall = result["overall"]["metrics"]["recall_at_8"]["value"]
+    if args.min_recall_at_8 is not None and (recall is None or recall < args.min_recall_at_8):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

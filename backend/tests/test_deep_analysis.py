@@ -103,12 +103,12 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
     attempts = []
     retry_started = False
 
-    def extract(project, run, name, instruction, payload, schema):
+    def extract(project, run, name, instruction, payload, schema, **_):
         attempts.append(payload["thesis_excerpt"])
         if retry_started or unaffected in payload["thesis_excerpt"][0]["text"]:
             return {"claims": [{"claim": payload["thesis_excerpt"][0]["text"], "first_span": "1", "last_span": "1",
                                 "citation": ""}]}
-        if len(attempts) <= 2:
+        if len(attempts) == 1:
             return {"claims": [invalid]}
         return {"claims": [{"claim": valid, "first_span": "1", "last_span": "1", "citation": "Autor inexistente, 2020"},
                            invalid]}
@@ -146,7 +146,7 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         assert client.post(report + "/resume").status_code == 202 and worker.process_once()
         result = client.get(report + "/results").json()
         assert result["status"] == "completed" and result["pages_processed"] == 3
-        assert len(attempts) == 5
+        assert len(attempts) == 3
         pending = [row for row in result["results"] if row.get("extraction_status") == "localizacao_nao_confirmada"]
         assert {row["location"]["page"] for row in pending} == {2}
         assert all(row["verdict"] == "indeterminada" and not row["evidence"] and row["needs_review"] for row in pending)
@@ -160,13 +160,13 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         reviewed = client.put(report + f"/results/{reused['claim_id']}/review",
                               json={"verdict": "indeterminada", "note": "Conferência humana."}).raise_for_status().json()
         retry_started = True
-        created = client.post(report + "/retry-locations")
+        created = client.post(report + "/retry-locations?part=1")
         assert created.status_code == 202 and created.json()["id"] != queued.json()["id"]
-        assert client.post(report + "/retry-locations").json() == created.json()
+        assert client.post(report + "/retry-locations?part=1").json() == created.json()
         assert worker.process_once()
         fixed = client.get(f"/audits/{created.json()['id']}/results").json()
         assert fixed["status"] == "completed" and fixed["pages_processed"] == 3
-        assert len(attempts) == 6
+        assert len(attempts) == 4
         assert [row["extraction_status"] for row in fixed["results"] if row.get("extraction_status")] == ["trecho_original"]
         copied, = [row for row in fixed["results"] if row["location"]["page"] == 3]
         assert copied["review"] == reviewed
@@ -407,6 +407,8 @@ def test_conflicting_readings_keep_both_evidence_quotes_without_a_conclusive_ver
     monkeypatch.setattr(deep_analysis, "retrieve", lambda *args, **kwargs: rows)
 
     def compare(run, target, candidates, *, second_reading, **options):
+        if options.get("tiebreak"):
+            return {"verdict": "indeterminada", "scope_match": "incerto", "evidence": [], "rationale": "Sem desempate seguro."}
         index = int(second_reading)
         return {"verdict": ("contraditória", "sustentada")[index], "scope_match": "direto",
                 "evidence": [evidence[index]], "rationale": "Dados do ensaio.",

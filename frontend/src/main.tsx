@@ -7,7 +7,7 @@ import {
 import {
   ask, chatSessionHeader, classes, json, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
   type ChatAction, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
-  type Run, type Source, type UploadResult, type Verdict,
+  type ProviderStatus, type Run, type Source, type UploadResult, type Verdict,
 } from './client'
 import './style.css'
 import { StyleResults } from './StyleAnalysis'
@@ -17,6 +17,7 @@ import { ChatSourceList, ChatSources, chatTextLimit } from './ChatSources'
 import { Tutorial } from './Tutorial'
 import { AnalysisLegend, VerdictBadge, plagiarismRisk, quotedOverlap } from './AnalysisLegend'
 import { DeepAnalysis } from './DeepAnalysis'
+import { PilotPanel } from './PilotPanel'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -269,7 +270,7 @@ function App() {
   async function showThesis(finding: ThesisLocation) {
     const doc = documents.find((item) => item.id === finding.location.document)
     if (doc?.format === 'pdf') {
-      setSource({name: doc.name, document: doc.id, page: finding.location.page, quote: finding.quote})
+      setSource({name: doc.name, ...finding.location, quote: finding.quote})
       return
     }
     try {
@@ -629,35 +630,63 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
   const [languageFilter, setLanguageFilter] = useState('')
   const [sectionFilter, setSectionFilter] = useState('')
   const [retryingLocations, setRetryingLocations] = useState(false)
+  const [hideTechnical, setHideTechnical] = useState(false)
+  const [chapter, setChapter] = useState('')
+  const [problem, setProblem] = useState('')
   const articles = documents.filter((doc) => doc.kind === 'article' && doc.status === 'ready')
+  const chapters = Object.entries((report?.results ?? []).reduce<Record<string, number>>((counts, row) => {
+    if (row.chapter) counts[row.chapter] = (counts[row.chapter] ?? 0) + 1
+    return counts
+  }, Object.create(null)))
+  const hasTechnical = (row: Finding) => Boolean(row.extraction_detail || row.extraction_status === 'localizacao_nao_confirmada')
+  const problemsFor = (row: Finding) => [
+    row.citation_status === 'não localizada' ? 'Referência não encontrada' : '',
+    row.citation_status === 'sem citação' ? 'Trecho sem citação' : '',
+    row.verdict === 'contraditória' ? 'Contradição' : '',
+  ].filter(Boolean)
+  const problemCounts = Object.entries((report?.results ?? []).reduce<Record<string, number>>((counts, row) => {
+    for (const name of problemsFor(row)) counts[name] = (counts[name] ?? 0) + 1
+    return counts
+  }, {}))
   const visibleFindings = report?.results.filter((row) => (!filter || row.verdict === filter) &&
+    (!chapter || row.chapter === chapter) && (!problem || problemsFor(row).includes(problem)) &&
+    (!hideTechnical || !hasTechnical(row) || row.verdict !== 'indeterminada') &&
     (!pendingOnly || (row.needs_review && !row.review))) ?? []
   const comparison = report?.scope.mode === 'analysis'
   const deep = report?.scope.mode === 'deep'
   const hasUnlocated = deep && report?.status === 'completed' &&
-    report.results.some((row) => row.extraction_status === 'localizacao_nao_confirmada' && !row.review)
+    report.results.some((row) => hasTechnical(row) && !row.review)
 
-  async function retryLocations() {
+  async function retryLocations(part?: number) {
     if (retryingLocations) return
     setRetryingLocations(true)
     try {
-      const run = await json<{id: string}>('/audits/' + runId + '/retry-locations', token, 'POST')
-      setFilter(''); setPendingOnly(false); choose(run.id)
+      const run = await json<{id: string}>('/audits/' + runId + '/retry-locations' + (part === undefined ? '' : '?part=' + part), token, 'POST')
+      setFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); choose(run.id)
       await refreshHistory()
     } catch (reason) { fail(reason) }
     finally { setRetryingLocations(false) }
   }
 
-  async function download(format: 'csv' | 'json') {
-    const response = await request('/audits/' + runId + '/export/' + format, token)
+  async function download(format: 'csv' | 'json' | 'pdf' | 'docx') {
+    const query = chapter ? '?chapter=' + encodeURIComponent(chapter) : ''
+    const response = await request('/audits/' + runId + '/export/' + format + query, token)
     const url = URL.createObjectURL(await response.blob())
     const link = document.createElement('a')
     link.href = url; link.download = 'thesys-' + runId + '.' + format; link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
+
+  async function vote(row: Finding, agree: boolean, source: string | undefined) {
+    try {
+      await json('/audits/' + runId + '/results/' + row.claim_id + '/feedback', token, 'PUT',
+        {agree, source_present: source ? source === 'yes' : null})
+      await refreshReport()
+    } catch (reason) { fail(reason) }
+  }
   if (runId && !report) return <div className="notice" role="status">Carregando auditoria…</div>
   if (report && runId) return <>
-    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
+    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
     <div className="page-heading"><div><h1>{deep ? 'Relatório de análise profunda' : comparison ? 'Relatório de análise' : 'Relatório de auditoria'}</h1>
       <p>{documents.find((doc) => doc.id === report.document)?.name}{report.scope.section && ` · ${report.scope.section.title}`} · {report.corpus_size}{' '}
         {comparison ? (report.corpus_size === 1 ? 'fonte selecionada' : 'fontes selecionadas')
@@ -690,7 +719,10 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           {report.usage.unconfirmed_calls > 0 && ` · ${report.usage.unconfirmed_calls} chamadas com consumo pendente`}
         </p>
         {report.error && <p className="notice" role="status">{report.error}</p>}
-        {hasUnlocated && <p>Alguns trechos ficaram sem localização. Reprocessá-los gera um novo relatório e reaproveita as outras partes.</p>}
+        {report.technical_health && <p className={report.technical_health.alert ? 'notice' : ''}>
+          {percent(report.technical_health.percentage)} dos trechos tiveram falhas técnicas de extração
+          {report.technical_health.alert && '. Confira os limites e teste o provedor em Configurações.'}
+        </p>}
         <div className="button-row">
           {hasUnlocated && <button className="primary" disabled={retryingLocations} onClick={() => void retryLocations()}>
             {retryingLocations ? 'Preparando análise…' : 'Reprocessar trechos sem localização'}
@@ -702,6 +734,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
             }}>{action === 'cancel' ? 'Cancelar' : 'Retomar'}</button>)}
           <button className="secondary" onClick={() => void download('csv').catch(fail)}><ArrowDownToLine size={16}/> CSV</button>
           <button className="secondary" onClick={() => void download('json').catch(fail)}><ArrowDownToLine size={16}/> JSON</button>
+          <button className="secondary" onClick={() => void download('pdf').catch(fail)}><ArrowDownToLine size={16}/> PDF</button>
+          <button className="secondary" onClick={() => void download('docx').catch(fail)}><ArrowDownToLine size={16}/> DOCX</button>
         </div>
       </div>
     </Panel>
@@ -711,6 +745,9 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       </li>)}</ul>
     </Panel>}
     {report.style && <StyleResults result={report.style}/>}
+    {report.pilot && <Panel title="Validação com o pesquisador">
+      <PilotPanel key={runId} pilot={report.pilot} audit={runId} token={token} saved={refreshReport}/>
+    </Panel>}
     {!!report.literal_check?.checked_parts && report.corpus_size > 0 && <Panel title="Coincidências literais">
       {report.literal_check.matches.length ? <div className="findings">{report.literal_check.matches.map((overlap) =>
         <LiteralRisk key={`${overlap.location?.page}-${overlap.location?.start}`} overlap={overlap} open={open} showThesis={showThesis}/>)}</div>
@@ -719,22 +756,46 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     <Panel title={comparison ? 'Trechos analisados' : 'Afirmações'} action={<select aria-label="Filtrar por classe" value={filter} onChange={(e) => setFilter(e.target.value as Verdict | '')}>
       <option value="">Todas as classes</option>{classes.map((value) => <option key={value}>{value}</option>)}</select>}>
       <div className="distribution">{classes.map((value) => <button data-analysis={value} aria-pressed={filter === value} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
-        {value} <strong>{report.metrics.counts[value]}</strong></button>)}</div>
+        {value} <strong>{report.metrics.counts[value] ?? 0}</strong></button>)}</div>
+      {(chapters.length > 1 || problemCounts.length > 0) && <div className="button-row">
+        {chapters.length > 1 && <select aria-label="Filtrar por capítulo" value={chapter} onChange={(event) => setChapter(event.target.value)}>
+          <option value="">Todos os capítulos</option>{chapters.map(([name, count]) => <option key={name} value={name}>{name} ({count})</option>)}
+        </select>}
+        {problemCounts.length > 0 && <select aria-label="Filtrar por problema" value={problem} onChange={(event) => setProblem(event.target.value)}>
+          <option value="">Todos os problemas</option>{problemCounts.map(([name, count]) => <option key={name} value={name}>{name} ({count})</option>)}
+        </select>}
+      </div>}
+      <label className="toggle"><input type="checkbox" checked={hideTechnical} onChange={(event) => setHideTechnical(event.target.checked)}/> Esconder pendências técnicas</label>
       <label className="toggle"><input type="checkbox" checked={pendingOnly} onChange={(event) => setPendingOnly(event.target.checked)}/> Somente pendências de revisão</label>
       {!visibleFindings.length && <div className="empty"><h3>{comparison ? 'Nenhum trecho neste filtro' : 'Nenhuma afirmação neste filtro'}</h3></div>}
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
         <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
         <h3>{row.extraction_status === 'trecho_original' ? 'Análise direta do trecho original' : row.claim}</h3>
         <p><strong>Justificativa</strong> {row.rationale}</p>
+        {row.extraction_detail && <p><strong>Extração</strong> {row.extraction_detail}</p>}
+        {hasTechnical(row) && hasUnlocated && !row.review && <button className="secondary" disabled={retryingLocations}
+          onClick={() => void retryLocations(row.part)}>Reprocessar trecho</button>}
         {deep && row.scope_match && row.evidence.length > 0 && <p><strong>Escopo da evidência</strong> {scopeLabels[row.scope_match]}</p>}
-        {deep && row.citation_status && <p><strong>Referência no material</strong> {row.citation} · {row.citation_status} na biblioteca</p>}
+        {row.citation_status && <p><strong>Referência no material</strong> {row.citation_status === 'sem citação' ? 'Sem citação identificada no trecho' :
+          `${row.citation} · ${row.citation_status} na biblioteca`}</p>}
+        {row.readings && <details><summary>Leituras divergentes</summary>
+          {row.readings.map((item, index) => <p key={index}><strong>{item.verdict}</strong> {item.rationale}</p>)}</details>}
+        {row.extraction_confidence && <p><strong>Confiança da extração</strong> {row.extraction_confidence.level}
+          {row.extraction_confidence.score !== null && ` · ${row.extraction_confidence.score}%`}</p>}
+        {row.numeric_comparison && <div className="columns">
+          <div><strong>Valor na tese {row.numeric_comparison.claimed}</strong><blockquote>{row.numeric_comparison.target}</blockquote></div>
+          <div><strong>Valor na fonte {row.numeric_comparison.reported}</strong><blockquote>{row.numeric_comparison.source}</blockquote></div>
+        </div>}
         {row.confidence && <ConfidenceNote confidence={row.confidence}/>}
         <button className="text-button" onClick={() => showThesis(row)}>{comparison || deep ? 'Trecho analisado' : 'Trecho da tese'} · p. {row.location.page}<ArrowUpRight size={14}/></button>
         {deep && row.quote && <details className="original-excerpt">
           <summary>Ver texto original analisado</summary>
           <blockquote>{row.quote}</blockquote>
         </details>}
-        {row.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/></div>)}
+        {row.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote>
+          <SourceLink source={evidence} open={open}/>
+          {evidence.rerank_score !== undefined && <small>Score de relevância na busca {evidence.rerank_score.toLocaleString('pt-BR')}</small>}
+        </div>)}
         {row.review?.evidence && <div className="citation">
           <strong>Evidência da revisão humana</strong>
           <blockquote>{row.review.evidence.quote}</blockquote><SourceLink source={row.review.evidence} open={open}/>
@@ -743,6 +804,19 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
         {row.issue_types.length > 0 && <p><strong>Ocorrências</strong> {row.issue_types.join(', ')}</p>}
         {!!row.numbers_to_review?.length && <p><strong>Números a conferir</strong> {row.numbers_to_review.join(', ')}</p>}
         {row.complementary.length > 0 && <div className="support"><strong>Leituras complementares</strong>{row.complementary.map((item) => <SourceLink key={item.document} source={item} open={open}/>)}</div>}
+        {report.status === 'completed' && <form className="button-row" onSubmit={(event) => {
+          event.preventDefault()
+          const form = event.currentTarget
+          const button = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
+          void vote(row, button?.value === 'agree', String(new FormData(form).get('source') ?? ''))
+        }}>
+          <label>Fonte verificada na biblioteca<select name="source" defaultValue={
+            row.feedback?.source_present === true ? 'yes' : row.feedback?.source_present === false ? 'no' : ''}>
+            <option value="">Não avaliada</option><option value="yes">Presente</option><option value="no">Ausente</option>
+          </select></label>
+          <button className="secondary" value="agree" aria-pressed={row.feedback?.agree === true}>Concordo</button>
+          <button className="secondary" value="disagree" aria-pressed={row.feedback?.agree === false}>Discordo</button>
+        </form>}
         <details><summary>{row.review ? <>Revisado · <VerdictBadge verdict={row.review.verdict}/></> : 'Registrar revisão humana'}</summary>
           <form className="stack" onSubmit={async (event) => {
             event.preventDefault(); const data = new FormData(event.currentTarget)
@@ -752,7 +826,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
             const evidence = (document || page || quote) ? {document, page: Number(page), quote} : null
             try {
               await json('/audits/' + runId + '/results/' + row.claim_id + '/review', token, 'PUT',
-                {verdict: data.get('verdict'), note: data.get('note'), evidence})
+                {verdict: data.get('verdict'), note: data.get('note'), evidence, false_positive: data.has('false_positive')})
               await refreshReport()
             }
             catch (reason) { fail(reason) }
@@ -760,6 +834,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
             <label>Classificação<select name="verdict" defaultValue={row.review?.verdict ?? row.verdict}>{classes.map((value) =>
               <option key={value}>{value}</option>)}</select></label>
             <label>Nota de revisão<textarea name="note" required maxLength={1000} defaultValue={row.review?.note}/></label>
+            <label className="toggle"><input type="checkbox" name="false_positive" defaultChecked={row.review?.false_positive}/> Marcar o alerta como falso positivo</label>
             {articles.length > 0 && <details open={!!row.review?.evidence || !row.evidence.length}>
               <summary>Registrar evidência literal da biblioteca</summary>
               <div className="stack">
@@ -1207,6 +1282,24 @@ function Settings({project, token, fail, update, remove, tabOrder, reorderTabs}:
   const [confirm, setConfirm] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [deletionError, setDeletionError] = useState('')
+  const [provider, setProvider] = useState<ProviderStatus>()
+  const [checkingProvider, setCheckingProvider] = useState(false)
+  const projectPath = project ? '/projects/' + project.id : ''
+  useEffect(() => {
+    let active = true
+    setProvider(undefined)
+    if (projectPath) void json<ProviderStatus>(projectPath + '/llm', token)
+      .then((data) => { if (active) setProvider(data) }).catch((reason) => { if (active) fail(reason) })
+    return () => { active = false }
+  }, [projectPath, token, fail])
+
+  async function runProviderCheck() {
+    if (!projectPath || checkingProvider) return
+    setCheckingProvider(true)
+    try { setProvider(await json(projectPath + '/llm/check', token, 'POST')) }
+    catch (reason) { fail(reason) }
+    finally { setCheckingProvider(false) }
+  }
 
   async function deleteProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -1234,6 +1327,20 @@ function Settings({project, token, fail, update, remove, tabOrder, reorderTabs}:
         try { update(await json('/projects/' + project.id, token, 'PATCH', {consent: event.target.checked})) }
         catch (reason) { fail(reason) }
       }}/> Autorizo o envio dos trechos necessários para chat e auditoria.</label>
+    </Panel>
+    <Panel title="Provedor do modelo">
+      {provider && <div className="stack">
+        <p>{provider.configured ? provider.model : 'O servidor ainda precisa de URL, modelo e chave.'}</p>
+        {provider.extraction_model && provider.extraction_model !== provider.model && <p>Extração com {provider.extraction_model}</p>}
+        {provider.reasoning && <p>Modelo de raciocínio. Os tokens de raciocínio também contam no limite de saída.</p>}
+        {(provider.output_profile?.claims || provider.output_profile?.deep_analysis) && <details><summary>Volume de saída observado</summary>
+          {provider.output_profile.claims && <p>Extração · p95 de {provider.output_profile.claims.p95} tokens em {provider.output_profile.claims.sample} chamadas</p>}
+          {provider.output_profile.deep_analysis && <p>Análise profunda · p95 de {provider.output_profile.deep_analysis.p95} tokens em {provider.output_profile.deep_analysis.sample} chamadas</p>}
+        </details>}
+        {provider.detail && <p className={provider.status === 'failed' ? 'notice error' : 'notice'} role="status">{provider.detail}</p>}
+        <button type="button" className="secondary" disabled={checkingProvider || !provider.configured}
+          onClick={() => void runProviderCheck()}>{checkingProvider ? 'Testando conexão…' : 'Testar conexão'}</button>
+      </div>}
     </Panel>
     <Panel title="Excluir projeto" description="A exclusão remove documentos, dados derivados, conversas e auditorias do armazenamento ativo.">
       {confirm ? <form className="stack" onSubmit={(event) => void deleteProject(event)}>

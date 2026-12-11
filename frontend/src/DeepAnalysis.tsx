@@ -1,7 +1,9 @@
 import {useEffect, useRef, useState, type FormEvent} from 'react'
 import {ArrowRight, FileText, ScanText, Upload} from 'lucide-react'
-import {json, request, uploadFiles, waitForDocument, type Document, type Project, type Source, type UploadResult} from './client'
+import {json, request, uploadFiles, waitForDocument, type CitationCheck, type Document, type Estimate, type Project, type Source, type UploadResult} from './client'
 import {ThesisSections} from './ThesisSections'
+import {CitationCoverage} from './CitationCoverage'
+import {RunEstimate} from './PilotPanel'
 
 export function DeepAnalysis(props: {
   project: Project; articles: number; token: string; refresh: () => Promise<void>; open: (id: string) => void;
@@ -42,6 +44,7 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
   const [mode, setMode] = useState<'file' | 'text'>('file')
   const [progress, setProgress] = useState('')
   const [error, setError] = useState('')
+  const [prepared, setPrepared] = useState<{document: string; body: string; coverage: CitationCheck; estimate: Estimate}>()
   const submission = useRef<{body: string; key: string}>(undefined)
   const active = useRef<AbortController>(null)
   const path = '/projects/' + project.id + '/analysis'
@@ -74,17 +77,17 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
       controller.signal.throwIfAborted()
       setProgress('Extraindo o texto…')
       await waitForDocument(project.id, token, uploaded.id, controller.signal)
-      setProgress('Iniciando análise…')
       const body = JSON.stringify({document: uploaded.id, material_kind: fields.get('material_kind'),
-        language: fields.get('language') || null, profile_confirmed: fields.has('profile')})
-      const attempt = submission.current?.body === body ? submission.current : {body, key: crypto.randomUUID()}
-      submission.current = attempt
-      const response = await request(path, token, {method: 'POST', body, signal: controller.signal, headers: {'Idempotency-Key': attempt.key}})
-      const run = await response.json() as {id: string}
-      submission.current = undefined
-      if (!controller.signal.aborted) {
-        open(run.id)
-        await refresh()
+        language: fields.get('language') || null, profile_confirmed: fields.has('profile'), citation_only: fields.has('citation_only')})
+      if (articles > 0) {
+        setProgress('Conferindo referências…')
+        const [coverage, estimate] = await Promise.all([
+          json<CitationCheck>(`/projects/${project.id}/documents/${uploaded.id}/citations`, token),
+          json<Estimate>(path + '/preview', token, 'POST', JSON.parse(body)),
+        ])
+        if (!controller.signal.aborted) setPrepared({document: uploaded.id, body, coverage, estimate})
+      } else {
+        await queue(body, controller)
       }
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Falha ao iniciar a análise.')
@@ -92,8 +95,45 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
     finally { active.current = null; setProgress('') }
   }
 
+  async function queue(body: string, controller: AbortController) {
+    setProgress('Iniciando análise…')
+    const attempt = submission.current?.body === body ? submission.current : {body, key: crypto.randomUUID()}
+    submission.current = attempt
+    const response = await request(path, token, {method: 'POST', body, signal: controller.signal, headers: {'Idempotency-Key': attempt.key}})
+    const run = await response.json() as {id: string}
+    submission.current = undefined
+    if (!controller.signal.aborted) {
+      setPrepared(undefined)
+      open(run.id)
+      await refresh()
+    }
+  }
+
+  async function confirm() {
+    if (progress || !prepared || needsConsent) return
+    const controller = new AbortController()
+    active.current = controller
+    setError('')
+    try { await queue(prepared.body, controller) }
+    catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Falha ao iniciar a análise.') }
+    finally { active.current = null; setProgress('') }
+  }
+
   return <section className="panel">
       <h2>Material a analisar</h2>
+      {prepared && <div className="stack">
+        <h3>Conferência das referências</h3>
+        <CitationCoverage key={prepared.document} initial={prepared.coverage} token={token}
+          path={`/projects/${project.id}/documents/${prepared.document}/citations`}/>
+        <RunEstimate estimate={prepared.estimate}/>
+        <div className="button-row">
+          <button className="primary" disabled={Boolean(progress) || needsConsent} onClick={() => void confirm()}>Iniciar análise</button>
+          <button className="secondary" disabled={Boolean(progress)} onClick={() => { setPrepared(undefined); setError('') }}>Voltar ao material</button>
+        </div>
+        {progress && <p role="status">{progress}</p>}
+        {error && <p className="notice error" role="alert">{error}</p>}
+      </div>}
+      <div className="retained-pane" hidden={Boolean(prepared)}>
       <div className="mode-select" role="group" aria-label="Formato do material">
         <button className="secondary" type="button" aria-pressed={mode === 'file'} disabled={Boolean(progress)} onClick={() => setMode('file')}><Upload size={16}/> PDF ou DOCX</button>
         <button className="secondary" type="button" aria-pressed={mode === 'text'} disabled={Boolean(progress)} onClick={() => setMode('text')}><FileText size={16}/> Colar texto</button>
@@ -117,13 +157,15 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
         <details><summary>Opções da estimativa de estilo</summary>
           <label className="toggle"><input type="checkbox" name="profile" disabled={Boolean(progress)}/> Confirmo que o material corresponde ao corpus de calibração acadêmico em português.</label>
         </details>
+        {articles > 0 && <label className="toggle"><input type="checkbox" name="citation_only"/> Verificar somente trechos que citam fontes</label>}
         {articles === 0 && <p className="notice">A biblioteca ainda não tem artigos disponíveis. A verificação factual ficará indeterminada.</p>}
         {needsConsent && <p className="notice">Autorize o envio dos trechos ao modelo para verificá-los.
           <button className="text-button" type="button" onClick={settings}>Revisar consentimento <ArrowRight size={15}/></button>
         </p>}
-        <button className="primary" disabled={Boolean(progress) || needsConsent}><ScanText size={16}/> Iniciar análise</button>
+        <button className="primary" disabled={Boolean(progress) || needsConsent}><ScanText size={16}/> {articles > 0 ? 'Conferir referências' : 'Iniciar análise'}</button>
         {progress && <p role="status">{progress}</p>}
         {error && <p className="notice error" role="alert">{error}</p>}
       </form>
+      </div>
   </section>
 }
