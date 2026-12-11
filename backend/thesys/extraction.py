@@ -69,8 +69,7 @@ def draft_claims(run, part, *, complete):
     allow_rewrite = enabled("LLM_REWRITE_CLAIMS", True)
     spans = excerpt_spans(text)
     active = [label for label, (first, last) in spans.items() if candidate(text[first:last])]
-    if not active or (run["scope"].get("citation_only") and not any(
-            grounded_citation(text[first:last], "") for first, last in spans.values())):
+    if not active:
         return []
     claims = {}
     failed = {}
