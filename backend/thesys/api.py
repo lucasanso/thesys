@@ -1056,8 +1056,6 @@ def queue_comparison(project: str, selection: ComparisonRequest, user: User,
             checked = only_section_pages(doc_pages, section if doc == selection.document else None)
             if any(page["review"] for page in checked) or not any(page["text"].strip() for page in checked):
                 raise HTTPException(422, f"{document['name']} tem páginas que exigem revisão. Envie uma versão com texto extraível ou cole a transcrição.")
-            if doc != selection.document and document["kind"] != "article":
-                raise HTTPException(422, "Compare apenas com artigos de referência da biblioteca.")
             corpus.append({key: document[key] for key in ("id", "name", "kind", "format", "sha")} | {"pages": len(doc_pages)})
         target, *sources = corpus
         pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (target["id"],)).fetchall()
