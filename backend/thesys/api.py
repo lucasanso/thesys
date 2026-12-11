@@ -875,6 +875,47 @@ def audit_status(audit: str, user: User):
         return summary(audit_for(conn, audit, user))
 
 
+@app.post("/audits/{audit}/retry-locations", status_code=202)
+def retry_audit_locations(audit: str, user: User):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = audit_for(conn, audit, user)
+        project = previous["project"]
+        fingerprint = digest(["retry-locations", audit])
+        key = f"retry-locations:{audit}"
+        if existing := previous_audit(conn, project, key, fingerprint):
+            return existing
+        scope = json.loads(previous["scope"])
+        if previous["status"] != "completed" or scope.get("mode") != "deep":
+            raise HTTPException(409, "Selecione uma análise profunda concluída.")
+        if not project_for(conn, project, user)["consent"]:
+            raise HTTPException(409, "Autorize o envio de trechos para reprocessar a análise.")
+        binding = conn.execute("SELECT fingerprint FROM audit_inference WHERE audit=?", (audit,)).fetchone()
+        if (previous["model"] != model() or previous["prompt"] != DEEP_VERSION
+                or (binding and binding["fingerprint"] != digest(inference_identity()))):
+            raise HTTPException(409, "A configuração da análise mudou. Inicie uma nova análise para usar a configuração atual.")
+        affected = [row["part"] for row in conn.execute("""
+            SELECT DISTINCT part FROM results WHERE audit=? AND review IS NULL
+            AND json_extract(payload,'$.extraction_status')='localizacao_nao_confirmada' ORDER BY part
+        """, (audit,))]
+        if not affected:
+            raise HTTPException(409, "Esta análise não tem trechos pendentes de localização.")
+        parts = [json.loads(row["payload"]) for row in conn.execute(
+            "SELECT payload FROM audit_parts WHERE audit=? ORDER BY part", (audit,),
+        )]
+        created = save_audit(conn, project, previous["document"], scope, parts, previous["bibliography"],
+                             json.loads(previous["corpus"]), DEEP_VERSION, key, fingerprint)
+        new = created["id"]
+        conn.execute("""INSERT INTO results(audit,claim_id,part,payload,review)
+                        SELECT ?,claim_id,part,payload,review FROM results WHERE audit=?
+                        AND part NOT IN (SELECT value FROM json_each(?))""", (new, audit, dump(affected)))
+        conn.execute("""UPDATE audit_parts AS p SET drafts=(
+                           SELECT json_group_array(json(r.payload)) FROM results r WHERE r.audit=p.audit AND r.part=p.part)
+                        WHERE audit=? AND part NOT IN (SELECT value FROM json_each(?))""", (new, dump(affected)))
+        conn.execute("UPDATE audits SET next_part=? WHERE id=?", (affected[0], new))
+        return created
+
+
 @app.post("/audits/{audit}/{action}", status_code=202)
 def control(audit: str, user: User, action: Literal["cancel", "resume"]):
     with db() as conn:

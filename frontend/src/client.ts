@@ -23,6 +23,7 @@ export type Finding = {
   claim_id: string; claim: string; quote: string; verdict: Verdict; rationale: string; location: {page: number; document: string}
   issue_types: string[]; recommendation: string; evidence: Source[]; citation: string; complementary: Source[]
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]; citation_status?: string
+  extraction_status?: 'localizacao_nao_confirmada' | 'sem_afirmacao'
   confidence?: Confidence
   review?: {verdict: Verdict; note: string; evidence?: Source | null}; missing_information: string[]
 }

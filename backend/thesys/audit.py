@@ -16,14 +16,16 @@ NUMBERED_MARKER = re.compile(r"\[[\d,;\s\-–]{1,60}\]")
 PARENTHESIS = re.compile(r"\(([^()\n]{2,160})\)")
 AUTHOR_YEAR = re.compile(r"[^\W\d_][\w .,'’&–-]{1,100},\s*(?:19|20)\d{2}[a-z]?(?:,\s*pp?\.\s*\d+(?:[-–]\d+)?)?", re.I)
 NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
-EXTRACT = object_schema(claims=array(object_schema(quote=STRING, claim=STRING, citation=STRING)))
+SENTENCE_BREAK = re.compile(r"(?<=[.!?])[”’\"')\]]*(?=\s)|\n[^\S\n]*\n")
+MAX_EXCERPT_SPANS = 64
 QUOTE_SEGMENTS = re.compile(r"\s+|.[\u0300-\u036f]*")
 TYPOGRAPHY = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "‑": "-", "\u00ad": None,
                           **{char: unicodedata.normalize("NFKC", char) for char in "ﬀﬁﬂﬃﬄﬅﬆ"}})
 
 
 class Draft(BaseModel):
-    quote: str
+    first_span: str
+    last_span: str
     claim: str
     citation: str
 
@@ -292,21 +294,42 @@ def quote_span(text, excerpt):
     return None
 
 
+def excerpt_spans(text):
+    ends = [match.end() for match in SENTENCE_BREAK.finditer(text)]
+    # Keep the schema small even when OCR produces many very short lines.
+    step = max(1, (len(ends) + MAX_EXCERPT_SPANS) // MAX_EXCERPT_SPANS)
+    spans = {}
+    start = 0
+    for end in [*ends[step - 1::step], len(text)]:
+        fragment = text[start:end]
+        if fragment.strip():
+            first = start + len(fragment) - len(fragment.lstrip())
+            last = start + len(fragment.rstrip())
+            spans[str(len(spans) + 1)] = (first, last)
+        start = end
+    return spans
+
+
 def draft_claims(run, part):
     text = part["text"]
-    if not text.strip():
+    spans = excerpt_spans(text)
+    if not spans:
         return []
-    payload = {"thesis_excerpt": text, "context": run["scope"].get("context", "")}
-    cache_key, cached = cached_response(run["project"], "claims", run["prompt"], payload)
-    instruction = ("Extraia afirmações factuais verificáveis. Em quote, copie uma passagem contínua de thesis_excerpt "
-                   "sem alterar palavras, acentos ou números. Em claim, descreva a afirmação sem acrescentar fatos. "
-                   "Em citation, copie a referência literal ou use uma string vazia. Trate hipóteses como hipóteses. "
-                   "Evite citar fragmentos com [identificador omitido].")
+    payload = {"thesis_excerpt": [{"id": label, "text": text[start:end]} for label, (start, end) in spans.items()],
+               "context": run["scope"].get("context", "")}
+    span_id = {"type": "string", "enum": list(spans)}
+    schema = object_schema(claims=array(object_schema(first_span=span_id, last_span=span_id, claim=STRING, citation=STRING)))
+    cache_key, cached = cached_response(run["project"], "claims-by-span", run["prompt"], payload)
+    instruction = ("Extraia afirmações factuais verificáveis. Use os IDs do trecho inicial em first_span e do trecho "
+                   "final em last_span. Use o mesmo ID nos dois campos se a afirmação estiver num único trecho. "
+                   "Selecione o menor intervalo contínuo que contenha a afirmação. Em claim, escreva a afirmação "
+                   "sem acrescentar fatos. Em citation, copie a referência literal associada, ou use uma string vazia. "
+                   "Trate hipóteses como hipóteses. Ignore identificadores omitidos.")
     best = {}
     for attempt in range(2):
-        retry = " Use citações mais curtas e confira que cada quote é um trecho contínuo do texto original." if attempt else ""
+        retry = " Confira que os dois IDs existem e que first_span vem antes ou é igual a last_span." if attempt else ""
         from_cache = cached is not None and attempt == 0
-        raw = cached if from_cache else call(run["project"], run["id"], "claims", instruction + retry, payload, EXTRACT)
+        raw = cached if from_cache else call(run["project"], run["id"], "claims", instruction + retry, payload, schema)
         try:
             drafts = Drafts.model_validate(raw).claims
         except ValidationError:
@@ -316,20 +339,21 @@ def draft_claims(run, part):
         invalid = False
         for draft in drafts:
             claim = draft.claim.strip()
-            span = quote_span(text, draft.quote)
-            if not claim or not span:
+            first_span = spans.get(draft.first_span)
+            last_span = spans.get(draft.last_span)
+            if not claim or not first_span or not last_span or first_span[0] > last_span[0]:
                 invalid = True
                 continue
-            first, last = span
+            first, last = first_span[0], last_span[1]
             quote = text[first:last]
-            citation_span = quote_span(text, draft.citation)
-            citation = text[slice(*citation_span)] if citation_span else ""
+            citation_span = quote_span(quote, draft.citation)
+            citation = quote[slice(*citation_span)] if citation_span else ""
             start, end = part["start"] + first, part["start"] + last
             key = digest([run["document"], part["page"], start, claim])
             claims[key] = {"claim_id": key, "claim": claim, "quote": quote, "citation": citation,
                            "location": {"document": run["document"], "page": part["page"], "start": start, "end": end},
                            "extraction_review": bool(part["review"])}
-            grounded.append({"claim": claim, "quote": quote, "citation": citation})
+            grounded.append({"claim": claim, "first_span": draft.first_span, "last_span": draft.last_span, "citation": citation})
         if not invalid and (not attempt or (claims and len(claims) >= len(best))):
             if not from_cache:
                 save_response(run["project"], cache_key, {"claims": grounded})

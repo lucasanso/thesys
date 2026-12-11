@@ -54,7 +54,8 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         payload = json.loads(messages[1]["content"])
         calls.append(payload)
         if "thesis_excerpt" in payload:
-            result = {"claims": [{"quote": CLAIM, "claim": "O grupo treinado apresentou ganho de 12%.",
+            anchor = next(item["id"] for item in payload["thesis_excerpt"] if CLAIM in item["text"])
+            result = {"claims": [{"first_span": anchor, "last_span": anchor, "claim": "O grupo treinado apresentou ganho de 12%.",
                                   "citation": "(Silva, 2023)"}]}
         elif "excerpts" in payload:
             result = {"text": "A fonte registra ganho de 12%.",

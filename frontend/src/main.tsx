@@ -288,7 +288,7 @@ function App() {
         : tab === 'deep' ? null
         : tab === 'revisions' ? <RevisionComparison key={projectId} projectId={projectId} token={token} documents={documents} open={setSource}/>
         : <Audits key={projectId} documents={documents} runs={runs} report={report} runId={runId} token={token}
-          choose={openRun} back={closeRun} refreshReport={reloadReport} open={openChatSource} showThesis={showThesis} fail={fail}/>}
+          choose={openRun} back={closeRun} refreshReport={reloadReport} refreshHistory={reload} open={openChatSource} showThesis={showThesis} fail={fail}/>}
         {project && <div className="retained-pane" hidden={tab !== 'deep'}>
           <DeepAnalysis key={projectId} visible={tab === 'deep'} project={project} articles={articleCount} token={token} refresh={reload}
             documents={documents} preview={openChatSource} open={openRun} settings={() => navigate('settings')}/>
@@ -503,9 +503,9 @@ function RunList({runs, documents, choose}: {runs: Run[]; documents: Document[];
   })}</div>
 }
 
-function Audits({documents, runs, report, runId, token, choose, back, refreshReport, open, showThesis, fail}: {
+function Audits({documents, runs, report, runId, token, choose, back, refreshReport, refreshHistory, open, showThesis, fail}: {
   documents: Document[]; runs: Run[]; report?: Report; runId: string; token: string
-  choose: (id: string) => void; back: () => void; refreshReport: () => Promise<void>
+  choose: (id: string) => void; back: () => void; refreshReport: () => Promise<void>; refreshHistory: () => Promise<void>
   open: (source: Source) => void; showThesis: (finding: ThesisLocation) => void; fail: Fail
 }) {
   const [filter, setFilter] = useState<Verdict | ''>('')
@@ -513,11 +513,26 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
   const [kindFilter, setKindFilter] = useState('')
   const [languageFilter, setLanguageFilter] = useState('')
   const [sectionFilter, setSectionFilter] = useState('')
+  const [retryingLocations, setRetryingLocations] = useState(false)
   const articles = documents.filter((doc) => doc.kind === 'article' && doc.status === 'ready')
   const visibleFindings = report?.results.filter((row) => (!filter || row.verdict === filter) &&
     (!pendingOnly || (row.needs_review && !row.review))) ?? []
   const comparison = report?.scope.mode === 'analysis'
   const deep = report?.scope.mode === 'deep'
+  const hasUnlocated = deep && report?.status === 'completed' &&
+    report.results.some((row) => row.extraction_status === 'localizacao_nao_confirmada' && !row.review)
+
+  async function retryLocations() {
+    if (retryingLocations) return
+    setRetryingLocations(true)
+    try {
+      const run = await json<{id: string}>('/audits/' + runId + '/retry-locations', token, 'POST')
+      setFilter(''); setPendingOnly(false); choose(run.id)
+      await refreshHistory()
+    } catch (reason) { fail(reason) }
+    finally { setRetryingLocations(false) }
+  }
+
   async function download(format: 'csv' | 'json') {
     const response = await request('/audits/' + runId + '/export/' + format, token)
     const url = URL.createObjectURL(await response.blob())
@@ -555,7 +570,11 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           {report.usage.unconfirmed_calls > 0 && ` · ${report.usage.unconfirmed_calls} chamadas com consumo pendente`}
         </p>
         {report.error && <p className="notice" role="status">{report.error}</p>}
+        {hasUnlocated && <p>Alguns trechos ficaram sem localização. Reprocessá-los gera um novo relatório e reaproveita as outras partes.</p>}
         <div className="button-row">
+          {hasUnlocated && <button className="primary" disabled={retryingLocations} onClick={() => void retryLocations()}>
+            {retryingLocations ? 'Preparando análise…' : 'Reprocessar trechos sem localização'}
+          </button>}
           {(['running', 'queued', 'paused', 'failed', 'cancelled'] as string[]).includes(report.status) &&
             (report.status === 'paused' ? ['cancel', 'resume'] : [['running', 'queued'].includes(report.status) ? 'cancel' : 'resume']).map((action) =>
             <button className="secondary" key={action} onClick={async () => {
