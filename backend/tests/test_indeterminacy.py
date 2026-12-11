@@ -212,3 +212,62 @@ def test_english_sources_get_a_translated_query(run, monkeypatch):
     monkeypatch.setattr(judgment, "english_query", lambda run, claim: "training reduces falls")
     claim = {**CLAIM, "claim": "O treino reduz quedas em idosos que vivem na comunidade.", "quote": "O treino reduz quedas em idosos que vivem na comunidade."}
     assert judgment.queries(run, claim, "q", ["a"]) == ["q", "training reduces falls"]
+
+
+# --- Numbers, researcher examples and local inference ----------------------------------------------------
+
+from thesys import nli
+from thesys.numbers import compare as compare_numbers
+
+
+def test_numbers_are_compared_across_notations():
+    assert compare_numbers("A queda caiu 12% (SILVA, 2020).", "Falls fell by 12 % overall.", citation="(SILVA, 2020)") == ([], [])
+    assert compare_numbers("Prevalência de 0,12.", "prevalence of 12 percent") == ([], [])
+    assert compare_numbers("Foram 1.200 pacientes.", "1,200 patients were included") == ([], [])
+    assert compare_numbers("Dose de 3,5 mg/kg.", "a dose of 3.5 mg/kg") == ([], [])
+    assert compare_numbers("A queda caiu 12%.", "Falls fell by 21%.") == (["12%"], [{"thesis": "12%", "source": ["21%"]}])
+
+
+def test_researcher_corrections_become_examples():
+    def row(predicted, reviewed, note=""):
+        return (json.dumps({"claim": f"afirmação {predicted}->{reviewed}", "verdict": predicted,
+                            "evidence": [{"quote": "Trecho da fonte."}]}),
+                json.dumps({"verdict": reviewed, "note": note}))
+    rows = [row("sustentada", "parcial", "A fonte trata só de homens."), row("parcial", "parcial"),
+            row("indeterminada", "sustentada"), row("sustentada", "sustentada")]
+    examples = judgment.select_examples(rows, 3)
+    assert [item["verdict"] for item in examples] == ["parcial", "sustentada", "parcial"]
+    assert examples[0]["researcher_note"] == "A fonte trata só de homens."
+
+
+def test_numeric_conflict_downgrades_support(run, monkeypatch):
+    run["corpus"] = run["corpus"][:1]
+    supported = {**answer("sustentada"), "evidence": [{"document": "a", "quote": "Falls fell by 21% overall.",
+                                                       "review_required": False}]}
+    monkeypatch.setattr(judgment, "judge", lambda *args, **kwargs: (supported, None))
+    result = judgment.audit_claim(run, {**CLAIM, "quote": "O treino reduz quedas em 12% (Silva, 2020)."})
+    assert result["verdict"] == "parcial" and result["numeric_conflicts"] and result["needs_review"]
+
+
+def test_inference_hints_reach_the_judge_and_check_the_evidence(run, monkeypatch):
+    run["corpus"] = run["corpus"][:1]
+    monkeypatch.setenv("NLI_MODEL", "modelo-local")
+    # Entailment for the hint sentence; contradiction for the evidence check.
+    monkeypatch.setattr(nli, "classify", lambda pairs: [(0.95, 0.04, 0.01) if "reduziu" in premise else (0.01, 0.02, 0.97)
+                                                         for premise, _ in pairs])
+    monkeypatch.setattr(judgment, "researcher_examples", lambda project: [])
+    monkeypatch.setattr(judgment, "cached_response", lambda *args, **kwargs: ("key", None))
+    monkeypatch.setattr(judgment, "save_response", lambda *args, **kwargs: None)
+    rows = [{"id": "ca", "document": "a", "name": "A", "page": 1, "printed": "1", "section": "s", "start": 0,
+             "review": 0, "text": "O programa de treino reduziu quedas em idosos da comunidade."}]
+    sent = {}
+
+    def fake_call(project, run_id, step, instruction, payload, schema, **kwargs):
+        sent.update(payload=payload, instruction=instruction)
+        return {**answer("sustentada"), "evidence": [{"chunk_id": "1", "quote": rows[0]["text"]}]}
+
+    monkeypatch.setattr(judgment, "call", fake_call)
+    result, _ = judgment.judge({**run, "id": "r", "prompt": "p"}, CLAIM, rows, False)
+    assert sent["payload"]["cited_evidence"][0]["inference_hint"]["entails"]["probability"] == .95
+    assert "inference_hint" in sent["instruction"] and result["verdict"] == "sustentada"
+    assert nli.evidence_agreement("x", ["trecho contrário"]) == (0.01, 0.97)

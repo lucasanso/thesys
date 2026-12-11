@@ -105,7 +105,7 @@ O Thesys registra o consumo efetivo informado pelo provedor. O orçamento reserv
 
 ### Busca semântica
 
-O Compose usa FTS5/BM25, Qdrant, BGE-M3 quantizado em ONNX e BGE Reranker v2 M3 quantizado. Os modelos operam localmente, com lotes pequenos. Em uma máquina sem memória suficiente, defina `EMBEDDING_MODEL=intfloat/multilingual-e5-small` ou deixe `QDRANT_URL` e `RERANKER_MODEL` vazios para operar em modo lexical. Ao mudar o modelo de embeddings ou restaurar apenas o volume `data`, reconstrua o índice a partir dos trechos já persistidos:
+O Compose usa FTS5/BM25, Qdrant, BGE-M3 quantizado em ONNX e BGE Reranker v2 M3 quantizado. Os modelos operam localmente, com lotes pequenos. Com `NLI_MODEL` definido, o worker também usa um modelo multilíngue de inferência textual (mDeBERTa XNLI, cerca de 1,1 GB em disco e 2 GB de RAM), que lê cada par afirmação e frase da fonte e indica confirmação ou contradição. Ele aponta ao modelo de linguagem as frases mais relevantes, confere a evidência citada como segunda leitura independente e nunca decide o veredito sozinho. Deixe `NLI_MODEL` vazio em máquinas com menos memória. Em uma máquina sem memória suficiente, defina `EMBEDDING_MODEL=intfloat/multilingual-e5-small` ou deixe `QDRANT_URL` e `RERANKER_MODEL` vazios para operar em modo lexical. Ao mudar o modelo de embeddings ou restaurar apenas o volume `data`, reconstrua o índice a partir dos trechos já persistidos:
 
 ```sh
 docker compose stop worker
