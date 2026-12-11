@@ -272,3 +272,17 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
         if len(selected) == limit:
             break
     return list(selected.values())
+
+
+def document_chunks(project, documents):
+    """Every chunk of the given ready documents, in reading order."""
+    if not documents:
+        return []
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT c.*, d.name, d.format, p.printed, p.review FROM chunks c JOIN documents d ON d.id=c.document
+            JOIN pages p ON p.document=c.document AND p.number=c.page
+            WHERE d.project=? AND d.status='ready' AND d.id IN (SELECT value FROM json_each(?))
+            ORDER BY c.document, c.page, c.start
+        """, (project, dump(documents))).fetchall()
+    return [dict(row) for row in rows]

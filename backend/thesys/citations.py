@@ -47,6 +47,24 @@ def names_in(text):
     return {word for word in author_words(text).split() if len(word) >= 3 or word in {"ms", "li", "wu", "ma"}} - LINKING_NAMES
 
 
+def group_entries(inner):
+    """Split a parenthetical on ";" keeping ABNT author lists such as "SILVA; COSTA, 2020" together."""
+    entries, names = [], []
+    for piece in (item.strip(" .,") for item in inner.split(";")):
+        if not piece:
+            continue
+        if YEAR.search(piece):
+            entries.append("; ".join([*names, piece]))
+            names = []
+        else:
+            names.append(piece)
+    return entries + names
+
+
+def author_year(entry):
+    return bool(AUTHOR_YEAR.fullmatch(secondary(entry).replace(";", ",")))
+
+
 def citation_key(citation):
     doi = DOI.search(citation)
     if doi:
@@ -54,13 +72,25 @@ def citation_key(citation):
     return author_words(secondary(citation))
 
 
+INTRODUCERS = {"segundo", "conforme", "para", "como", "em", "no", "na", "nos", "nas", "ver", "veja", "apud", "por",
+               "texto", "according", "as", "in", "see", "following", "de", "acordo", "com", "e", "o", "a", "os", "as"}
+
+
+def trim_narrative(marker):
+    """Drop the words that introduce a narrative citation, as in "Segundo Souza (2017)"."""
+    words = marker.split(" ")
+    while len(words) > 1 and normalize(words[0]) in INTRODUCERS:
+        words.pop(0)
+    return " ".join(words)
+
+
 def citation_markers(text):
     found = [item[0].rstrip(".,;)") for item in DOI.finditer(text)]
     found.extend(item[0] for item in NUMBERED_MARKER.finditer(text) if citation_indices(item[0]))
-    found.extend(item[0] for item in NARRATIVE_MARKER.finditer(text))
+    found.extend(trim_narrative(item[0]) for item in NARRATIVE_MARKER.finditer(text))
     for item in PARENTHESIS.finditer(text):
-        entries = item[1].split(";")
-        if all(AUTHOR_YEAR.fullmatch(secondary(entry)) for entry in entries):
+        entries = group_entries(item[1])
+        if entries and all(author_year(entry) for entry in entries):
             found.extend(entry.strip() for entry in entries)
     return list(dict.fromkeys(found))
 
@@ -125,9 +155,7 @@ def split_citation(citation):
         return [text]
     inner = text[1:-1] if text.startswith("(") and text.endswith(")") else text
     expanded = []
-    for piece in (item.strip(" .,") for item in inner.split(";")):
-        if not piece:
-            continue
+    for piece in group_entries(inner):
         piece = re.sub(r"\s*\((\s*(?:19|20)\d{2}[a-z]?[^()]*)\)", r", \1", piece)
         years = YEAR.findall(piece)
         names = YEAR.sub("", piece).strip(" ,.")
@@ -143,7 +171,34 @@ def metadata_match(citation, corpus):
     if not years or not names:
         return []
     return [item["id"] for item in corpus if str(item["metadata"].get("year")) in years
-            and names[0] in author_words(item["metadata"].get("authors") or "").split()]
+            and (names[0] in author_words(item["metadata"].get("authors") or "").split()
+                 or names[0] in normalized_words(item["metadata"].get("authors") or "").split())]
+
+
+def narrow(citation, ids, corpus):
+    """Choose among same-surname, same-year candidates using co-authors and the cited initial."""
+    raw = YEAR.sub("", secondary(citation))
+    initials = [letter.casefold() for letter in re.findall(r"(?<![^\W\d_])([A-ZÀ-Ý])\.", raw)]
+    names = [word for word in author_words(raw).split() if len(word) >= 3 and word not in LINKING_NAMES]
+    if not names:
+        return ids
+    scores = {}
+    for item in corpus:
+        if item["id"] not in ids:
+            continue
+        authors = item["metadata"].get("authors") or ""
+        tokens = author_words(authors).split()
+        score = sum(name in tokens for name in names)
+        if initials:
+            for person in re.split(r";|\band\b|&|\be\b", authors):
+                words = author_words(person).split()
+                if names[0] in words and any(word[0] == initials[0] for word in words if word != names[0]):
+                    score += 1
+                    break
+        scores[item["id"]] = score
+    best = max(scores.values(), default=0)
+    chosen = [key for key, value in scores.items() if value == best]
+    return chosen if best and len(chosen) == 1 else ids
 
 
 def resolve_sources(citation, bibliography, corpus, *, choices=None):
@@ -158,6 +213,8 @@ def resolve_sources(citation, bibliography, corpus, *, choices=None):
             ids = sorted(narrowed) if len(narrowed) == 1 else ids
         if not ids:
             ids = metadata_match(piece, corpus)
+        if len(ids) > 1:
+            ids = narrow(piece, ids, corpus)
         if len(ids) == 1:
             located.update(ids)
         else:
@@ -165,23 +222,49 @@ def resolve_sources(citation, bibliography, corpus, *, choices=None):
     return sorted(located), pending
 
 
-def nearby_citation(text, first, last):
-    """Find the citation that closes the sentence or paragraph containing text[first:last]."""
-    def markers(window, offset):
-        found = []
-        for marker in citation_markers(window):
-            position = window.find(marker)
-            if position >= 0:
-                found.append((offset + position, marker))
-        return sorted(found)
+def marker_positions(text, first, last):
+    window = text[first:last]
+    found = set()
+    for marker in citation_markers(window):
+        for match in re.finditer(re.escape(marker), window):
+            found.add((first + match.start(), first + match.end(), marker))
+    return sorted(found)
+
+
+def link_citation(text, first, last):
+    """Attach the citation of the sentence, or the one closing the paragraph, to the claim text[first:last].
+
+    Returns (citation, link): link is "mesma frase" or "fim do parágrafo", or empty when nothing applies."""
+    from .segmentation import sentence_ends
+
+    paragraph_start = text.rfind("\n\n", 0, first)
+    paragraph_start = 0 if paragraph_start < 0 else paragraph_start
     paragraph_end = text.find("\n\n", last)
     paragraph_end = len(text) if paragraph_end < 0 else paragraph_end
-    after = markers(text[last:min(paragraph_end, last + 400)], last)
+    ends = sentence_ends(text)
+    closed = text[:last].rstrip()[-1:] in ".!?"
+    sentence_end = last if closed else min([end for end in ends if end >= last] + [paragraph_end])
+    sentence_start = max([end for end in ends if end <= first] + [paragraph_start])
+    inside = marker_positions(text, first, last)
+    if inside:
+        return inside[0][2], "mesma frase"
+    after = marker_positions(text, last, paragraph_end)
+    same = [item for item in after if item[0] < sentence_end + 2]
+    if same:
+        return same[0][2], "mesma frase"
+    before = marker_positions(text, sentence_start, first)
+    if before:
+        return before[-1][2], "mesma frase"
     if after:
-        return after[0][1]
-    paragraph_start = max(text.rfind("\n\n", 0, first), first - 250, 0)
-    before = markers(text[paragraph_start:first], paragraph_start)
-    return before[-1][1] if before else ""
+        start, end, marker = after[-1]
+        # Only a citation that closes the paragraph, with no other citation in between, covers earlier sentences.
+        if len(after) == 1 and not text[end:paragraph_end].strip(" .;:)]\n\t"):
+            return marker, "fim do parágrafo"
+    return "", ""
+
+
+def nearby_citation(text, first, last):
+    return link_citation(text, first, last)[0]
 
 
 def resolve(citation, bibliography, corpus, *, choices=None):
@@ -318,7 +401,8 @@ def grounded_citation(quote, proposed):
         citation = quote[slice(*span)]
         if DOI.fullmatch(citation.strip("()")) or citation_indices(citation) or NARRATIVE_CITATION.fullmatch(citation):
             return citation
-        if all(AUTHOR_YEAR.fullmatch(secondary(item)) for item in citation.strip("()").split(";")):
+        entries = group_entries(citation.strip("()"))
+        if entries and all(author_year(item) for item in entries):
             return citation
     markers = citation_markers(quote)
     return next(iter(markers)) if len(markers) == 1 else ""

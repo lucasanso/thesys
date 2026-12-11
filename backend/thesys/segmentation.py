@@ -13,6 +13,11 @@ ABBREVIATION = re.compile(
     r"inc|ltda|co|cia|min|máx|max|seg|art|arts|inc)|\b[A-ZÀ-Ý])\.$", re.I)
 
 
+ALWAYS_ABBREVIATED = {"al", "fig", "figs", "tab", "eq", "cap", "caps", "p", "pp", "vol", "nº", "eds", "orgs", "coord",
+                      "cf", "g", "e", "i", "vs", "aprox", "sr", "sra", "dr", "dra", "prof", "profa", "sec", "op",
+                      "cit", "ibid", "apud", "ltda", "cia", "arts"}
+
+
 def sentence_ends(text):
     ends = []
     for match in SENTENCE_BREAK.finditer(text):
@@ -22,9 +27,15 @@ def sentence_ends(text):
         before = text[max(0, match.start() - 12):match.start()]
         following = text[match.end():match.end() + 3].lstrip()
         # Keep "et al. (2020)", "Fig. 2" and "p. 34" with their sentence; a lowercase start also continues it.
-        if ABBREVIATION.search(before) and following[:1] and (following[:1].isdigit() or following[:1] in "([" or
-                                                              following[:1].islower() or before.rstrip(".")[-1:].isupper()):
-            continue
+        abbreviation = ABBREVIATION.search(before)
+        if abbreviation and following[:1]:
+            word = normalize(abbreviation[0][:-1]).split()[-1] if abbreviation[0][:-1].strip() else ""
+            initial = len(abbreviation[0]) == 2 and abbreviation[0][0].isupper()
+            # Unambiguous abbreviations never end a sentence; initials and words such as "mar" or "set" only
+            # continue it before a number, a parenthesis, a lowercase word or, for an initial, a name.
+            if word in ALWAYS_ABBREVIATED or (initial and following[:1].isupper()) or \
+                    following[:1].isdigit() or following[:1] in "([" or following[:1].islower():
+                continue
         if following[:1].islower():
             continue
         ends.append(match.end())

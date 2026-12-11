@@ -36,7 +36,7 @@ export type Finding = {
   review?: {verdict: Verdict; note: string; evidence?: Source | null; false_positive?: boolean}; missing_information: string[]
 }
 export type Report = Run & {
-  metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number;
+  metrics: {iff: number | null; coverage: number | null; integrity?: number | null; assessed?: number; counts: Record<Verdict, number>; verified: number; total: number;
     indeterminate_reasons?: {code: string; label: string; count: number}[]}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
   usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}
