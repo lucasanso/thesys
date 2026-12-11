@@ -732,6 +732,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       </div>
     </Panel> : <div className="cards">
       <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.verified} afirmações no denominador</small></div>
+      {report.metrics.hallucination_risk && <div className="metric"><span>Possível alucinação</span><strong>{report.metrics.hallucination_risk.alta + report.metrics.hallucination_risk.moderada}</strong><small>{report.metrics.hallucination_risk.alta} de risco alto · {report.metrics.hallucination_risk.moderada} moderado. Alerta de conteúdo sem lastro nas fontes, não indica a autoria</small></div>}
       {report.metrics.integrity !== undefined && <div className="metric"><span>Integridade das citações</span><strong>{percent(report.metrics.integrity)}</strong><small>Inclui fontes fora do escopo e afirmações sem referência ({report.metrics.assessed ?? 0}){report.metrics.uncited_evaluated ? `; ${report.metrics.uncited_evaluated} sem citação avaliadas na biblioteca` : ''}</small></div>}
       <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified} de {report.metrics.total} afirmações</small></div>
       <div className="metric"><span>Páginas processadas</span><strong>{report.pages_processed}/{report.pages_in_scope}</strong><small>{report.pending_review} pendências de revisão</small></div>
@@ -802,7 +803,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       </div>
       {!visibleFindings.length && <div className="empty"><h3>{comparison ? 'Nenhum trecho neste filtro' : 'Nenhuma afirmação neste filtro'}</h3></div>}
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
-        <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
+        <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small>{row.hallucination_risk && <span className={`risk-badge risk-${row.hallucination_risk}`}>Possível alucinação · risco {row.hallucination_risk}</span>}</div>
+        {Boolean(row.hallucination_signals?.length) && <ul className="risk-signals" aria-label="Sinais de possível alucinação">{row.hallucination_signals!.map((item) => <li key={item.code}>{item.label}</li>)}</ul>}
         <h3>{row.extraction_status === 'trecho_original' ? 'Análise direta do trecho original' : row.claim}</h3>
         <p><strong>Justificativa</strong> {row.rationale}</p>
         {row.extraction_detail && <p><strong>Extração</strong> {row.extraction_detail}</p>}

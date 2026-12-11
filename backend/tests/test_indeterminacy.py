@@ -301,3 +301,21 @@ def test_reranker_scores_are_cached_and_only_the_head_is_reranked(monkeypatch):
     assert retrieval.rerank_scores("q", rows[:12]) == [float(index + 1) for index in range(12)]
     retrieval.rerank_scores("q", rows)
     assert len(scored) == 15 and retrieval.take_stats()["rerank"]["n"] == 15
+
+
+def test_possible_hallucination_signals():
+    from thesys.risk import assess
+    bibliography = "SILVA, J. Estudo do sono. Revista, 2020."
+    assert assess({"verdict": "sustentada", "citation": "(SILVA, 2020)"}, bibliography) == (None, [])
+    level, signals = assess({"verdict": "fonte não disponível", "citation": "(COSTA, 2019)"}, bibliography)
+    assert level == "alta" and signals == ["referencia_inexistente"]
+    assert assess({"verdict": "não sustentada", "citation": "(SILVA, 2020)"}, bibliography) == ("moderada", ["sem_lastro"])
+    assert assess({"verdict": "contraditória", "citation_status": "sem citação", "citation": ""})[0] == "moderada"
+    assert assess({"verdict": "sem referência", "citation_status": "sem citação", "citation": ""}) == (None, [])
+
+
+def test_metrics_count_hallucination_risk():
+    from thesys.audit import metrics
+    rows = [{"verdict": "sustentada", "hallucination_risk": None},
+            {"verdict": "contraditória", "hallucination_risk": "alta"}]
+    assert metrics(rows)["hallucination_risk"] == {"alta": 1, "moderada": 0}
