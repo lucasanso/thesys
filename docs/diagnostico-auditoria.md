@@ -52,3 +52,9 @@ cd frontend && npm run build
 ```
 
 Com Qdrant disponível, defina `THESYS_TEST_QDRANT_URL` para incluir a validação vetorial. O CI da `develop` executa o teste de contrato com 120 trechos sintéticos e limita o fallback a 2%. Esse teste verifica localização, recuperação e o limite de fallback nas respostas simuladas. A calibração do julgamento por faixa de confiança usa o conjunto revisado descrito no benchmark. [Benchmark](benchmark.md)
+
+Para testar um provedor autorizado com poucas chamadas, use a instância de teste com o modelo e os limites configurados no servidor. O script requer Playwright, Chromium e o token de acesso à instância em `THESYS_TEST_APP_TOKEN`.
+
+```sh
+python backend/tests/check_live_audit.py --single-claim --url URL_DE_TESTE --model MODELO --artifacts /tmp/thesys-auditoria
+```
