@@ -134,6 +134,8 @@ def check(url, token, folder, chromium, verify_crossref):
         page.get_by_label("Token de acesso").fill(token)
         page.get_by_role("button", name="Entrar", exact=True).click()
         page.get_by_role("button", name="Novo projeto", exact=True).click()
+        project_options = page.get_by_role("combobox", name="Projeto", exact=True).locator('option:not([value=""])')
+        existing_projects = project_options.all_text_contents()
         title = "Pesquisa local " + secrets.token_hex(4)
         page.get_by_label("Nome do projeto").fill(title)
         page.get_by_role("button", name="Criar projeto", exact=True).first.click()
@@ -348,9 +350,12 @@ def check(url, token, folder, chromium, verify_crossref):
         confirmation.fill("token-incorreto")
         delete.click()
         expect(page.get_by_role("alert")).to_contain_text("token", ignore_case=True)
+        expect(project_options.filter(has_text=title)).to_have_count(1)
         confirmation.fill(token)
         delete.click()
-        expect(page.get_by_role("heading", name="Seu espaço de pesquisa", exact=True)).to_be_visible()
+        expect(project_options).to_have_text(existing_projects)
+        destination = existing_projects[0] if existing_projects else "Seu espaço de pesquisa"
+        expect(page.get_by_role("heading", name=destination, exact=True)).to_be_visible()
         assert not errors, errors
         browser.close()
     print("Login, aparência, atalhos, biblioteca, comparação de versões, PDF.js, chat, arquivo, Análise profunda, seções, filtros e exclusão validados.")
