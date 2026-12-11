@@ -22,6 +22,8 @@ from .ocr_contract import ROCM_OCR_FAILED
 from .retrieval import chunks, clear_vectors, index_vectors
 from .structure import enrich
 
+from .runlog import JOB, setup as setup_logging
+
 LOG = logging.getLogger(__name__)
 
 
@@ -287,6 +289,7 @@ def process_once():
         record = take(table)
         if not record:
             continue
+        token = JOB.set((record["id"], table))
         try:
             if table == "documents" and record["kind"] == "chat":
                 with chat_source_lock():
@@ -303,6 +306,8 @@ def process_once():
                 conn.execute("UPDATE documents SET status='failed',error=? WHERE id=? AND status='running'",
                              (str(failure), record["id"]))
         except Paused as reason:
+            LOG.warning("Job paused table=%s id=%s code=%s reason=%s", table, record["id"],
+                        getattr(reason, "code", None), reason)
             with db() as conn:
                 if table == "audits":
                     conn.execute("UPDATE audits SET status='paused',error=?,error_code=? WHERE id=? AND status='running'",
@@ -311,7 +316,7 @@ def process_once():
                     conn.execute(f"UPDATE {table} SET status='paused',error=? WHERE id=? AND status='running'",
                                  (str(reason), record["id"]))
         except Exception as failure:
-            LOG.error("Job failure table=%s id=%s type=%s", table, record["id"], type(failure).__name__)
+            LOG.error("Job failure table=%s id=%s type=%s", table, record["id"], type(failure).__name__, exc_info=True)
             message = ("Não foi possível extrair ou indexar o documento." if table == "documents"
                        else "Falha de processamento. Retome após verificar a configuração.")
             with db() as conn:
@@ -320,6 +325,7 @@ def process_once():
         finally:
             if table == "documents":
                 finish_document_cancellation(record)
+            JOB.reset(token)
         return True
     return False
 
@@ -343,5 +349,5 @@ def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    setup_logging()
     main()

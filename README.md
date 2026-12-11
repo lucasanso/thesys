@@ -185,3 +185,14 @@ THESYS_TEST_QDRANT_URL=http://127.0.0.1:6333 PYTHONPATH=backend \
 ### Diagnóstico do índice
 
 `python -m thesys.index_check [--project ID] [--audit ID]` confere, artigo por artigo, páginas, trechos, índice lexical e vetores no Qdrant, e testa a busca vetorial pelo próprio texto de alguns trechos. Com `--audit`, resume os resultados sem evidência da análise. Se apontar artigos indexados só até as primeiras páginas, pare o worker e rode `python -m thesys.reindex --rechunk`.
+
+### Logs e relatório de execução
+
+O worker grava um log persistente em `$THESYS_DATA/logs/thesys.jsonl` (JSON por linha, rotação a cada 20 MB, 5 arquivos), com o id da análise ou do documento em cada linha e o traceback das falhas. Para gerar um relatório de diagnóstico de uma análise (resultados, motivos, falhas de extração, chamadas ao modelo, tempos e erros do log):
+
+```bash
+docker compose exec worker python -m thesys.run_report --list
+docker compose exec worker python -m thesys.run_report --latest
+```
+
+O relatório também fica em `$THESYS_DATA/reports/<id>.md`. Ele não inclui chaves nem o endereço do provedor; inclui trechos curtos das afirmações.
