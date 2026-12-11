@@ -45,6 +45,7 @@ from .style_analysis import inspect_pages
 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
 MAX_FILES = 100
+MAX_LIBRARY_PDFS = 200
 PDF_BATCH_BUSY = "Aguarde a conclusão do lote de PDFs deste projeto para enviar outro."
 UPLOAD_BATCH_SECONDS = 1800
 CHAT_SESSION_HEADER = "X-Thesys-Chat-Session"
@@ -223,7 +224,7 @@ class ThesisSections(BaseModel):
 
 
 class UploadBatchRequest(BaseModel):
-    files: int = Field(ge=1, le=MAX_FILES)
+    files: int = Field(ge=1, le=MAX_LIBRARY_PDFS)
 
 
 class StyleRequest(BaseModel):
@@ -402,13 +403,15 @@ async def upload(project: str, user: User, request: Request):
 
 
 async def receive_documents(project, user, request, session=None, *, analysis=False):
+    max_files = MAX_FILES if session or analysis else MAX_LIBRARY_PDFS
+    # Larger library batches can use multiple requests without raising the per-request byte limit.
     limit = MAX_FILES * MAX_UPLOAD + 1024 * 1024
     too_large = "O lote excede o limite de upload."
     content_length = request.headers.get("content-length", "")
     if content_length.isdecimal() and int(content_length) > limit:
         raise HTTPException(413, too_large)
-    invalid = (f"Envie de 1 a {MAX_FILES} PDFs ou DOCX." if session or analysis else
-               f"Envie de 1 a {MAX_FILES} PDFs e selecione um tipo de documento válido.")
+    invalid = (f"Envie de 1 a {max_files} PDFs ou DOCX." if session or analysis else
+               f"Envie de 1 a {max_files} PDFs e selecione um tipo de documento válido.")
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
         raise HTTPException(422, invalid)
     batch = request.headers.get("X-Thesys-Upload-Batch")
@@ -426,7 +429,7 @@ async def receive_documents(project, user, request, session=None, *, analysis=Fa
 
     with pdf_upload_lock(project):
         await run_in_threadpool(check_pdf_queue, project, user, batch)
-        parser = MultiPartParser(request.headers, limited_body(), max_files=MAX_FILES, max_fields=1, max_part_size=1024)
+        parser = MultiPartParser(request.headers, limited_body(), max_files=max_files, max_fields=1, max_part_size=1024)
         try:
             form = await parser.parse()
         except MultiPartException:
@@ -438,7 +441,7 @@ async def receive_documents(project, user, request, session=None, *, analysis=Fa
                 raise HTTPException(422, invalid)
             kind = "analysis" if analysis else kind
             if batch:
-                docs = await run_in_threadpool(save_upload_part, project, user, files, kind, session, batch, part)
+                docs = await run_in_threadpool(save_upload_part, project, user, files, kind, session, batch, part, max_files)
             else:
                 docs = await run_in_threadpool(save_uploads, project, user, files, kind, session)
             return {"documents": docs}
@@ -502,7 +505,7 @@ def finish_upload_batch(project: str, batch: str, user: User):
     return Response(status_code=204)
 
 
-def save_upload_part(project, user, files, kind, session, batch, part):
+def save_upload_part(project, user, files, kind, session, batch, part, max_files):
     fingerprint = digest([kind, session, [(item.filename, item.size) for item in files]])
     with db() as conn:
         prior = conn.execute("SELECT fingerprint,result FROM upload_batch_parts WHERE batch=? AND key=?", (batch, part)).fetchone()
@@ -513,6 +516,8 @@ def save_upload_part(project, user, files, kind, session, batch, part):
         row = conn.execute("SELECT expected,received FROM upload_batches WHERE id=? AND project=?", (batch, project)).fetchone()
         if not row or row["received"] + len(files) > row["expected"]:
             raise HTTPException(422, "O envio ultrapassa a quantidade de arquivos declarada para o lote.")
+        if row["received"] + len(files) > max_files:
+            raise HTTPException(422, f"Envie até {max_files} arquivos para este destino.")
     result = save_uploads(project, user, files, kind, session)
     with db() as conn:
         conn.execute("""UPDATE upload_batches SET received=received+?, expires=unixepoch()+?

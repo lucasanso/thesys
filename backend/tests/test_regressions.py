@@ -48,9 +48,10 @@ def test_upload_limits_validation_and_private_http_responses(project):
     wrong = client.post(path + "/documents", headers={"Authorization": "Bearer wrong"},
                         files={"files": ("artigo.pdf", b"", "application/pdf")})
     assert wrong.status_code == 401 and wrong.headers["Cache-Control"] == "no-store"
-    files = [("files", (f"text-{i}.pdf", b"", "application/pdf")) for i in range(101)]
+    files = [("files", (f"text-{i}.pdf", b"", "application/pdf")) for i in range(201)]
     excess = client.post(path + "/documents", files=files)
-    assert excess.status_code == 400 and "100" in excess.json()["detail"]
+    assert excess.status_code == 400 and "200" in excess.json()["detail"]
+    assert client.post(path + "/upload-batches", json={"files": 201}).status_code == 422
     assert client.get(path + "/documents").json() == []
 
 
@@ -96,10 +97,10 @@ def test_delete_project_requires_owner_to_repeat_the_access_token(project, monke
 def test_pdf_batch_waits_for_every_file(project):
     client, path = project
     endpoint = path + "/documents"
-    files = [("files", (f"{i}.pdf", f"%PDF-1.7\n% {i}".encode(), "application/pdf")) for i in range(100)]
+    files = [("files", (f"{i}.pdf", f"%PDF-1.7\n% {i}".encode(), "application/pdf")) for i in range(200)]
     upload = client.post(endpoint, files=files)
     assert upload.status_code == 202
-    assert len(upload.json()["documents"]) == 100
+    assert len(upload.json()["documents"]) == 200
     following = {"files": ("seguinte.pdf", b"%PDF-1.7\n% seguinte", "application/pdf")}
     assert client.post(endpoint, files=following).status_code == 409
 
@@ -115,7 +116,7 @@ def test_pdf_batch_waits_for_every_file(project):
     with db.db() as conn:
         conn.execute("UPDATE documents SET status='failed' WHERE id=?", (last,))
     assert client.post(endpoint, files=following).status_code == 202
-    assert len(client.get(endpoint).json()) == 101
+    assert len(client.get(endpoint).json()) == 201
 
 
 def test_cancel_queued_pdf_releases_the_batch_and_keeps_it_for_reprocessing(project, monkeypatch):
@@ -246,11 +247,11 @@ def test_chunked_pdf_upload_enforces_total_body_limit(project, monkeypatch):
     assert retry.status_code == 202
 
 
-def test_project_upload_reservation_accepts_82_files_across_requests(project):
+def test_project_upload_reservation_accepts_200_files_across_requests(project):
     client, path = project
     route = path + "/upload-batches"
     endpoint = path + "/documents"
-    opened = client.post(route, json={"files": 82})
+    opened = client.post(route, json={"files": 200})
     assert opened.status_code == 201
     batch = opened.json()["id"]
 
@@ -260,15 +261,15 @@ def test_project_upload_reservation_accepts_82_files_across_requests(project):
 
     assert client.post(endpoint, files=files(0, 1)).status_code == 409
     part_one = {"X-Thesys-Upload-Batch": batch, "Idempotency-Key": "first"}
-    first = client.post(endpoint, headers=part_one, files=files(0, 41))
+    first = client.post(endpoint, headers=part_one, files=files(0, 100))
     assert first.status_code == 202
-    assert client.post(endpoint, headers=part_one, files=files(0, 41)).json() == first.json()
-    assert client.post(endpoint, headers=part_one, files=files(0, 42)).status_code == 409
+    assert client.post(endpoint, headers=part_one, files=files(0, 100)).json() == first.json()
+    assert client.post(endpoint, headers=part_one, files=files(0, 101)).status_code == 409
     assert client.post(route, json={"files": 1}).status_code == 409
     part_two = {**part_one, "Idempotency-Key": "second"}
-    assert client.post(endpoint, headers=part_two, files=files(41, 83)).status_code == 422
-    assert client.post(endpoint, headers=part_two, files=files(41, 82)).status_code == 202
-    assert len(client.get(endpoint).json()) == 82
+    assert client.post(endpoint, headers=part_two, files=files(100, 201)).status_code == 422
+    assert client.post(endpoint, headers=part_two, files=files(100, 200)).status_code == 202
+    assert len(client.get(endpoint).json()) == 200
     assert client.delete(route + "/" + batch).status_code == 204
     assert client.post(route, json={"files": 1}).status_code == 409
 

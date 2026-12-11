@@ -119,7 +119,7 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
     finally { active.current = null; setProgress('') }
   }
 
-  return <section className="panel">
+  return <section className="panel section-flow">
       <h2>Material a analisar</h2>
       {prepared && <div className="stack">
         <h3>Conferência das referências</h3>

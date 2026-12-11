@@ -61,6 +61,63 @@ def paste(field, text):
     }""", text)
 
 
+def check_preferences(page):
+    settings = page.get_by_role("button", name="Configurações", exact=True)
+    settings.click()
+    page.get_by_role("radio", name="Escuro", exact=True).check()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    shortcuts = page.locator(".shortcut-order li")
+    default_order = shortcuts.locator(".shortcut-label").all_text_contents()
+    shortcuts.nth(1).get_by_role("button", name="Subir", exact=False).press("Enter")
+    expect(shortcuts.first.locator(".shortcut-label")).to_have_text(default_order[1])
+    page.reload()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    settings.click()
+    expect(shortcuts.first.locator(".shortcut-label")).to_have_text(default_order[1])
+    shortcuts.first.locator("[data-drag-handle]").drag_to(shortcuts.nth(2))
+    expect(shortcuts.nth(2).locator(".shortcut-label")).to_have_text(default_order[1])
+    page.get_by_role("button", name="Restaurar ordem padrão").click()
+    expect(shortcuts.locator(".shortcut-label")).to_have_text(default_order)
+    page.get_by_role("radio", name="Sistema", exact=True).check()
+    assert page.locator("html").get_attribute("data-theme") is None
+
+
+def check_sections(page, thesis):
+    page.get_by_role("button", name="Análise profunda", exact=True).click()
+    page.get_by_role("button", name="Seções da tese", exact=True).click()
+    page.get_by_label("PDF da tese").select_option(label=thesis.name)
+    add = page.get_by_role("button", name="Adicionar seção", exact=True)
+    add.click()
+    section_pages = page.get_by_role("textbox", name="Páginas", exact=True)
+    prepare = page.get_by_role("button", name="Preparar análise da seção", exact=True)
+    start = page.get_by_role("button", name="Iniciar análise da seção", exact=True)
+    section_pages.first.fill("3")
+    expect(prepare).to_be_disabled()
+    section_pages.first.fill("1")
+    add.click()
+    page.get_by_label("Nome da seção", exact=True).last.fill("Resultados")
+    section_pages.last.fill("1")
+    page.get_by_role("button", name="Salvar seções", exact=True).click()
+    expect(page.get_by_text("Há páginas repetidas", exact=False)).to_be_visible()
+    section_pages.last.fill("2")
+    page.get_by_role("button", name="Salvar seções", exact=True).click()
+    expect(page.get_by_text("Seções salvas.")).to_be_visible()
+    prepare.click()
+    expect(start).to_be_visible()
+    select = page.get_by_role("radio", name="Selecionar", exact=True)
+    select.first.check()
+    expect(start).to_have_count(0)
+    select.last.check()
+    prepare.click()
+    start.click()
+    expect(page.get_by_text("Páginas da seção 2", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Auditorias", exact=True).click()
+    page.get_by_label("Filtrar por tipo de material").select_option("thesis")
+    page.get_by_label("Filtrar por idioma").select_option("")
+    page.get_by_label("Filtrar por seção da tese").select_option("Resultados")
+    expect(page.get_by_role("button", name=thesis.name, exact=False)).to_have_count(1)
+
+
 def check(url, token, folder, chromium, verify_crossref):
     before, after, article = (folder / name for name in ("tese-v1.pdf", "tese-v2.pdf", "artigo-doi.pdf"))
     make_pdf(before, [INTRODUCTION, RESULT.format(percent=12)])
@@ -69,6 +126,7 @@ def check(url, token, folder, chromium, verify_crossref):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=chromium)
         page = browser.new_page(viewport={"width": 1280, "height": 850}, accept_downloads=True)
+        page.set_default_timeout(10_000)
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(url)
@@ -80,8 +138,9 @@ def check(url, token, folder, chromium, verify_crossref):
         page.get_by_label("Nome do projeto").fill(title)
         page.get_by_role("button", name="Criar projeto", exact=True).first.click()
         expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
+        check_preferences(page)
 
-        page.get_by_role("button", name="Importar documentos", exact=True).click()
+        page.get_by_role("button", name="Biblioteca", exact=True).click()
         upload(page, "thesis", [before, after], 2)
         page.get_by_role("button", name="Comparar versões", exact=True).click()
         page.get_by_role("combobox", name="Versão original", exact=True).select_option(label=before.name)
@@ -114,8 +173,8 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(page.get_by_role("main").get_by_text("Risco de plágio", exact=True)).to_be_visible()
         legend = page.locator(".sidebar .analysis-legend")
         expect(legend.locator("dt")).to_have_text([
-            "sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte",
-            "fonte não disponível", "indeterminada",
+            "sustentada", "parcial", "contraditória", "não sustentada",
+            "fora do escopo da fonte", "fonte não disponível", "indeterminada",
             "Risco de plágio", "Coincidência literal entre aspas",
         ])
         expect(legend.get_by_text("As fontes confirmam a afirmação.", exact=True)).to_be_visible()
@@ -146,6 +205,7 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(page.get_by_text("Análise local de estilo", exact=True)).to_be_visible()
         page.get_by_label("Filtrar por idioma").select_option("en")
         expect(page.get_by_text("Nenhuma análise corresponde aos filtros", exact=True)).to_be_visible()
+        check_sections(page, after)
         page.get_by_role("button", name="Chat", exact=True).click()
         question_field = page.get_by_role("textbox", name="Pergunta", exact=True)
         sources = page.get_by_role("button", name="Fontes", exact=True)
@@ -204,6 +264,7 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(page.locator(".answer").last).to_contain_text("Evidência insuficiente")
         if verify_crossref:
             page.get_by_role("button", name="Biblioteca", exact=True).click()
+            page.get_by_role("group", name="Forma de importação").get_by_role("button", name="Arquivos PDF", exact=True).click()
             upload(page, "article", [article], 3)
             page.get_by_role("combobox", name="Filtrar por tipo").select_option("article")
             expect(page.locator(".entry").get_by_text(before.name, exact=True)).to_have_count(0)
@@ -266,15 +327,33 @@ def check(url, token, folder, chromium, verify_crossref):
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             page.set_viewport_size({"width": 1280, "height": 850})
 
+        page.get_by_role("button", name="Novo chat", exact=True).click()
+        expect(page.get_by_text("Como posso ajudar?", exact=True)).to_be_visible()
+        page.get_by_role("button", name="Conversas anteriores", exact=True).click()
+        page.locator(".chat-archive-list .run-row").first.click()
+        expect(page.get_by_text("Disponível até", exact=False)).to_be_visible()
+        expect(page.locator(".chat-archive .answer").first).to_contain_text("Trecho de teste")
+        page.get_by_role("button", name="Todas as conversas", exact=True).click()
+        expect(page.locator(".chat-archive-list .run-row")).to_have_count(1)
         page.get_by_role("button", name="Auditorias", exact=True).click()
         expect(page.get_by_role("heading", name="Histórico de análises", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Iniciar auditoria", exact=True)).to_have_count(0)
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         page.screenshot(path=str(folder / "auditoria-movel.png"))
+        page.get_by_role("button", name="Configurações", exact=True).click()
+        page.get_by_role("button", name="Excluir projeto", exact=True).click()
+        confirmation = page.get_by_label("Token de acesso")
+        delete = page.get_by_role("button", name="Confirmar exclusão", exact=True)
+        confirmation.fill("token-incorreto")
+        delete.click()
+        expect(page.get_by_role("alert")).to_contain_text("token", ignore_case=True)
+        confirmation.fill(token)
+        delete.click()
+        expect(page.get_by_role("heading", name="Seu espaço de pesquisa", exact=True)).to_be_visible()
         assert not errors, errors
         browser.close()
-    print("Login, biblioteca, comparação de versões, PDF.js, chat, Análise profunda, filtros e layout móvel validados.")
+    print("Login, aparência, atalhos, biblioteca, comparação de versões, PDF.js, chat, arquivo, Análise profunda, seções, filtros e exclusão validados.")
     if verify_crossref:
         print("Consulta ao Crossref e recuperação local de evidência no chat validadas.")
 

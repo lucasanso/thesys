@@ -93,8 +93,93 @@ def references(citation, bibliography):
     names = names_in(YEAR.sub("", citation))
     if not years or not names:
         return []
-    return [entry for entry in re.split(r"\n+", bibliography) if years.intersection(YEAR.findall(entry))
+    return [entry for entry in bibliography_entries(bibliography) if years.intersection(YEAR.findall(entry))
             and names.intersection(names_in(re.split(YEAR, entry, maxsplit=1)[0]))]
+
+
+ENTRY_START = re.compile(r"^(?:\[\d+\]|\d+[.)]\s|[A-ZÀ-Ý][A-ZÀ-Ý'’\- ]{1,40},|[A-ZÀ-Ý][\w'’\-]+,\s*[A-ZÀ-Ý]\.|_{3,})")
+
+
+def bibliography_entries(bibliography):
+    """Join reference entries that the PDF extraction broke into several lines."""
+    entries = []
+    for line in bibliography.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if entries and entries[-1]:
+                entries.append("")
+            continue
+        previous = entries[-1] if entries else ""
+        complete = bool(YEAR.search(previous)) and previous.endswith((".", ".]"))
+        if not previous or ENTRY_START.match(stripped) or complete or len(previous) > 600:
+            entries.append(stripped)
+        else:
+            entries[-1] = (previous[:-1] if previous.endswith("-") else previous + " ") + stripped
+    return [entry for entry in entries if entry]
+
+
+def split_citation(citation):
+    """Split grouped citations such as "(Silva, 2020; Souza et al., 2019)" into individual markers."""
+    text = citation.strip()
+    if DOI.search(text) or citation_indices(text):
+        return [text]
+    inner = text[1:-1] if text.startswith("(") and text.endswith(")") else text
+    expanded = []
+    for piece in (item.strip(" .,") for item in inner.split(";")):
+        if not piece:
+            continue
+        piece = re.sub(r"\s*\((\s*(?:19|20)\d{2}[a-z]?[^()]*)\)", r", \1", piece)
+        years = YEAR.findall(piece)
+        names = YEAR.sub("", piece).strip(" ,.")
+        expanded.extend([f"{names}, {year}" for year in years] if len(years) > 1 and names else [piece])
+    return expanded or [text]
+
+
+def metadata_match(citation, corpus):
+    """Match the first cited author and the year directly against library metadata."""
+    citation = secondary(citation)
+    years = {year[:4] for year in YEAR.findall(citation)}
+    names = [word for word in author_words(YEAR.sub("", citation)).split() if word not in LINKING_NAMES | {"e", "pp"}]
+    if not years or not names:
+        return []
+    return [item["id"] for item in corpus if str(item["metadata"].get("year")) in years
+            and names[0] in author_words(item["metadata"].get("authors") or "").split()]
+
+
+def resolve_sources(citation, bibliography, corpus, *, choices=None):
+    """Resolve each citation of a grouped marker; return located ids and the markers left unresolved."""
+    located, pending = set(), []
+    for piece in split_citation(citation):
+        ids = resolve(piece, bibliography, corpus, choices=choices)
+        if len(ids) > 1:
+            narrowed = set(ids) & set(metadata_match(piece, corpus))
+            ids = sorted(narrowed) if len(narrowed) == 1 else ids
+        if not ids:
+            ids = metadata_match(piece, corpus)
+        if len(ids) == 1:
+            located.update(ids)
+        else:
+            pending.append((piece, "ambígua" if ids else "não localizada"))
+    return sorted(located), pending
+
+
+def nearby_citation(text, first, last):
+    """Find the citation that closes the sentence or paragraph containing text[first:last]."""
+    def markers(window, offset):
+        found = []
+        for marker in citation_markers(window):
+            position = window.find(marker)
+            if position >= 0:
+                found.append((offset + position, marker))
+        return sorted(found)
+    paragraph_end = text.find("\n\n", last)
+    paragraph_end = len(text) if paragraph_end < 0 else paragraph_end
+    after = markers(text[last:min(paragraph_end, last + 400)], last)
+    if after:
+        return after[0][1]
+    paragraph_start = max(text.rfind("\n\n", 0, first), first - 250, 0)
+    before = markers(text[paragraph_start:first], paragraph_start)
+    return before[-1][1] if before else ""
 
 
 def resolve(citation, bibliography, corpus, *, choices=None):

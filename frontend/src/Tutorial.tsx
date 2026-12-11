@@ -1,3 +1,5 @@
+import { maxLibraryPdfs } from './client'
+
 export function Tutorial() {
   return <>
     <div className="page-heading"><div><h1>Tutorial</h1><p>Prepare as fontes e revise uma tese no Thesys.</p></div></div>
@@ -5,7 +7,7 @@ export function Tutorial() {
       <h2>Da biblioteca à análise</h2>
       <ol>
         <li><strong>Crie um projeto.</strong> Use um projeto por pesquisa para organizar a tese e as fontes.</li>
-        <li><strong>Adicione os artigos em Biblioteca.</strong> Importe até 100 PDFs por lote e aguarde o estado Disponível. O Thesys indexa trechos dos artigos para recuperá-los durante a análise. Confira os metadados de autor, ano e DOI.</li>
+        <li><strong>Adicione os artigos em Biblioteca.</strong> Importe até {maxLibraryPdfs} PDFs por lote e aguarde o estado Disponível. O Thesys indexa trechos dos artigos para recuperá-los durante a análise. Confira os metadados de autor, ano e DOI.</li>
         <li><strong>Envie o material.</strong> Em Análise profunda, entregue um PDF, DOCX ou texto colado. O Thesys localiza artigos pertinentes na biblioteca. Para usar o modelo, autorize o envio de trechos em Configurações.</li>
         <li><strong>Confira o relatório em Auditorias.</strong> Filtre o histórico por tipo de material e idioma. Revise a classificação, a justificativa e a confiança de cada afirmação. Abra a evidência, registre a revisão e exporte em CSV ou JSON.</li>
       </ol>
