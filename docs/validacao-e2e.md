@@ -36,6 +36,22 @@ O script também repete a auditoria no mesmo projeto e confere que o relatório 
 
 ## Execução registrada
 
+### Classificações da análise profunda
+
+Em 11 de dezembro de 2026, a API e o worker processaram material sintético em português e artigos em inglês com o Qwen3-4B-Instruct local. A validação conferiu o rótulo, o texto literal, a localização da evidência e a exportação em JSON e CSV.
+
+| Caso | Resultado observado |
+| --- | --- |
+| O estudo citado informa o mesmo aumento de 7% atribuído ao grupo de adultos. | Sustentada |
+| A afirmação informa 30% e o mesmo ensaio informa 7% para a mesma medida. | Contraditória |
+| A afirmação fala de crianças e a passagem recuperada trata de adultos. | Indeterminada |
+| A afirmação generaliza para todas as idades. O artigo informa melhora em adultos e declara que faltam resultados dos demais grupos. | Parcial |
+| A afirmação atribui causa ao suplemento. O artigo citado declara que seu desenho observacional não permite estabelecer causalidade. | Não sustentada |
+
+Os cinco casos exercitaram a recuperação lexical. O teste de integração com o Qdrant confere separadamente a recuperação vetorial multilíngue e a passagem com localização preservada. Para medir desempenho em material de pesquisa anotado, use o [benchmark](benchmark.md).
+
+### Auditoria completa
+
 Em 10 de dezembro de 2026, o teste passou no Chromium com Qdrant 1.15.5 e o modelo Qwen3-4B-Instruct-2507 quantizado em Q4_K_M, servido localmente pelo llama.cpp b7400. O gateway usou HTTPS e respostas estruturadas.
 
 | Verificação | Resultado |

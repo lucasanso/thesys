@@ -1,14 +1,162 @@
 """Compare every extracted target passage with every selected source batch."""
+import re
+from decimal import Decimal
 from itertools import chain
 
 from pydantic import ValidationError
 
-from .audit import CLASSES, Judgment, Quote, indeterminate, literal_evidence
+from .audit import CLASSES, Judgment, Quote, excerpt_spans, indeterminate, literal_evidence, normalize
 from .confidence import estimate_confidence
 from .db import dump
 from .llm import BOOLEAN, STRING, Paused, array, cached_response, call, digest, object_schema, save_response
 
 VERSION = "comparison-1"
+EVIDENCE_SCOPES = ("direto", "parcial", "incompatível", "incerto")
+RATE = re.compile(r"(?<![\w.,])[+−-]?\d+(?:[.,]\d+)?\s*%")
+QUALIFIED_RATE = re.compile(
+    r"\b(?:até|cerca de|aproximadamente|pelo menos|mais de|menos de|intervalo de confiança|up to|about|around|"
+    r"approximately|at least|more than|less than|confidence interval)\b"
+    r"|\d\s*(?:a|e|to|and|[-–])\s*\d+(?:[.,]\d+)?\s*%", re.I,
+)
+NAMED_TRIAL = re.compile(
+    r"\b(?:ensaio|estudo|experimento|protocolo)\s+(?:cl[ií]nico\s+|randomizado\s+)?([A-Z][\w-]{3,})\b"
+    r"|\b([A-Z][\w-]{3,})\s+(?:[\w]+[- ](?:day|week|month|year)\s+)?(?:randomized\s+)?"
+    r"(?:trial|study|experiment|protocol)\b"
+)
+DURATION = re.compile(r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+                      r"|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|onze|doze)"
+                      r"[- ](day|week|month|year|dia|semana|mes|mese|ano)s?\b")
+DURATION_NUMBERS = {word: number for words in (
+    "one two three four five six seven eight nine ten eleven twelve",
+    "um dois tres quatro cinco seis sete oito nove dez onze doze",
+) for number, word in enumerate(words.split(), 1)} | {"uma": 1, "duas": 2}
+DURATION_UNITS = {"dia": "day", "semana": "week", "mes": "month", "mese": "month", "ano": "year"}
+POPULATIONS = {
+    "adults": r"adult(?:o|a)?s?",
+    "children": r"children|child|criancas?",
+    "adolescents": r"adolescents?|adolescentes?|teenagers?",
+}
+MEASURES = {
+    "accuracy": r"accuracy|acuracia|exatidao",
+    "sensitivity": r"sensitivity|sensibilidade",
+    "specificity": r"specificity|especificidade",
+    "mortality": r"mortality|mortalidade",
+    "reading speed": r"reading speed|velocidade de leitura",
+    "sleep": r"sleep(?: scores?| quality)?|sono|qualidade do sono",
+}
+CHANGE = {"increase": r"increas\w*|improv\w*|aument\w*|melhor\w*",
+          "decrease": r"decreas\w*|reduc\w*|reduz\w*|diminu\w*"}
+AMBIGUOUS_TRIAL = re.compile(
+    r"\b(?:placebo|controle|control|subgrupo|subgroup|homens|mulheres|women|men|idosos|older|"
+    r"would|could|estimated|expected|poderia|esperado|estimado|did not|nao|apenas|somente|only|except|exclu\w*|"
+    r"porque|devido|because|caused|attributed|atribu\w*)\b"
+)
+GENERIC_TRIAL_NAMES = {"randomized", "controlled", "clinical", "pragmatic", "pilot", "prospective", "retrospective",
+                       "first", "second", "this", "esse", "este", "piloto", "clinico", "randomizado"}
+ALL_AGES = re.compile(r"\b(?:todas as faixas etarias|todas as idades|all age groups|all ages)\b")
+AGES_UNREPORTED = re.compile(
+    r"\b(?:other age groups|outras faixas etarias)\b[^.!?]{0,80}"
+    r"\b(?:not reported|unreported|unavailable|nao (?:foram |foi )?(?:relatad\w*|disponiv\w*))\b",
+)
+CAUSAL_CLAIM = re.compile(r"\b(?:causou|causaram|causad[oa]|caused|led to|resulted in)\b")
+CAUSAL_LIMIT = re.compile(
+    r"\b(?:cannot establish|could not establish|does not establish|does not permit establishing|did not permit establishing|"
+    r"nao (?:permite|permitiu|pode|foi possivel) (?:estabelecer|inferir))\b[^.!?]{0,100}\bcaus\w*\b"
+)
+CAUSAL_NEGATION = re.compile(r"\b(?:nao|nunca|not|never)(?:\s+\w+){0,3}\s+(?:caus\w*|led to|resulted in)\b")
+
+
+def scope_of(evaluation):
+    if not isinstance(evaluation, dict):
+        return None
+    dimensions = [evaluation.get(key) for key in ("population", "measure", "conditions")]
+    if any(value not in EVIDENCE_SCOPES for value in dimensions):
+        return None
+    return next((grade for grade in ("incompatível", "incerto", "parcial") if grade in dimensions), "direto")
+
+
+def point_rates(target, original, evidence):
+    texts = (target, original, evidence)
+    rates = [RATE.findall(text) for text in texts]
+    if any(len(values) != 1 for values in rates) or any(QUALIFIED_RATE.search(text) for text in texts):
+        return None
+    labels = [values[0] for values in rates]
+    values = [Decimal(label.replace("%", "").replace(",", ".").replace("−", "-").strip()) for label in labels]
+    if values[0] == values[1]:
+        return labels[0], labels[2], values[0] != values[2]
+    return None
+
+
+def trial_names(text):
+    return {normalize(first or last) for first, last in NAMED_TRIAL.findall(text)} - GENERIC_TRIAL_NAMES
+
+
+def scope_terms(text, choices):
+    return {key for key, pattern in choices.items() if re.search(fr"\b(?:{pattern})\b", text)}
+
+
+def trial_scope(text, *, within=None):
+    """Return a signature only for explicitly comparable changes in a named trial."""
+    plain = normalize(text)
+    periods = {(int(value) if value.isdigit() else DURATION_NUMBERS[value], DURATION_UNITS.get(unit, unit))
+               for value, unit in DURATION.findall(plain)}
+    features = [trial_names(text), periods, *(scope_terms(plain, choices) for choices in (POPULATIONS, MEASURES, CHANGE))]
+    if AMBIGUOUS_TRIAL.search(plain) or re.search(r"[.!?]\s+(?=\S)", text.strip()):
+        return None
+    if within is not None:
+        return within if features[3] and all(not seen or seen == {actual} for seen, actual in zip(features, within)) else None
+    if (any(len(values) != 1 for values in features)
+            or not re.search(r"\b(?:baseline|valor inicial|linha de base|linha basal)\b", plain)):
+        return None
+    return tuple(next(iter(values)) for values in features)
+
+
+def documented_limits(target, original, quote, context):
+    names = trial_names(original)
+    if len(names) != 1 or names != trial_names(context):
+        return {}
+    target, original, quote, context = map(normalize, (target, original, quote, context))
+    measures = scope_terms(original, MEASURES)
+    if len(measures) != 1 or measures != scope_terms(context, MEASURES):
+        return {}
+    population = scope_terms(context, POPULATIONS)
+    if (ALL_AGES.search(original) and ALL_AGES.search(target) and AGES_UNREPORTED.search(quote)
+            and len(population) == 1 and scope_terms(original, CHANGE) == scope_terms(context, CHANGE) == {"increase"}):
+        groups = {"adults": "adultos", "children": "crianças", "adolescents": "adolescentes"}
+        group = groups[next(iter(population))]
+        return {"verdict": "parcial", "scope_match": "parcial", "needs_review": True,
+                "rationale": f"A fonte relata a melhora em {group} e informa que não apresentou resultados das demais faixas etárias.",
+                "recommendation": "Restrinja a afirmação à faixa etária estudada ou cite evidências para os outros grupos."}
+    if (CAUSAL_CLAIM.search(original) and CAUSAL_CLAIM.search(target) and CAUSAL_LIMIT.search(quote)
+            and not any(CAUSAL_NEGATION.search(text) or CAUSAL_LIMIT.search(text) for text in (target, original))
+            and len(population) == 1 and population == scope_terms(original, POPULATIONS)):
+        return {"verdict": "não sustentada", "scope_match": "direto", "needs_review": True,
+                "explicit_limitation": True,
+                "rationale": "O artigo relata o resultado, mas declara que seu desenho não permite atribuir a causa à intervenção.",
+                "recommendation": "Descreva a associação observada e preserve a limitação declarada no artigo."}
+    return {}
+
+
+def find_documented_limit(target, original, row):
+    context = row["text"]
+    for start, end in excerpt_spans(context).values():
+        candidate = context[start:end]
+        limits = documented_limits(target, original, candidate, context)
+        if limits:
+            verified = literal_evidence([Quote(chunk_id=row["id"], quote=candidate)], [row], allow_short_source=True)
+            if verified:
+                return {**limits, "evidence": verified}
+    return {}
+
+
+def include_documented_limit(target, original, evidence, row):
+    limits = documented_limits(target, original, evidence[0]["quote"], row["text"])
+    if limits:
+        return limits
+    limits = find_documented_limit(target, original, row)
+    if limits:
+        evidence.extend(limits.pop("evidence"))
+    return limits
 
 
 def passages(pages, size, overlap=0):
@@ -46,10 +194,13 @@ def source_batches(conn, corpus):
         yield batch
 
 
-def compare_batch(run, target, rows, *, purpose="comparison", second_reading=False):
+def compare_batch(run, target, rows, *, purpose="comparison", second_reading=False, target_excerpt=None):
     aliases = {str(index): row for index, row in enumerate(rows, 1)}
     payload = {"material": target, "sources": [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]}
-    revision = run["prompt"] if purpose == "deep_analysis" else VERSION
+    deep = purpose == "deep_analysis"
+    if deep:
+        payload["target_excerpt"] = target_excerpt or target
+    revision = f"{run['prompt']}:evidence-scope-6" if deep else VERSION
     key, cached = cached_response(run["project"], purpose, revision, [payload, rows, second_reading])
     if cached is not None:
         return cached
@@ -58,6 +209,12 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
                                      "minItems": 1, "maxItems": 3},
                            rationale=STRING, recommendation=STRING, needs_review=BOOLEAN,
                            issue_types=array(STRING), missing_information=array(STRING))
+    if deep:
+        fields = schema["properties"].copy()
+        grade = {"type": "string", "enum": list(EVIDENCE_SCOPES)}
+        checks = object_schema(population=grade, measure=grade, conditions=grade,
+                               result_form={"type": "string", "enum": ["percentuais pontuais", "outro"]})
+        schema = object_schema(evidence=fields.pop("evidence"), scope_checks=checks, **fields)
     instruction = ("Leia integralmente material e todos os trechos em sources. Avalie as afirmações factuais no material. "
                    "Use sustentada para apoio integral, parcial para apoio a parte do material, contraditória se a fonte "
                    "indicar explicitamente algo incompatível nas mesmas condições, não sustentada se a fonte pertinente "
@@ -65,10 +222,26 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
                    "Copie em evidence pelo menos uma frase literal de sources com seu chunk_id, inclusive para "
                    "indeterminada. Se uma fonte for muito curta, copie-a inteira. Em rationale, explique em português a relação com o material, incluindo os valores "
                    "relevantes. Seja breve. Não estime percentuais de confiança.")
+    if deep:
+        instruction = (
+            "Confira se material está expresso em target_excerpt. Encontre a passagem mais pertinente em sources e copie "
+            "a frase literal com chunk_id em evidence, preservando o idioma. Em scope_checks, julgue separadamente population "
+            "(quem foi estudado), measure (o que foi medido e em qual unidade) e conditions (o ensaio e suas condições). "
+            "Nesses três campos, use direto se forem comparáveis, parcial se só uma parte for comparável, incompatível se "
+            "forem diferentes, incerto se faltarem detalhes. Nenhum desses campos depende dos valores de resultado. "
+            "Use percentuais pontuais em result_form somente se ambos os textos informarem um único resultado percentual "
+            "exato para a mesma medida e unidade. Use outro para limites, intervalos, metas ou medidas diferentes. "
+            "Só depois compare os valores e escolha o verdict. "
+            "Exemplo: no mesmo ensaio de solo, 12 mg/kg de fósforo comparado com 5 mg/kg de fósforo tem escopo direto "
+            "e veredito contraditória. Um resultado sobre fósforo no solo comparado com uma afirmação sobre fósforo "
+            "na água tem escopo incompatível e veredito indeterminada. Valores iguais no mesmo escopo sustentam a afirmação. "
+            "Uma população incluída no grupo mais amplo da afirmação é cobertura parcial, mesmo se os outros grupos "
+            "não tiverem sido avaliados. Use não sustentada somente quando a fonte "
+            "pertinente contiver informação que não justifique a alegação; silêncio ou falta de contexto é indeterminada. "
+            "Justifique em português em até duas frases, citando população, medida e valores relevantes."
+        )
     if second_reading:
-        instruction += " Faça uma segunda leitura independente e confira população, medida, valores e condições do estudo."
-    if purpose == "deep_analysis":
-        instruction += " Compare os trechos mesmo se estiverem em português e inglês. Preserve as citações no idioma original."
+        instruction += " Faça uma segunda leitura e confira separadamente o escopo e os resultados numéricos."
     for attempt in range(2):
         retry = " Copie a citação exatamente como aparece na fonte, sem alterar pontuação ou números." if attempt else ""
         raw = call(run["project"], run["id"], purpose, instruction + retry, payload, schema)
@@ -76,13 +249,51 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
             judgment = Judgment.model_validate(raw)
         except ValidationError:
             continue
+        checks = raw.get("scope_checks") if deep else None
+        scope_match = scope_of(checks) if deep else None
+        if deep and (not scope_match or checks.get("result_form") not in {"percentuais pontuais", "outro"}):
+            continue
         evidence = literal_evidence([
             Quote(chunk_id=aliases.get(item.chunk_id, {}).get("id", ""), quote=item.quote) for item in judgment.evidence
         ], rows, allow_short_source=True)
         if judgment.verdict in CLASSES and evidence and judgment.rationale.strip() and not any(e["review_required"] for e in evidence):
             result = {**judgment.model_dump(), "evidence": evidence}
+            if deep:
+                result["scope_match"] = scope_match
+                if len(evidence) == 1:
+                    original = payload["target_excerpt"]
+                    quote = evidence[0]["quote"]
+                    original_scope, source_scope = trial_scope(original), trial_scope(quote)
+                    different_scope = (original_scope is not None and source_scope is not None
+                                       and original_scope[:-1] != source_scope[:-1])
+                    if different_scope:
+                        result["scope_match"] = "incompatível"
+                    confirmed_scope = (original_scope is not None
+                                       and original_scope == source_scope == trial_scope(target, within=original_scope))
+                    direct_scope = result["scope_match"] == "direto" and checks["result_form"] == "percentuais pontuais"
+                    rates = point_rates(target, original, quote) if confirmed_scope or direct_scope else None
+                    if rates:
+                        claimed, reported, conflict = rates
+                        if conflict:
+                            result.update(verdict="contraditória", scope_match="direto",
+                                          rationale=f"A afirmação informa {claimed} e a fonte informa {reported} para a mesma medida.",
+                                          recommendation="Confira o percentual e corrija a afirmação com base no artigo.",
+                                          issue_types=["divergência numérica"], missing_information=[], needs_review=True)
+                        elif confirmed_scope:
+                            result.update(verdict="sustentada", scope_match="direto",
+                                          rationale=f"A afirmação e a fonte informam {reported} para a mesma medida no mesmo ensaio.",
+                                          recommendation="Mantenha a referência ao estudo ao apresentar o percentual.",
+                                          issue_types=[], missing_information=[], needs_review=False)
+                    else:
+                        row = next(row for row in rows if row["id"] == evidence[0]["chunk_id"])
+                        limits = include_documented_limit(target, original, evidence, row)
+                        if limits:
+                            result.update(issue_types=[], missing_information=[], **limits)
             save_response(run["project"], key, result)
             return result
+    if deep:
+        return {"verdict": "indeterminada", "scope_match": "incerto", "evidence": [],
+                "rationale": "A avaliação não produziu uma citação que pudesse ser conferida no texto da fonte."}
     raise Paused("O modelo não devolveu evidência verificável para um bloco. Retome para tentar novamente.")
 
 

@@ -1033,12 +1033,13 @@ def export(audit: str, format: Literal["csv", "json"], user: User):
     out = io.StringIO()
     writer = csv.writer(out)
     fields = ("claim", "citation", "verdict", "rationale", "location", "evidence", "recommendation", "review")
-    writer.writerow((*fields, "confidence_score", "confidence_level", "confidence_factors"))
+    writer.writerow((*fields, "confidence_score", "confidence_level", "confidence_factors", "scope_match", "target_excerpt"))
     for row in data["results"]:
         values = [value if isinstance(value := row[key], str) else dump(value) for key in fields]
         confidence = row["confidence"]
         values.extend([str(confidence["score"]) if confidence["score"] is not None else "",
-                       confidence["level"], " | ".join(confidence["factors"])])
+                       confidence["level"], " | ".join(confidence["factors"]),
+                       row.get("scope_match") or "", row.get("quote") or ""])
         writer.writerow(["'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value for value in values])
     return Response(out.getvalue(), media_type="text/csv", headers=headers)
 

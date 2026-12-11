@@ -1,10 +1,43 @@
 """Verify extracted claims against the project's article library."""
-from .audit import fit, indeterminate, resolve
-from .comparison import compare_batch
+from .audit import fit, indeterminate, normalize, resolve
+from .comparison import CAUSAL_CLAIM, compare_batch, find_documented_limit
 from .confidence import estimate_confidence
 from .retrieval import retrieve
 
 VERSION = "deep-analysis-1"
+CRITICAL_VERDICTS = {"contraditória", "não sustentada"}
+
+
+def weigh_evidence(judgment, cited):
+    match = judgment["scope_match"]
+    verdict = judgment["verdict"]
+    if match == "direto" and (verdict != "não sustentada" or cited):
+        return judgment
+    if match == "parcial" and verdict in {"sustentada", "parcial"}:
+        if verdict == "parcial":
+            return judgment
+        return {**judgment, "verdict": "parcial", "needs_review": True,
+                "rationale": "A evidência recuperada cobre apenas parte da afirmação. Confira as demais condições no material original."}
+    if match == "incompatível":
+        reason = "A passagem recuperada trata de população, condições ou medidas diferentes das descritas na afirmação."
+    elif verdict == "indeterminada":
+        return judgment
+    elif verdict == "não sustentada" and not cited:
+        reason = "A busca não encontrou sustentação no material recuperado. A referência original ainda precisa ser conferida."
+    else:
+        reason = "As passagens recuperadas não permitem confirmar se as condições da fonte e da afirmação são comparáveis."
+    return {**judgment, "verdict": "indeterminada", "rationale": reason}
+
+
+def prioritize_sources(rows):
+    selected, remaining = [], []
+    per_document = {}
+    for row in rows:
+        document = row["document"]
+        count = per_document.get(document, 0)
+        (selected if count < 2 else remaining).append(row)
+        per_document[document] = count + 1
+    return selected + remaining
 
 
 def analyze_claim(run, claim):
@@ -15,38 +48,74 @@ def analyze_claim(run, claim):
     cited = resolve(citation, run["bibliography"] or citation, corpus) if citation else []
     citation_status = ("localizada" if len(cited) == 1 else "ambígua" if cited else "não localizada") if citation else None
     claim = {**claim, "citation_status": citation_status}
-    ids = cited if len(cited) == 1 else [doc["id"] for doc in corpus]
+    all_ids = [doc["id"] for doc in corpus]
+    ids = cited if len(cited) == 1 else all_ids
     if not ids:
         return indeterminate(claim, "A biblioteca do projeto não tem artigos disponíveis para verificar a afirmação.")
 
     query = claim["claim"]
+    causal = bool(CAUSAL_CLAIM.search(normalize(claim["quote"])))
 
     def evidence_rows(candidate_limit, limit):
-        rows = retrieve(run["project"], query, ids, candidate_limit, limit, allow_lexical_fallback=True)
-        return fit([row for row in rows if not row["review"]], budget=6800)
+        search = query
+        if causal and len(cited) == 1 and ids == cited:
+            search += " causalidade desenho observacional causal inference observational design"
+        rows = retrieve(run["project"], search, ids, candidate_limit, limit, allow_lexical_fallback=True, passage_size=1400)
+        usable = [row for row in rows if not row["review"]]
+        return fit(prioritize_sources(usable) if len(ids) > 1 else usable, budget=6800)
 
-    rows = evidence_rows(20, 5)
+    rows = evidence_rows(20, 8)
+    if not rows and ids != all_ids:
+        ids = all_ids
+        rows = evidence_rows(20, 8)
     if not rows:
         return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.")
 
-    first = compare_batch(run, query, rows, purpose="deep_analysis")
+    def compare(evidence, *, second_reading=False):
+        result = compare_batch(run, query, evidence, purpose="deep_analysis", second_reading=second_reading,
+                               target_excerpt=claim["quote"])
+        uses_citation = len(cited) == 1 and any(item["document"] == cited[0] for item in result["evidence"])
+        return weigh_evidence(result, uses_citation)
+
+    verified_limit = {}
+    if causal and len(cited) == 1 and ids == cited:
+        for row in rows:
+            limit = find_documented_limit(query, claim["quote"], row)
+            if limit.get("explicit_limitation"):
+                verified_limit = {**limit, "issue_types": ["limitação metodológica"], "missing_information": []}
+                break
+    first = verified_limit or compare(rows)
     judgment = first
     repeated = False
-    if first["verdict"] in {"contraditória", "não sustentada", "indeterminada"}:
-        expanded = evidence_rows(40, 12)
-        judgment = compare_batch(run, query, expanded or rows, purpose="deep_analysis", second_reading=True)
-        repeated = first["verdict"] == judgment["verdict"]
-        if judgment["verdict"] in {"contraditória", "não sustentada"} and not repeated:
-            return indeterminate(claim, "As duas leituras dos artigos divergiram. Confira os resultados no original.")
+    if not verified_limit and (first["verdict"] in CRITICAL_VERDICTS or first["verdict"] == "indeterminada"):
+        expanded = evidence_rows(40, 16) or rows
+        seen = {(row["id"], row["start"], row["end"]) for row in rows}
+        has_new_evidence = any((row["id"], row["start"], row["end"]) not in seen for row in expanded)
+        explicit_limit = first["verdict"] == "não sustentada" and first.get("explicit_limitation")
+        if first["verdict"] == "não sustentada" and not (has_new_evidence or explicit_limit):
+            return {**indeterminate(claim, "A busca ampliada não trouxe outros trechos da fonte citada para confirmar a falta de sustentação."),
+                    "evidence": first["evidence"], "scope_match": first["scope_match"]}
+        if first["verdict"] == "contraditória" or has_new_evidence or explicit_limit:
+            judgment = compare(expanded, second_reading=True)
+            repeated = first["verdict"] == judgment["verdict"]
+        if first["verdict"] != judgment["verdict"] and CRITICAL_VERDICTS.intersection((first["verdict"], judgment["verdict"])):
+            evidence = {(item["document"], item["quote"]): item
+                        for result in (first, judgment) for item in result["evidence"]}
+            reason = (f"As duas leituras divergiram entre {first['verdict']} e {judgment['verdict']}. "
+                      "Confira as passagens originais antes de concluir.")
+            scope_match = first["scope_match"] if first["scope_match"] == judgment["scope_match"] else "incerto"
+            return {**indeterminate(claim, reason), "evidence": list(evidence.values()), "scope_match": scope_match}
     if judgment["verdict"] == "indeterminada":
-        return indeterminate(claim, judgment["rationale"])
+        return {**indeterminate(claim, judgment["rationale"]), "evidence": judgment["evidence"],
+                "scope_match": judgment["scope_match"]}
 
     verdict = judgment["verdict"]
-    requires_review = bool(judgment["needs_review"] or judgment["missing_information"] or citation_status not in {None, "localizada"})
     used = {evidence["document"] for evidence in judgment["evidence"]}
+    used_citation = len(cited) == 1 and cited[0] in used
+    requires_review = bool(judgment["needs_review"] or judgment["missing_information"] or (citation and not used_citation))
     complementary = {row["document"]: {key: row[key] for key in ("document", "name", "page", "format")}
                      for row in rows if row["document"] not in used}
     return {**claim, **judgment, "assessment": "análise assistida", "severity": "revisão" if verdict != "sustentada" or requires_review else "baixa",
             "needs_review": requires_review or verdict != "sustentada", "complementary": list(complementary.values()),
-            "confidence": estimate_confidence(verdict, judgment["evidence"], cited=citation_status == "localizada",
+            "confidence": estimate_confidence(verdict, judgment["evidence"], cited=used_citation,
                                               repeated=repeated, pending=requires_review)}

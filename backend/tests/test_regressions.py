@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from openai import APIStatusError, APITimeoutError
 from starlette.concurrency import run_in_threadpool
 
-from thesys import api, db, worker
+from thesys import api, db, retrieval, worker
 from thesys.api import app
 from thesys.audit import indeterminate, references, split_thesis
 from thesys.llm import Paused
@@ -52,6 +52,28 @@ def test_upload_limits_validation_and_private_http_responses(project):
     excess = client.post(path + "/documents", files=files)
     assert excess.status_code == 400 and "100" in excess.json()["detail"]
     assert client.get(path + "/documents").json() == []
+
+
+def test_rag_keeps_the_relevant_part_of_a_long_passage_and_its_source_offsets(project, monkeypatch):
+    _, path = project
+    project_id = path.rsplit("/", 1)[1]
+    evidence = "O protocolo Zéfiro mediu acurácia de 17,5% na amostra de referência."
+    text = "Uma seção descritiva da equipe apresenta seus comentários. " * 55 + evidence + "\n" + "Anotações gerais. " * 30
+    distractor = "Como essa pesquisa foi feita? Para quem e quais são as condições do estudo?"
+    with db.db() as conn:
+        for name, payload, review in (("source", text, 0), ("distractor", distractor, 0), ("review", evidence, 1)):
+            conn.execute("""INSERT INTO documents(id,project,kind,format,name,sha,status)
+                            VALUES (?,?,'article','pdf',?,?,'ready')""", (name, project_id, name, name))
+            conn.execute("INSERT INTO pages(document,number,text,review) VALUES (?,1,?,?)", (name, payload, review))
+            conn.execute("""INSERT INTO chunks(id,document,page,section,start,end,text)
+                            VALUES (?, ?, 1, 'Resultados', 0, ?, ?)""", (name, name, len(payload), payload))
+            conn.execute("INSERT INTO lexical(id,project,text) VALUES (?,?,?)", (name, project_id, payload))
+    monkeypatch.delenv("RERANKER_MODEL", raising=False)
+    result, = retrieval.retrieve(project_id, "Como o Zéfiro mediu acurácia para essa amostra?",
+                                 ["source", "distractor", "review"], passage_size=340)
+    assert result["document"] == "source" and result["start"] > 2000
+    assert evidence in result["text"] and len(result["text"]) <= 340
+    assert text[result["start"]:result["end"]] == result["text"]
 
 
 def test_delete_project_requires_owner_to_repeat_the_access_token(project, monkeypatch):

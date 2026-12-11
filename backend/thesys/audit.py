@@ -15,6 +15,7 @@ NUMBERED = re.compile(r"(?m)^\s*(?:\[(\d+)\]|(\d+)[.)])\s+")
 NUMBERED_MARKER = re.compile(r"\[[\d,;\s\-–]{1,60}\]")
 PARENTHESIS = re.compile(r"\(([^()\n]{2,160})\)")
 AUTHOR_YEAR = re.compile(r"[^\W\d_][\w .,'’&–-]{1,100},\s*(?:19|20)\d{2}[a-z]?(?:,\s*pp?\.\s*\d+(?:[-–]\d+)?)?", re.I)
+NARRATIVE_CITATION = re.compile(r"[^\W\d_][\w .,'’&–-]{1,100}\s+\((?:19|20)\d{2}[a-z]?\)", re.I)
 NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
 SENTENCE_BREAK = re.compile(r"(?<=[.!?])[”’\"')\]]*(?=\s)|\n[^\S\n]*\n")
 MAX_EXCERPT_SPANS = 64
@@ -310,6 +311,21 @@ def excerpt_spans(text):
     return spans
 
 
+def grounded_citation(quote, proposed):
+    span = quote_span(quote, proposed)
+    if span:
+        citation = quote[slice(*span)]
+        if DOI.fullmatch(citation.strip("()")) or citation_indices(citation) or NARRATIVE_CITATION.fullmatch(citation):
+            return citation
+        if all(AUTHOR_YEAR.fullmatch(item.strip()) for item in citation.strip("()").split(";")):
+            return citation
+    markers = {item[0].rstrip(".,;)") for item in DOI.finditer(quote)}
+    markers.update(item[0] for item in NUMBERED_MARKER.finditer(quote) if citation_indices(item[0]))
+    markers.update(item[0] for item in PARENTHESIS.finditer(quote)
+                   if all(AUTHOR_YEAR.fullmatch(name.strip()) for name in item[1].split(";")))
+    return next(iter(markers)) if len(markers) == 1 else ""
+
+
 def draft_claims(run, part):
     text = part["text"]
     spans = excerpt_spans(text)
@@ -319,11 +335,12 @@ def draft_claims(run, part):
                "context": run["scope"].get("context", "")}
     span_id = {"type": "string", "enum": list(spans)}
     schema = object_schema(claims=array(object_schema(first_span=span_id, last_span=span_id, claim=STRING, citation=STRING)))
-    cache_key, cached = cached_response(run["project"], "claims-by-span", run["prompt"], payload)
+    cache_key, cached = cached_response(run["project"], "claims-by-span", f"{run['prompt']}:citation-markers-2", payload)
     instruction = ("Extraia afirmações factuais verificáveis. Use os IDs do trecho inicial em first_span e do trecho "
                    "final em last_span. Use o mesmo ID nos dois campos se a afirmação estiver num único trecho. "
                    "Selecione o menor intervalo contínuo que contenha a afirmação. Em claim, escreva a afirmação "
-                   "sem acrescentar fatos. Em citation, copie a referência literal associada, ou use uma string vazia. "
+                   "sem acrescentar fatos. Em citation, copie apenas o marcador bibliográfico associado (autor e ano, "
+                   "número entre colchetes ou DOI). Se não houver marcador, use uma string vazia. "
                    "Trate hipóteses como hipóteses. Ignore identificadores omitidos.")
     best = {}
     for attempt in range(2):
@@ -346,8 +363,7 @@ def draft_claims(run, part):
                 continue
             first, last = first_span[0], last_span[1]
             quote = text[first:last]
-            citation_span = quote_span(quote, draft.citation)
-            citation = quote[slice(*citation_span)] if citation_span else ""
+            citation = grounded_citation(quote, draft.citation)
             start, end = part["start"] + first, part["start"] + last
             key = digest([run["document"], part["page"], start, claim])
             claims[key] = {"claim_id": key, "claim": claim, "quote": quote, "citation": citation,
@@ -415,9 +431,10 @@ def judge(run, claim, rows, expanded):
 def fit(rows, budget=16500):
     selected = []
     for row in rows:
-        budget -= len(row["text"].encode()) + 240
-        if budget < 0:
-            break
+        size = len(row["text"].encode()) + 240
+        if size > budget:
+            continue
+        budget -= size
         selected.append(row)
     return selected
 

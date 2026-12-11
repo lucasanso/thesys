@@ -15,7 +15,7 @@ def estimate_confidence(verdict, evidence, *, cited=False, repeated=False, pendi
         factors.append("Referência da tese identificada na biblioteca.")
     if repeated:
         score += 15
-        factors.append("Classificação confirmada em uma segunda leitura da fonte citada.")
+        factors.append("Classificação confirmada em uma segunda leitura das evidências.")
     if len(verified) > 1:
         score += 10
         factors.append(f"O julgamento cita {len(verified)} documentos distintos.")

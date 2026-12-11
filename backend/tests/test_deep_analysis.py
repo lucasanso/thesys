@@ -1,14 +1,18 @@
+import csv
+import io
 import json
 from types import SimpleNamespace
 
 import pymupdf
+import pytest
 from fastapi.testclient import TestClient
 
-from thesys import api, audit, db, deep_analysis, llm, retrieval, worker
+from thesys import api, audit, comparison, db, deep_analysis, llm, retrieval, worker
 
 AUTH = {"Authorization": "Bearer local-test-deep-analysis-token-a"}
 CLAIM = "Os voluntários tiveram melhora de 30% na acurácia."
 EVIDENCE = "The volunteers achieved a 7% increase in accuracy during the trial."
+DIRECT_SCOPE = {"population": "direto", "measure": "direto", "conditions": "direto"}
 
 
 def configure(tmp_path, monkeypatch):
@@ -42,7 +46,8 @@ def test_deep_analysis_accepts_only_the_target_and_keeps_english_evidence(tmp_pa
             row = next(item for item in payload["sources"] if EVIDENCE in item["text"])
             result = {"verdict": "contraditória", "rationale": "O artigo indica aumento de 7%, enquanto o trecho afirma 30%.",
                       "recommendation": "Confira o valor antes de citar o artigo.", "evidence": [{"chunk_id": row["chunk_id"], "quote": EVIDENCE}],
-                      "needs_review": True, "issue_types": [], "missing_information": []}
+                      "needs_review": True, "issue_types": [], "missing_information": [],
+                      "scope_checks": {**DIRECT_SCOPE, "result_form": "percentuais pontuais"}}
         return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=60, completion_tokens=20),
                                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(result)))])
 
@@ -187,13 +192,14 @@ def test_six_numbered_excerpts_reach_rag_without_copying_the_target_verbatim(tmp
             assert passage["id"] in props["first_span"]["enum"] and passage["id"] != "1"
             result = {"claims": [{"first_span": passage["id"], "last_span": passage["id"],
                                   "claim": passage["text"].replace("registrou uma taxa de", "mediu"),
-                                  "citation": ""}]}
+                                  "citation": passage["text"]}]}
         else:
             comparisons.append(payload["material"])
             evidence = next(row for row in payload["sources"] if source in row["text"])
             result = {"verdict": "sustentada", "rationale": "A taxa está no intervalo registrado nas medições do ensaio.",
                       "recommendation": "", "needs_review": False, "issue_types": [], "missing_information": [],
-                      "evidence": [{"chunk_id": evidence["chunk_id"], "quote": source}]}
+                      "evidence": [{"chunk_id": evidence["chunk_id"], "quote": source}],
+                      "scope_checks": {**DIRECT_SCOPE, "result_form": "outro"}}
         return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=80, completion_tokens=20),
                                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(result)))])
 
@@ -226,8 +232,223 @@ def test_six_numbered_excerpts_reach_rag_without_copying_the_target_verbatim(tmp
             location = row["location"]
             text = client.get(f"/documents/{document}/pages/{page}").json()["text"]
             assert location["page"] == page and text[location["start"]:location["end"]] == row["quote"]
-            assert row["verdict"] == "sustentada" and row["evidence"][0]["quote"] == source
-        assert client.get(report + "/export/csv").is_success and client.get(report + "/export/json").is_success
+            assert row["verdict"] == "sustentada" and row["evidence"][0]["quote"] == source and row["citation"] == ""
+        exported = list(csv.DictReader(io.StringIO(client.get(report + "/export/csv").raise_for_status().text)))
+        assert [row["target_excerpt"] for row in exported] == excerpts
+        assert all(row["scope_match"] == "direto" for row in exported)
+        assert client.get(report + "/export/json").is_success
+
+
+def test_point_percentages_compare_decimal_formats_without_treating_qualified_numbers_as_exact():
+    target = "A taxa do ensaio foi de 17,5%."
+    assert comparison.point_rates(target, target, "The trial rate was 17.5%.") == ("17,5%", "17.5%", False)
+    assert comparison.point_rates(target, target, "The trial rate was 11%.") == ("17,5%", "11%", True)
+    assert comparison.point_rates(target, target, "The trial rate was up to 11%.") is None
+    assert comparison.point_rates(target, target, "The trial rate was between 11% and 15%.") is None
+    assert comparison.point_rates(target, target, "The trial rate was 11 to 15%.") is None
+    assert comparison.scope_of({**DIRECT_SCOPE, "population": "incompatível"}) == "incompatível"
+
+
+def test_comparable_named_trials_correct_a_mislabeled_numeric_conflict(monkeypatch):
+    target = "No ensaio Farol de seis semanas, a acurácia dos adultos aumentou 21,5% em relação ao valor inicial."
+    source = "In the Farol six-week trial, adult participants improved accuracy by 8.5% compared with baseline."
+    mismatched = source.replace("adult participants", "children")
+    assert comparison.trial_scope(target) == comparison.trial_scope(source)
+    assert comparison.trial_scope(target) != comparison.trial_scope(mismatched)
+    assert comparison.trial_scope(target) != comparison.trial_scope(source.replace("six-week", "two-week"))
+    assert comparison.trial_scope(target) != comparison.trial_scope(source.replace("accuracy", "specificity"))
+
+    def compare(project, run, name, instruction, payload, schema):
+        wrong_population = "children" in payload["sources"][0]["text"]
+        return {"verdict": "indeterminada", "rationale": "O modelo confundiu os valores com o escopo.",
+                "recommendation": "", "needs_review": True, "issue_types": [], "missing_information": [],
+                "evidence": [{"chunk_id": "1", "quote": payload["sources"][0]["text"]}],
+                "scope_checks": {**(DIRECT_SCOPE if wrong_population else
+                                    {"population": "parcial", "measure": "incompatível", "conditions": "incompatível"}),
+                                 "result_form": "percentuais pontuais"}}
+
+    monkeypatch.setattr(comparison, "cached_response", lambda *args: ("cache", None))
+    monkeypatch.setattr(comparison, "save_response", lambda *args: None)
+    monkeypatch.setattr(comparison, "call", compare)
+    run = {"prompt": "fixture", "project": "project", "id": "run"}
+    row = {"id": "chunk", "document": "article", "page": 1, "name": "Artigo", "printed": None, "start": 0,
+           "section": "Resultados", "review": False, "text": source}
+    result = comparison.compare_batch(run, target, [row], purpose="deep_analysis", target_excerpt=target)
+    assert result["verdict"] == "contraditória" and result["scope_match"] == "direto"
+    assert "21,5%" in result["rationale"] and "8.5%" in result["rationale"]
+    uncertain = comparison.compare_batch(run, target, [{**row, "text": mismatched}],
+                                         purpose="deep_analysis", target_excerpt=target)
+    assert uncertain["verdict"] == "indeterminada" and uncertain["scope_match"] == "incompatível"
+    matching_rate = source.replace("8.5%", "21.5%")
+    supported = comparison.compare_batch(run, target, [{**row, "text": matching_rate}],
+                                          purpose="deep_analysis", target_excerpt=target)
+    assert supported["verdict"] == "sustentada" and supported["scope_match"] == "direto"
+
+
+@pytest.mark.parametrize(("proposed", "scope_match", "expected", "calls"), [
+    ("contraditória", "incompatível", "indeterminada", 1),
+    ("contraditória", "direto", "contraditória", 2),
+    ("sustentada", "parcial", "parcial", 1),
+    ("não sustentada", "direto", "indeterminada", 1),
+])
+def test_deep_verdict_checks_scope_and_citation_before_making_a_strong_claim(
+    monkeypatch, proposed, scope_match, expected, calls,
+):
+    evidence = {"document": "article", "quote": EVIDENCE}
+    row = {"id": "p1", "document": "article", "name": "Artigo", "format": "pdf", "page": 1, "start": 0,
+           "end": len(EVIDENCE), "text": EVIDENCE, "review": False}
+    evaluations = []
+
+    def compare(run, target, rows, **options):
+        evaluations.append(options)
+        assert options["target_excerpt"] == CLAIM
+        return {"verdict": proposed, "scope_match": scope_match, "evidence": [evidence], "rationale": "Base do ensaio.",
+                "needs_review": False, "missing_information": []}
+
+    monkeypatch.setattr(deep_analysis, "retrieve", lambda *args, **kwargs: [row])
+    monkeypatch.setattr(deep_analysis, "compare_batch", compare)
+    run = {"project": "research", "corpus": [{"id": "article"}], "bibliography": ""}
+    result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": ""})
+    assert result["verdict"] == expected and result["evidence"] == [evidence]
+    assert len(evaluations) == calls
+    assert result["scope_match"] == scope_match
+    if expected == "indeterminada":
+        assert result["confidence"]["score"] is None and result["needs_review"]
+
+
+def test_conflicting_readings_keep_both_evidence_quotes_without_a_conclusive_verdict(monkeypatch):
+    texts = [EVIDENCE, "The volunteers achieved a 30% increase in accuracy during the trial."]
+    evidence = [{"document": str(index), "quote": text} for index, text in enumerate(texts)]
+    rows = [{**item, "id": item["document"], "name": "Artigo", "format": "pdf", "page": 1, "start": 0,
+             "end": len(text), "text": text, "review": False} for item, text in zip(evidence, texts)]
+    monkeypatch.setattr(deep_analysis, "retrieve", lambda *args, **kwargs: rows)
+
+    def compare(run, target, candidates, *, second_reading, **options):
+        index = int(second_reading)
+        return {"verdict": ("contraditória", "sustentada")[index], "scope_match": "direto",
+                "evidence": [evidence[index]], "rationale": "Dados do ensaio.",
+                "needs_review": False, "missing_information": []}
+
+    monkeypatch.setattr(deep_analysis, "compare_batch", compare)
+    run = {"project": "research", "corpus": [{"id": row["id"]} for row in rows], "bibliography": ""}
+    result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": ""})
+    assert result["verdict"] == "indeterminada" and result["evidence"] == evidence
+    assert "contraditória e sustentada" in result["rationale"] and result["confidence"]["score"] is None
+
+
+def test_claim_is_not_declared_unsupported_when_expanded_search_finds_no_additional_passages(monkeypatch):
+    evidence = {"document": "article", "quote": EVIDENCE}
+    row = {"id": "p1", "document": "article", "name": "Artigo", "format": "pdf", "page": 1, "start": 0,
+           "end": len(EVIDENCE), "text": EVIDENCE, "review": False}
+    monkeypatch.setattr(deep_analysis, "retrieve", lambda *args, **kwargs: [row])
+
+    def compare(run, target, rows, *, second_reading, **options):
+        assert not second_reading
+        return {"verdict": "não sustentada", "scope_match": "direto", "evidence": [evidence],
+                "rationale": "A passagem não informa esse valor.", "needs_review": True, "missing_information": []}
+
+    monkeypatch.setattr(deep_analysis, "compare_batch", compare)
+    doi = "10.1234/cedrom"
+    run = {"project": "research", "corpus": [{"id": "article", "metadata": {"doi": doi}}], "bibliography": ""}
+    result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": doi})
+    assert result["verdict"] == "indeterminada" and result["citation_status"] == "localizada"
+    assert result["evidence"] == [evidence] and "não trouxe outros trechos" in result["rationale"]
+
+
+def test_cited_methodological_limit_is_not_supported_after_two_readings(monkeypatch):
+    doi = "10.1234/aurora"
+    quote = "The observational protocol did not permit establishing a causal relationship."
+    context = "The protocol recorded sleep changes in adults who took the supplement."
+    rows = [{"id": str(index), "document": "article", "name": "Aurora", "format": "pdf", "page": index,
+             "start": 0, "end": len(text), "text": text, "review": False}
+            for index, text in enumerate((quote, context), 1)]
+    evidence = {"document": "article", "quote": quote}
+    reads = []
+
+    def retrieve(project, query, documents, candidates, limit, **options):
+        assert documents == ["article"]
+        assert "observational design" in query
+        return rows[:1] if candidates == 20 else rows
+
+    def compare(run, target, supplied, *, second_reading, **options):
+        assert supplied == (rows if second_reading else rows[:1])
+        reads.append(second_reading)
+        return {"verdict": "não sustentada", "scope_match": "direto", "evidence": [evidence],
+                "rationale": "O desenho observacional não permite atribuir a melhora ao suplemento.",
+                "needs_review": True, "missing_information": []}
+
+    monkeypatch.setattr(deep_analysis, "retrieve", retrieve)
+    monkeypatch.setattr(deep_analysis, "compare_batch", compare)
+    run = {"project": "research", "corpus": [{"id": "article", "metadata": {"doi": doi}}], "bibliography": ""}
+    claim = "O suplemento causou a melhora do sono no estudo Aurora."
+    result = deep_analysis.analyze_claim(run, {"claim": claim, "quote": claim, "citation": doi})
+    assert reads == [False, True]
+    assert result["verdict"] == "não sustentada" and result["evidence"] == [evidence]
+    assert result["citation_status"] == "localizada" and result["confidence"]["score"] is not None
+
+
+def test_reported_subset_does_not_verify_every_age_group():
+    target = "No protocolo Alvorada, a velocidade de leitura melhorou em todas as faixas etárias."
+    source = ("The Alvorada protocol improved reading speed in adults. "
+              "Reading speed outcomes in other age groups were not reported.")
+    result = comparison.documented_limits(target, target, source, source)
+    assert result["verdict"] == "parcial" and result["scope_match"] == "parcial"
+    assert "adultos" in result["rationale"]
+    children_only = target.replace("todas as faixas etárias", "crianças")
+    assert comparison.documented_limits(children_only, children_only, source, source) == {}
+
+
+def test_methodological_limit_must_be_literal_and_from_the_same_study():
+    target = "O estudo Brisa mostrou que o suplemento causou melhora no sono dos adultos."
+    proof = "The observational design cannot establish that the supplement caused better sleep scores."
+    context = "The Brisa study observed improved sleep in adults who received the supplement. " + proof
+    result = comparison.documented_limits(target, target, proof, context)
+    assert result["verdict"] == "não sustentada" and result["explicit_limitation"]
+    assert comparison.documented_limits(target, target, proof, context.replace("Brisa", "Nuvem")) == {}
+    quote_without_limit = "The Brisa study observed improved sleep in adults who received the supplement."
+    assert comparison.documented_limits(target, target, quote_without_limit, context) == {}
+    row = {"id": "evidence", "text": context, "start": 0, "document": "article", "name": "Artigo", "page": 1,
+           "printed": None, "section": "Resultados", "review": False}
+    evidence = [{"quote": quote_without_limit}]
+    contextual = comparison.include_documented_limit(target, target, evidence, row)
+    assert contextual["verdict"] == "não sustentada"
+    assert evidence[1]["quote"] == proof and context[evidence[1]["start"]:evidence[1]["end"]] == proof
+    negated = target.replace("causou", "não causou")
+    assert comparison.documented_limits(negated, negated, proof, context) == {}
+
+
+def test_cited_causal_limit_is_classified_from_retrieved_text_without_another_model_call(monkeypatch):
+    claim = "O estudo Brisa mostrou que o suplemento causou melhora no sono dos adultos."
+    limitation = "The observational design cannot establish that the supplement caused better sleep scores."
+    passage = "The Brisa study observed improved sleep in adults who received the supplement. " + limitation
+    row = {"id": "methodology", "text": passage, "start": 0, "end": len(passage), "document": "article", "name": "Artigo",
+           "format": "pdf", "page": 1, "printed": None, "section": "Metodologia", "review": False}
+    doi = "10.1234/brisa"
+
+    def search(project, query, documents, candidates, limit, **options):
+        assert documents == ["article"] and "observational design" in query
+        return [row]
+
+    def should_not_call_model(*args, **options):
+        pytest.fail("A limitação já foi identificada no texto original.")
+
+    monkeypatch.setattr(deep_analysis, "retrieve", search)
+    monkeypatch.setattr(deep_analysis, "compare_batch", should_not_call_model)
+    run = {"project": "research", "corpus": [{"id": "article", "metadata": {"doi": doi}}], "bibliography": ""}
+    result = deep_analysis.analyze_claim(run, {"claim": claim, "quote": claim, "citation": doi})
+    evidence, = result["evidence"]
+    assert result["verdict"] == "não sustentada" and result["citation_status"] == "localizada"
+    assert evidence["quote"] == limitation and passage[evidence["start"]:evidence["end"]] == limitation
+    assert "segunda leitura" not in " ".join(result["confidence"]["factors"])
+
+
+def test_grounded_citations_infer_only_an_unambiguous_marker_in_the_scope():
+    passage = "A estimativa foi divulgada no artigo de Silva et al. (10.1234/aurora)."
+    assert audit.grounded_citation(passage, passage) == "10.1234/aurora"
+    assert audit.grounded_citation(passage, "(10.1234/aurora)") == "(10.1234/aurora)"
+    ambiguous = "Há dois estudos citados neste período (Silva, 2024) e (Costa, 2023)."
+    assert audit.grounded_citation(ambiguous, "") == ""
+    assert audit.grounded_citation(ambiguous, "(Costa, 2023)") == "(Costa, 2023)"
 
 
 def test_empty_library_allows_local_style_without_model_or_consent(tmp_path, monkeypatch):

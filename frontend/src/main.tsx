@@ -333,6 +333,11 @@ const maxBatchPdfs = 100
 const searchForm = (value: string) => value.toLocaleLowerCase('pt-BR').normalize('NFD')
   .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
+function libraryTitle(doc: Document) {
+  const title = doc.metadata.title?.trim() ?? ''
+  return title && !['untitled', 'sem titulo'].includes(searchForm(title)) ? title : doc.name
+}
+
 function Library({project, documents, token, refresh, fail, open, compare}: {
   project: Project; documents: Document[]; token: string; refresh: () => Promise<void>; fail: Fail; open: (source: Source) => void
   compare: () => void
@@ -343,6 +348,7 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [entryMode, setEntryMode] = useState<'pdf' | 'text'>('pdf')
   const [shownKind, setShownKind] = useState<'all' | 'article' | 'thesis'>('all')
   const [shownLanguage, setShownLanguage] = useState('')
+  const [shownStatus, setShownStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [fileCount, setFileCount] = useState(0)
   const [editing, setEditing] = useState<string>()
@@ -351,7 +357,7 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const tooManyFiles = fileCount > maxBatchPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
   const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
-    (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) &&
+    (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) && (!shownStatus || doc.status === shownStatus) &&
     [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, String(doc.metadata.year ?? '')].some((field) => {
       const normalized = searchForm(field ?? '')
       return query.every((word) => normalized.includes(word))
@@ -369,8 +375,11 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
       const failures = result.filter((doc) => doc.error)
       const duplicates = result.filter((doc) => doc.duplicate).length
       const accepted = result.length - failures.length - duplicates
-      const summary = `${accepted} na fila · ${duplicates} ${duplicates === 1 ? 'duplicado' : 'duplicados'} · `
-        + `${failures.length} ${failures.length === 1 ? 'recusado' : 'recusados'}`
+      const allDuplicates = duplicates > 0 && duplicates === result.length
+      const summary = allDuplicates
+        ? (duplicates === 1 ? 'Este PDF já está na biblioteca.' : `Os ${duplicates} PDFs selecionados já estão na biblioteca.`)
+        : `${accepted} na fila · ${duplicates} ${duplicates === 1 ? 'duplicado' : 'duplicados'} · `
+          + `${failures.length} ${failures.length === 1 ? 'recusado' : 'recusados'}`
       setMessage([summary, ...failures.map((doc) => doc.name + ' · ' + doc.error)].join('\n'))
       form.reset()
       setFileCount(0)
@@ -434,19 +443,28 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
       }
       {message && <p className="notice upload-message" role="status">{message}</p>}
     </Panel>
-    <Panel title="Documentos" action={<div className="library-filters" role="group" aria-label="Filtros da biblioteca"><select aria-label="Filtrar por tipo" value={shownKind}
-      onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
-      <option value="all">Todos</option><option value="article">Artigos</option><option value="thesis">Teses</option>
-    </select><input type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
-      value={filter} onChange={(e) => setFilter(e.target.value)}/>
+    <Panel title="Documentos" action={<div className="library-filters" role="group" aria-label="Filtros da biblioteca">
+      <input type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
+        value={filter} onChange={(e) => setFilter(e.target.value)}/>
+      <select aria-label="Filtrar por tipo" value={shownKind}
+        onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
+        <option value="all">Todos</option><option value="article">Artigos</option><option value="thesis">Teses</option>
+      </select>
       <select aria-label="Filtrar por idioma" value={shownLanguage} onChange={(e) => setShownLanguage(e.target.value)}>
         <option value="">Todos os idiomas</option><option value="pt">Português</option>
         <option value="en">Inglês</option><option value="und">Não identificado</option>
       </select>
+      <select aria-label="Filtrar por situação do processamento" value={shownStatus} onChange={(e) => setShownStatus(e.target.value)}>
+        <option value="">Todas as situações</option><option value="queued">Na fila</option>
+        <option value="running">Em processamento</option><option value="ready">Concluídos</option>
+        <option value="cancelling">Cancelando</option><option value="cancelled">Cancelados</option>
+        <option value="failed">Falharam</option><option value="paused">Pausados</option>
+      </select>
     </div>}>
-      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{query.length || shownKind !== 'all' || shownLanguage ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
+      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{query.length || shownKind !== 'all' || shownLanguage || shownStatus ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
         : <div className="list">{options.map((doc) => <div className="entry" key={doc.id}>
-          <div className="entry-row"><FileText size={19}/><div className="entry-content"><strong>{doc.metadata.title || doc.name}</strong>
+          <div className="entry-row"><FileText size={19}/><div className="entry-content"><strong>{libraryTitle(doc)}</strong>
+            {libraryTitle(doc) !== doc.name && <small>{doc.name}</small>}
             <p>{doc.kind === 'article' ? 'Artigo' : doc.kind === 'thesis' ? 'Tese' : 'Material de análise'}
               {doc.metadata.language === 'pt' ? ' · Português' : doc.metadata.language === 'en' ? ' · Inglês' : ''}
               {doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
@@ -503,6 +521,13 @@ function RunList({runs, documents, choose}: {runs: Run[]; documents: Document[];
   })}</div>
 }
 
+const scopeLabels: Record<NonNullable<Finding['scope_match']>, string> = {
+  direto: 'População, medida e condições comparáveis.',
+  parcial: 'A fonte cobre apenas parte do escopo da afirmação.',
+  incompatível: 'A população, a medida ou as condições diferem da afirmação.',
+  incerto: 'Os detalhes disponíveis não permitem confirmar a comparação.',
+}
+
 function Audits({documents, runs, report, runId, token, choose, back, refreshReport, refreshHistory, open, showThesis, fail}: {
   documents: Document[]; runs: Run[]; report?: Report; runId: string; token: string
   choose: (id: string) => void; back: () => void; refreshReport: () => Promise<void>; refreshHistory: () => Promise<void>
@@ -544,14 +569,19 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
   if (report && runId) return <>
     <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
     <div className="page-heading"><div><h1>{deep ? 'Relatório de análise profunda' : comparison ? 'Relatório de análise' : 'Relatório de auditoria'}</h1>
-      <p>{documents.find((doc) => doc.id === report.document)?.name}{report.scope.section && ` · ${report.scope.section.title}`} · {report.corpus_size} {comparison ? 'fontes selecionadas' : 'artigos no corpus'}</p></div>{status(report.status)}</div>
+      <p>{documents.find((doc) => doc.id === report.document)?.name}{report.scope.section && ` · ${report.scope.section.title}`} · {report.corpus_size}{' '}
+        {comparison ? (report.corpus_size === 1 ? 'fonte selecionada' : 'fontes selecionadas')
+          : (report.corpus_size === 1 ? 'artigo no corpus' : 'artigos no corpus')}</p></div>{status(report.status)}</div>
     {comparison || deep ? <Panel title="Cobertura da análise">
       <div className="stack">
         <p>{report.pages_processed}/{report.pages_in_scope} páginas do material processadas</p>
         {report.scope.section && <p>Páginas da seção {report.scope.section.ranges.map(({first, last}) => first === last ? first : `${first}–${last}`).join(', ')}</p>}
         {comparison && <><p>{report.scope.source_pages} páginas das fontes selecionadas · {report.next_part * (report.scope.source_batches ?? 0)}/{report.total * (report.scope.source_batches ?? 0)} comparações concluídas</p>
           <ul>{report.sources?.map((item) => <li key={item.id}>{item.name} · {item.pages} pág.</li>)}</ul></>}
-        {deep && <p>{report.next_part}/{report.total} trechos processados · {report.results.length} avaliações de trechos ou afirmações</p>}
+        {deep && <>
+          <p>{report.next_part}/{report.total} trechos processados · {report.results.length} avaliações de trechos ou afirmações</p>
+          {report.metrics.total > 0 && <p>{report.metrics.verified} de {report.metrics.total} avaliações com evidência para classificar</p>}
+        </>}
         {report.comparison && <><p><strong>Classificação geral</strong> <VerdictBadge verdict={report.comparison.verdict}/></p>
           <ConfidenceNote confidence={report.comparison.confidence}/></>}
       </div>
@@ -605,15 +635,20 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
         <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
         <h3>{row.claim}</h3><p><strong>Justificativa</strong> {row.rationale}</p>
+        {deep && row.scope_match && row.evidence.length > 0 && <p><strong>Escopo da evidência</strong> {scopeLabels[row.scope_match]}</p>}
         {deep && row.citation_status && <p><strong>Referência no material</strong> {row.citation} · {row.citation_status} na biblioteca</p>}
         {row.confidence && <ConfidenceNote confidence={row.confidence}/>}
         <button className="text-button" onClick={() => showThesis(row)}>{comparison || deep ? 'Trecho analisado' : 'Trecho da tese'} · p. {row.location.page}<ArrowUpRight size={14}/></button>
+        {deep && row.quote && <details className="original-excerpt">
+          <summary>Ver texto original analisado</summary>
+          <blockquote>{row.quote}</blockquote>
+        </details>}
         {row.evidence.map((evidence, i) => <div className="citation" key={i}><blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/></div>)}
         {row.review?.evidence && <div className="citation">
           <strong>Evidência da revisão humana</strong>
           <blockquote>{row.review.evidence.quote}</blockquote><SourceLink source={row.review.evidence} open={open}/>
         </div>}
-        <p><strong>Orientação</strong> {row.recommendation}</p>
+        {row.recommendation && <p><strong>Orientação</strong> {row.recommendation}</p>}
         {row.issue_types.length > 0 && <p><strong>Ocorrências</strong> {row.issue_types.join(', ')}</p>}
         {!!row.numbers_to_review?.length && <p><strong>Números a conferir</strong> {row.numbers_to_review.join(', ')}</p>}
         {row.complementary.length > 0 && <div className="support"><strong>Leituras complementares</strong>{row.complementary.map((item) => <SourceLink key={item.document} source={item} open={open}/>)}</div>}

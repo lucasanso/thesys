@@ -59,7 +59,7 @@ Para usar uma revisão específica nos dois serviços, exporte `THESYS_IMAGE_TAG
 
 Use **Análise profunda** para enviar o material a verificar. Os artigos disponíveis na biblioteca compõem a base de evidências. Em **Auditorias**, consulte análises anteriores e aplique os filtros de tese, artigo, português ou inglês ao material analisado.
 
-Na Biblioteca, **Pesquisar artigo ou tese** aceita partes do título ou do nome do arquivo. Combine a busca com os filtros de tipo e de idioma para encontrar, por exemplo, artigos em inglês.
+Na Biblioteca, **Pesquisar artigo ou tese** vem antes dos filtros e aceita partes do título ou do nome do arquivo. Combine a busca com os filtros de tipo, idioma e situação do processamento. Quando todos os PDFs enviados forem duplicados, a Biblioteca informa que eles já estão cadastrados.
 
 ### Comparar versões e conferir referências
 
@@ -84,6 +84,10 @@ Abra **Análise profunda** abaixo de **Chat**. Envie um PDF, DOCX ou texto colad
 O Thesys percorre o texto extraído em blocos, extrai afirmações e seleciona trechos pertinentes dos artigos. Com Qdrant e um modelo de embeddings multilíngue, um trecho em português pode recuperar evidências em inglês. O modelo de linguagem recebe as evidências originais e as citações preservam o idioma da fonte. O relatório mostra cobertura, classificação, justificativa, confiança heurística, sinais de escrita e uso do modelo. Consulte os relatórios em **Auditorias** e exporte em CSV ou JSON. Ao alternar entre abas do Thesys no mesmo projeto, o formulário mantém o rascunho e os arquivos selecionados enquanto a página permanece aberta.
 
 O modelo indica de quais trechos numerados cada afirmação veio. O Thesys usa esses IDs para recuperar a página e o texto literal. Se uma análise concluída tiver trechos pendentes de localização, use **Reprocessar trechos sem localização** no relatório. O Thesys cria outro relatório com o mesmo material e reaproveita as outras partes da análise.
+
+Em cada avaliação, use **Ver texto original analisado** para comparar a redação da tese com a citação do artigo. Quando disponível, o escopo da evidência indica se população, medida e condições são comparáveis. O CSV leva o texto original e o escopo junto com a classificação.
+
+A recuperação combina os resultados vetoriais com os termos informativos da afirmação. Na análise profunda, passagens longas são divididas em janelas menores com posição e página preservadas. O reranqueador local, quando configurado, seleciona as janelas mais pertinentes. A classificação confere separadamente se população, medida, unidade e condições são comparáveis. Para percentuais pontuais no mesmo escopo, o Thesys também compara os números da afirmação e da evidência literal. Uma diferença metodológica, uma referência ainda indisponível ou uma divergência entre duas leituras pode resultar em **indeterminada**, com as citações verificáveis disponíveis para revisão.
 
 Em **Seções da tese**, importe ou abra um PDF e associe intervalos de páginas a seções editáveis. Use números da página física, por exemplo `1–12, 21–24`. O mapa indica as páginas atribuídas e permite selecionar uma seção. Salve a distribuição para voltar depois ou use **Analisar seção selecionada** para gerar o relatório dessa seção. Ao filtrar por **Teses** em **Auditorias**, aparece o filtro de seção. As sugestões seguem a divisão em elementos pré-textuais, textuais e pós-textuais. [Diretrizes da USP, 5ª edição](https://doi.org/10.11606/9786598386221)
 
