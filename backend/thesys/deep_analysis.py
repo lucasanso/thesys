@@ -50,7 +50,7 @@ def prioritize_sources(rows):
 def analyze_claim(run, claim):
     corpus = run["corpus"]
     if claim.get("extraction_status") == "sem_afirmacao":
-        return indeterminate(claim, "O trecho foi lido, mas não contém uma afirmação factual identificada para verificar.")
+        return indeterminate(claim, "O trecho foi lido, mas não contém uma afirmação factual identificada para verificar.", "sem_afirmacao")
     if claim.get("extraction_status") == "sem_citacao":
         finding = indeterminate({**claim, "citation_status": "sem citação"}, "O modo de auditoria de citações pulou este trecho sem referência.")
         return {**finding, "needs_review": False, "recommendation": "", "assessment": "fora do filtro"}
@@ -65,12 +65,12 @@ def analyze_claim(run, claim):
         related = retrieve(run["project"], search_query, all_ids, 20, 6, allow_lexical_fallback=True, passage_size=1400) if all_ids else []
         reason = "Há mais de um artigo possível para esta citação." if cited else "O artigo citado não está identificado na biblioteca."
         action = "Escolha o artigo na conferência de referências." if cited else "Importe o artigo citado na Biblioteca."
-        finding = indeterminate(claim, reason)
+        finding = indeterminate(claim, reason, "referencia_ambigua" if cited else "outro")
         return {**finding, "verdict": "indeterminada" if cited else SOURCE_UNAVAILABLE, "recommendation": action,
                 "complementary": [{key: row[key] for key in ("document", "name", "page", "format") if key in row} for row in related]}
     ids = cited or all_ids
     if not ids:
-        return indeterminate(claim, "A biblioteca do projeto não tem artigos disponíveis para verificar a afirmação.")
+        return indeterminate(claim, "A biblioteca do projeto não tem artigos disponíveis para verificar a afirmação.", "biblioteca_vazia")
     causal = bool(CAUSAL_CLAIM.search(normalize(claim["quote"])))
 
     def evidence_rows(candidate_limit, limit):
@@ -83,7 +83,7 @@ def analyze_claim(run, claim):
 
     rows = evidence_rows(20, 8)
     if not rows:
-        return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.")
+        return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.", "sem_trechos_recuperados")
 
     original_excerpt = claim.get("extraction_status") == "trecho_original"
 
@@ -112,7 +112,7 @@ def analyze_claim(run, claim):
         has_new_evidence = any((row["id"], row["start"], row["end"]) not in seen for row in expanded)
         explicit_limit = first["verdict"] == "não sustentada" and first.get("explicit_limitation")
         if first["verdict"] == "não sustentada" and not (has_new_evidence or explicit_limit):
-            return {**indeterminate(claim, "A busca ampliada não trouxe outros trechos da fonte citada para confirmar a falta de sustentação."),
+            return {**indeterminate(claim, "A busca ampliada não trouxe outros trechos da fonte citada para confirmar a falta de sustentação.", "divergencia_critica"),
                     "evidence": first["evidence"], "scope_match": first["scope_match"]}
         if first["verdict"] == "contraditória" or has_new_evidence or explicit_limit:
             judgment = compare(expanded, second_reading=True)

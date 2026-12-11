@@ -584,6 +584,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
               {doc.metadata.language === 'pt' ? ' · Português' : doc.metadata.language === 'en' ? ' · Inglês' : ''}
               {doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
             {Boolean(doc.metadata.review_pages?.length) && <p>Revisar extração nas páginas {doc.metadata.review_pages?.join(', ')}.</p>}
+            {Boolean(doc.metadata.ocr_pages?.length) && <p>Texto reconhecido por OCR nas páginas {doc.metadata.ocr_pages?.join(', ')}.</p>}
             {doc.error && <p role="status">{doc.error}</p>}</div>
             {status(doc.status)}
           </div>
@@ -783,6 +784,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       <div className="finding-controls">
       <div className="distribution">{classes.map((value) => <button data-analysis={value} aria-pressed={filter === value} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
         {value} <strong>{report.metrics.counts[value] ?? 0}</strong></button>)}</div>
+      {Boolean(report.metrics.indeterminate_reasons?.length) && <ul className="indeterminate-reasons" aria-label="Motivos das indeterminações">
+        {report.metrics.indeterminate_reasons!.map((item) => <li key={item.code}>{item.label}: <strong>{item.count}</strong></li>)}</ul>}
       {(chapters.length > 1 || problemCounts.length > 0) && <div className="button-row">
         {chapters.length > 1 && <select aria-label="Filtrar por capítulo" value={chapter} onChange={(event) => setChapter(event.target.value)}>
           <option value="">Todos os capítulos</option>{chapters.map(([name, count]) => <option key={name} value={name}>{name} ({count})</option>)}

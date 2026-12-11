@@ -147,7 +147,9 @@ def metadata_match(citation, corpus):
 
 
 def resolve_sources(citation, bibliography, corpus, *, choices=None):
-    """Resolve each citation of a grouped marker; return located ids and the markers left unresolved."""
+    """Resolve each citation of a grouped marker.
+
+    Returns the located ids and, for each marker left unresolved, (marker, state, candidate ids)."""
     located, pending = set(), []
     for piece in split_citation(citation):
         ids = resolve(piece, bibliography, corpus, choices=choices)
@@ -159,7 +161,7 @@ def resolve_sources(citation, bibliography, corpus, *, choices=None):
         if len(ids) == 1:
             located.update(ids)
         else:
-            pending.append((piece, "ambígua" if ids else "não localizada"))
+            pending.append((piece, "ambígua" if ids else "não localizada", sorted(ids)))
     return sorted(located), pending
 
 

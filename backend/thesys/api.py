@@ -252,7 +252,7 @@ class ReviewEvidence(BaseModel):
 
 
 class Review(BaseModel):
-    verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte", "fonte não disponível", "indeterminada"]
+    verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte", "fonte não disponível", "sem referência", "indeterminada"]
     note: TRIMMED = Field(min_length=1, max_length=1000)
     evidence: ReviewEvidence | None = None
     false_positive: bool = False

@@ -173,6 +173,7 @@ label :is(input, select, textarea) { font-size: 14px; font-weight: 400; }
 [data-analysis="não sustentada"] { --analysis-bg: light-dark(#ffebdd, #4b3428); --analysis-ink: light-dark(#863c14, #ffcba8); --analysis-accent: #e48550; }
 [data-analysis="fora do escopo da fonte"] { --analysis-bg: light-dark(#dfeef5, #254b5c); --analysis-ink: light-dark(#1d526c, #c0e5f5); --analysis-accent: #459ab6; }
 [data-analysis="fonte não disponível"] { --analysis-bg: light-dark(#efe9f4, #42374d); --analysis-ink: light-dark(#604773, #e5d2f6); --analysis-accent: #9d82b5; }
+[data-analysis="sem referência"] { --analysis-bg: light-dark(#f6ece2, #4a3d31); --analysis-ink: light-dark(#6b4a2a, #f1d8bd); --analysis-accent: #b88a5c; }
 [data-analysis="indeterminada"] { --analysis-bg: light-dark(#ecf0f3, #333d47); --analysis-ink: light-dark(#44515d, #d8e4ef); --analysis-accent: #96a4b0; }
 [data-analysis="Risco de plágio"] { --analysis-bg: light-dark(#f2e8fa, #412f4b); --analysis-ink: light-dark(#633481, #efd0ff); --analysis-accent: #ab78ce; }
 [data-analysis="Coincidência literal entre aspas"] { --analysis-bg: light-dark(#e5f0fc, #293d56); --analysis-ink: light-dark(#234f80, #c3dcfd); --analysis-accent: #6e9fd2; }
@@ -378,3 +379,5 @@ dialog blockquote, .text-preview { padding: 12px 16px; white-space: pre-wrap; ov
   .pilot-metrics { font-size: 12px; }
   .pilot-metrics th, .pilot-metrics td { padding-inline: 0.3rem; }
 }
+
+.indeterminate-reasons { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 0; padding: 0; list-style: none; font-size: .9em; color: var(--muted); }
