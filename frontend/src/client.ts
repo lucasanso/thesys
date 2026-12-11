@@ -1,9 +1,10 @@
 import type {StyleResult} from './StyleAnalysis'
 
-export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'indeterminada'] as const
+export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'fora do escopo da fonte', 'fonte não disponível', 'indeterminada'] as const
 export type Verdict = typeof classes[number]
 export type Project = {id: string; name: string; consent: number}
-export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string; format?: 'pdf' | 'txt' | 'docx'}
+export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string;
+  format?: 'pdf' | 'txt' | 'docx'; start?: number; end?: number; rerank_score?: number}
 export type Confidence = {score: number | null; level: string; factors: string[]; method: string}
 export type LiteralOverlap = {excerpt: string; words: number; start: number; end: number; quoted: boolean; source: Source;
   location?: {document: string; page: number; start: number; end: number}}
@@ -20,13 +21,19 @@ export type Run = {
   document: string; next_part: number; total: number; error?: string; created: string; model: string; corpus_size: number
 }
 export type Finding = {
-  claim_id: string; claim: string; quote: string; verdict: Verdict; rationale: string; location: {page: number; document: string}
+  claim_id: string; claim: string; quote: string; verdict: Verdict; rationale: string;
+  location: {page: number; document: string; start?: number; end?: number}
   issue_types: string[]; recommendation: string; evidence: Source[]; citation: string; complementary: Source[]
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]; citation_status?: string
-  extraction_status?: 'localizacao_nao_confirmada' | 'sem_afirmacao' | 'trecho_original'
+  extraction_status?: 'localizacao_nao_confirmada' | 'sem_afirmacao' | 'sem_citacao' | 'trecho_original'
+  extraction_detail?: string; extraction_issue?: string; part?: number; chapter?: string
+  readings?: {verdict: Verdict; rationale: string; scope_match: string}[]
+  numeric_comparison?: {target: string; source: string; claimed: string; reported: string}
+  extraction_confidence?: {score: number | null; level: string; factors: string[]}
+  feedback?: {agree: boolean; source_present: boolean | null} | null
   scope_match?: 'direto' | 'parcial' | 'incompatível' | 'incerto'
   confidence?: Confidence
-  review?: {verdict: Verdict; note: string; evidence?: Source | null}; missing_information: string[]
+  review?: {verdict: Verdict; note: string; evidence?: Source | null; false_positive?: boolean}; missing_information: string[]
 }
 export type Report = Run & {
   metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number}
@@ -37,7 +44,21 @@ export type Report = Run & {
   sources?: {id: string; name: string; pages: number}[]
   articles?: (Source & {title?: string; doi?: string})[]
   style?: StyleResult
+  technical_health?: {affected_parts: number; percentage: number; alert: boolean; issues: Record<string, number>}
+  pilot?: Pilot
 }
+export type CitationCheck = {counts: {located: number; ambiguous: number; missing: number}; truncated: boolean;
+  pending: {citation: string; pages: number[]; status: 'ambiguous' | 'missing'; candidates: {id: string; name: string}[]}[];
+  bibliography?: {entries: number; missing_count: number; unused_count: number; dois: string[]; unused: string[];
+    missing: {citation: string; pages: number[]}[]; mismatches: {citation: string; reason: string; suggestion: string}[]} | null}
+export type Estimate = {parts: number; sample: number; seconds: number | null; cost_usd: number | null}
+export type Pilot = {conclusive_reviewed: number; sample: number; ece_sample: number; completed: boolean;
+  metrics: Record<string, {value: number | boolean | null; target: number | boolean; direction: 'max' | 'min'; passed: boolean | null}>;
+  record: {manual_seconds: number; tool_seconds: number; citations_present: number; citations_correct: number;
+    budget_usd: number; rating: number; reuse: boolean} | null}
+export type ProviderStatus = {configured: boolean; model?: string; extraction_model?: string; reasoning?: boolean; mode?: string;
+  status: 'untested' | 'ok' | 'failed'; detail?: string; checked_at?: string;
+  output_profile?: Record<string, {sample: number; p95: number}>}
 export type Answer = {text: string; evidence: Source[];
   documents?: Source[];
   analysis?: {verdict: Verdict; confidence: Confidence; literal_overlap?: LiteralOverlap | null}}

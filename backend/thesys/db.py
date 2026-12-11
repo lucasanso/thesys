@@ -92,6 +92,18 @@ def initialize():
             document TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE,
             text TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS citation_choices (
+            thesis TEXT REFERENCES documents ON DELETE CASCADE,
+            marker TEXT NOT NULL,
+            article TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,
+            PRIMARY KEY(thesis, marker)
+        );
+        CREATE TABLE IF NOT EXISTS provider_checks (
+            project TEXT REFERENCES projects ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL,
+            status TEXT NOT NULL, detail TEXT NOT NULL, checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(project, fingerprint)
+        );
         CREATE TABLE IF NOT EXISTS thesis_sections (
             document TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE,
             sections TEXT NOT NULL
@@ -119,7 +131,7 @@ def initialize():
             document TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, scope TEXT NOT NULL,
             corpus TEXT NOT NULL, bibliography TEXT NOT NULL, model TEXT NOT NULL, prompt TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'queued', next_part INTEGER NOT NULL DEFAULT 0,
-            total INTEGER NOT NULL DEFAULT 0, error TEXT,
+            total INTEGER NOT NULL DEFAULT 0, error TEXT, error_code TEXT,
             created TEXT DEFAULT CURRENT_TIMESTAMP, updated TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS results (
@@ -131,6 +143,14 @@ def initialize():
             audit TEXT NOT NULL REFERENCES audits ON DELETE CASCADE,
             part INTEGER NOT NULL, payload TEXT NOT NULL, drafts TEXT,
             PRIMARY KEY(audit, part)
+        );
+        CREATE TABLE IF NOT EXISTS audit_feedback (
+            audit TEXT NOT NULL, claim_id TEXT NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY(audit, claim_id),
+            FOREIGN KEY(audit, claim_id) REFERENCES results(audit, claim_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS audit_pilot (
+            audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE, payload TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS audit_requests (
             project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
@@ -174,7 +194,7 @@ def initialize():
             run TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL,
             input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
             cost REAL NOT NULL DEFAULT 0, reserved REAL NOT NULL,
-            status TEXT NOT NULL, latency INTEGER, created TEXT DEFAULT CURRENT_TIMESTAMP
+            status TEXT NOT NULL, latency INTEGER, step TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS retired_spend (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), cost REAL NOT NULL
@@ -185,6 +205,10 @@ def initialize():
         CREATE INDEX IF NOT EXISTS usage_run ON usage(project, run);
         """)
         conn.execute("BEGIN IMMEDIATE")
+        if "error_code" not in {row["name"] for row in conn.execute("PRAGMA table_info(audits)")}:
+            conn.execute("ALTER TABLE audits ADD COLUMN error_code TEXT")
+        if "step" not in {row["name"] for row in conn.execute("PRAGMA table_info(usage)")}:
+            conn.execute("ALTER TABLE usage ADD COLUMN step TEXT")
         document_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
         if "chat_session" not in document_columns:
             conn.execute("ALTER TABLE documents ADD COLUMN chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE")

@@ -374,7 +374,7 @@ def test_cancel_between_paid_calls_prevents_next_request(project, monkeypatch):
 
 @pytest.mark.parametrize(("http_status", "code", "expected", "attempts", "usage_state"), [
     (401, "sigilo-detalhe-provedor", "rejeitou a autenticação", 1, "failed"),
-    (400, "invalid_json_schema", "resposta estruturada", 1, "failed"),
+    (400, "invalid_json_schema", "resposta estruturada", 2, "failed"),
     (429, "insufficient_quota", "cota da API está esgotada", 1, "failed"),
     (429, "rate_limit_exceeded", "limite temporário", 3, "failed"),
     (None, None, "tempo limite", 3, "unknown"),

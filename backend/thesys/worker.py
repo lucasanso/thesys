@@ -5,16 +5,18 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .audit import audit_claim, draft_claims, split_thesis
 from .chat_answers import process_chat_job
 from .chat_sources import docx_sections
+from .citations import citation_markers, grounded_citation
 from .comparison import VERSION as COMPARISON_VERSION, comparison_finding, source_batches
 from .db import DATA, chat_source_lock, db, dump, identifier, initialize, original
 from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
 from .language import identify_language
-from .llm import PROMPT_VERSION, Paused, digest, inference_identity, model
+from .llm import PROMPT_VERSION, Paused, digest, inference_identity, legacy_inference_identity, model
 from .literal_overlap import document_matches
 from .retrieval import chunks, clear_vectors, index_vectors
 from .structure import enrich
@@ -31,7 +33,8 @@ def take(table):
         conn.execute("BEGIN IMMEDIATE")
         record = conn.execute(f"SELECT * FROM {table} WHERE status='queued' ORDER BY created,id LIMIT 1").fetchone()
         if record:
-            conn.execute(f"UPDATE {table} SET status='running',error=NULL WHERE id=?", (record["id"],))
+            error_code = ",error_code=NULL" if table == "audits" else ""
+            conn.execute(f"UPDATE {table} SET status='running',error=NULL{error_code} WHERE id=?", (record["id"],))
             return dict(record)
     return None
 
@@ -157,9 +160,13 @@ def audit(run):
         if uses_model and os.environ.get("LLM_BASE_URL"):
             configured = digest(inference_identity())
             bound = conn.execute("SELECT fingerprint FROM audit_inference WHERE audit=?", (run_id,)).fetchone()
-            if bound and bound[0] != configured:
+            if bound and bound[0] not in {configured, digest(legacy_inference_identity())}:
                 raise Paused("A configuração de inferência mudou. Use a configuração original ou crie nova auditoria.")
             conn.execute("INSERT OR IGNORE INTO audit_inference VALUES (?,?)", (run_id, configured))
+            health = conn.execute("SELECT status FROM provider_checks WHERE project=? AND fingerprint=?",
+                                  (run["project"], configured)).fetchone()
+            if health and health[0] == "failed":
+                raise Paused("O teste do provedor falhou. Revise e teste a conexão em Configurações.")
         parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
         if not parts:
             pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],)).fetchall()
@@ -173,67 +180,96 @@ def audit(run):
                          (run["bibliography"], len(legacy), run_id))
             parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
         conn.execute("UPDATE audits SET model=? WHERE id=?", (run["model"], run_id))
-    for entry in parts[run["next_part"]:]:
-        index = entry["part"]
-        with db() as conn:
-            if not running(conn, run_id):
-                return
-            saved = {row[0] for row in conn.execute("SELECT claim_id FROM results WHERE audit=? AND part=?",
-                                                     (run_id, index))}
-        part = json.loads(entry["payload"])
-        if "literal_overlap" not in part and not part["review"]:
-            match = document_matches(run["project"], part["text"], [doc["id"] for doc in run["corpus"]])
-            if match:
-                match["location"] = {"document": run["document"], "page": part["page"],
-                                     "start": part["start"] + match["start"], "end": part["start"] + match["end"]}
-            part["literal_overlap"] = match
-            with db() as conn:
-                conn.execute("""UPDATE audit_parts SET payload=? WHERE audit=? AND part=?
-                                AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
-                             (dump(part), run_id, index, run_id))
-        if comparing:
-            if saved:
-                drafts = []
-            else:
-                with db() as conn:
-                    drafts = [comparison_finding(run, part, index, source_batches(conn, run["corpus"]))]
-        elif deep and not uses_model:
-            drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
-                       "citation": "", "location": {"document": run["document"], "page": part["page"],
-                                                    "start": part["start"], "end": part["end"]}}]
-        elif entry["drafts"] is not None:
-            drafts = json.loads(entry["drafts"])
-        else:
-            drafts = draft_claims(run, part)
-            with db() as conn:
-                conn.execute("""UPDATE audit_parts SET drafts=? WHERE audit=? AND part=?
-                                AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
-                             (dump(drafts), run_id, index, run_id))
-        if deep and not drafts:
-            drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
-                       "citation": "", "extraction_status": "sem_afirmacao", "location": {"document": run["document"],
-                       "page": part["page"], "start": part["start"], "end": part["end"]}}]
-        for claim in drafts:
-            if claim["claim_id"] in saved:
-                continue
-            with db() as conn:
-                if not running(conn, run_id):
-                    return
-            if comparing or claim.get("extraction_status") == "localizacao_nao_confirmada":
-                result = claim
-            else:
-                result = analyze_claim(run, claim) if deep else audit_claim(run, claim)
-            with db() as conn:
-                conn.execute("""INSERT OR IGNORE INTO results(audit,claim_id,part,payload)
-                                SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
-                             (run_id, result["claim_id"], index, dump(result), run_id))
+    entries = parts[run["next_part"]:]
+    try:
+        workers = max(1, min(4, int(os.environ.get("AUDIT_CONCURRENCY", "1"))))
+    except ValueError:
+        raise Paused("AUDIT_CONCURRENCY deve ser um número de 1 a 4.") from None
+
+    def acknowledge(index):
         with db() as conn:
             conn.execute("""UPDATE audits SET next_part=?,updated=CURRENT_TIMESTAMP
                             WHERE id=? AND status='running'""", (index + 1, run_id))
+
+    if workers == 1 or not uses_model or comparing:
+        for entry in entries:
+            process_part(run, entry, comparing, deep, uses_model)
+            acknowledge(entry["part"])
+    else:
+        # Submit only one bounded batch and advance the cursor in document order.
+        # Later results saved before a failure are safely reused on resume.
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for start in range(0, len(entries), workers):
+                batch = entries[start:start + workers]
+                futures = [executor.submit(process_part, run, entry, comparing, deep, uses_model) for entry in batch]
+                for entry, future in zip(batch, futures):
+                    future.result()
+                    acknowledge(entry["part"])
+                with db() as conn:
+                    if not running(conn, run_id):
+                        return
     with db() as conn:
         conn.execute("UPDATE audits SET status='completed',updated=CURRENT_TIMESTAMP WHERE id=? AND status='running'",
                      (run_id,))
 
+
+def process_part(run, entry, comparing, deep, uses_model):
+    run_id = run["id"]
+    index = entry["part"]
+    with db() as conn:
+        if not running(conn, run_id):
+            return
+        saved = {row[0] for row in conn.execute("SELECT claim_id FROM results WHERE audit=? AND part=?",
+                                                 (run_id, index))}
+    part = json.loads(entry["payload"])
+    if "literal_overlap" not in part and not part["review"]:
+        match = document_matches(run["project"], part["text"], [doc["id"] for doc in run["corpus"]])
+        if match:
+            match["location"] = {"document": run["document"], "page": part["page"],
+                                 "start": part["start"] + match["start"], "end": part["start"] + match["end"]}
+        part["literal_overlap"] = match
+        with db() as conn:
+            conn.execute("""UPDATE audit_parts SET payload=? WHERE audit=? AND part=?
+                            AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
+                         (dump(part), run_id, index, run_id))
+    if comparing:
+        if saved:
+            drafts = []
+        else:
+            with db() as conn:
+                drafts = [comparison_finding(run, part, index, source_batches(conn, run["corpus"]))]
+    elif deep and not uses_model:
+        drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
+                   "citation": grounded_citation(part["text"], ""), "location": {"document": run["document"], "page": part["page"],
+                                                "start": part["start"], "end": part["end"]}}]
+    elif entry["drafts"] is not None:
+        drafts = json.loads(entry["drafts"])
+    else:
+        drafts = draft_claims(run, part)
+        with db() as conn:
+            conn.execute("""UPDATE audit_parts SET drafts=? WHERE audit=? AND part=?
+                            AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
+                         (dump(drafts), run_id, index, run_id))
+    if deep and not drafts:
+        skipped = run["scope"].get("citation_only") and not citation_markers(part["text"])
+        drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
+                   "citation": "", "extraction_status": "sem_citacao" if skipped else "sem_afirmacao",
+                   "location": {"document": run["document"],
+                   "page": part["page"], "start": part["start"], "end": part["end"]}}]
+    for claim in drafts:
+        if claim["claim_id"] in saved:
+            continue
+        with db() as conn:
+            if not running(conn, run_id):
+                return
+        if comparing or claim.get("extraction_status") == "localizacao_nao_confirmada":
+            result = claim
+        else:
+            result = analyze_claim(run, claim) if deep else audit_claim(run, claim)
+        with db() as conn:
+            conn.execute("""INSERT OR IGNORE INTO results(audit,claim_id,part,payload)
+                            SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
+                         (run_id, result["claim_id"], index, dump(result), run_id))
 
 def process_once():
     for table, handler in (("chat_jobs", process_chat_job), ("audits", audit), ("documents", ingest)):
@@ -253,8 +289,12 @@ def process_once():
             pass
         except Paused as reason:
             with db() as conn:
-                conn.execute(f"UPDATE {table} SET status='paused',error=? WHERE id=? AND status='running'",
-                             (str(reason), record["id"]))
+                if table == "audits":
+                    conn.execute("UPDATE audits SET status='paused',error=?,error_code=? WHERE id=? AND status='running'",
+                                 (str(reason), getattr(reason, "code", None), record["id"]))
+                else:
+                    conn.execute(f"UPDATE {table} SET status='paused',error=? WHERE id=? AND status='running'",
+                                 (str(reason), record["id"]))
         except Exception as failure:
             LOG.error("Job failure table=%s id=%s type=%s", table, record["id"], type(failure).__name__)
             message = ("Não foi possível extrair ou indexar o documento." if table == "documents"

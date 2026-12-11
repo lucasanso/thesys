@@ -1,6 +1,8 @@
 import {useEffect, useRef, useState, type FormEvent} from 'react'
 import {ArrowRight, Eye, Plus, ScanText, Upload, X} from 'lucide-react'
-import {json, request, uploadFiles, waitForDocument, type Document, type PageRange, type Project, type Source, type ThesisSection} from './client'
+import {json, request, uploadFiles, waitForDocument, type Document, type Estimate, type PageRange, type Project, type Source, type ThesisSection} from './client'
+import {CitationCoverage} from './CitationCoverage'
+import {RunEstimate} from './PilotPanel'
 
 const suggestions = ['Elementos pré-textuais', 'Resumo', 'Abstract', 'Sumário', 'Introdução', 'Desenvolvimento',
   'Referencial teórico', 'Metodologia', 'Resultados', 'Discussão', 'Conclusão', 'Referências', 'Apêndices', 'Anexos']
@@ -29,6 +31,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
   const [progress, setProgress] = useState('')
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
+  const [prepared, setPrepared] = useState<{body: string; signature: string; estimate: Estimate; title: string}>()
   const controller = useRef<AbortController>(null)
   const submission = useRef<{signature: string; key: string}>(undefined)
   const path = `/projects/${project.id}/analysis`
@@ -51,7 +54,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
   }, [documentId, sectionPath, token])
 
   function chooseDocument(id: string) {
-    setDocumentId(id); setTotal(0); setDrafts([]); setSelected(''); setError(''); setFeedback('')
+    setDocumentId(id); setTotal(0); setDrafts([]); setSelected(''); setError(''); setFeedback(''); setPrepared(undefined)
   }
   function showPage(page: number) {
     if (document) preview({document: document.id, name: document.name, page, format: 'pdf'})
@@ -64,7 +67,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
   }
   function updateSection(id: string, key: 'title' | 'pages', value: string) {
     setDrafts((current) => current.map((draft) => draft.id === id ? {...draft, [key]: value} : draft))
-    setFeedback(''); setError('')
+    setFeedback(''); setError(''); setPrepared(undefined)
   }
   async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -90,7 +93,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
     if (!documentId || progress || (run && needsConsent)) return
     const pending = new AbortController()
     controller.current = pending
-    setProgress(run ? 'Iniciando análise da seção…' : 'Salvando seções…'); setError(''); setFeedback('')
+    setProgress(run ? 'Estimando análise da seção…' : 'Salvando seções…'); setError(''); setFeedback('')
     try {
       const saved = await request(sectionPath, token, {method: 'PUT', body: JSON.stringify({sections: drafts}), signal: pending.signal})
       const payload = await saved.json() as SectionMap
@@ -102,12 +105,26 @@ export function ThesisSections({project, documents, articles, token, preview, op
       if (!section) throw new Error('Selecione uma seção salva.')
       const body = JSON.stringify({document: documentId, section_id: run, material_kind: 'thesis'})
       const signature = JSON.stringify([body, section])
+      const estimate = await json<Estimate>(path + '/preview', token, 'POST', JSON.parse(body))
+      if (!pending.signal.aborted) setPrepared({body, signature, estimate, title: section.title})
+    } catch (reason) { if (!pending.signal.aborted) setError(reason instanceof Error ? reason.message : 'Não foi possível preparar a análise.') }
+    finally { controller.current = null; setProgress('') }
+  }
+
+  async function queue() {
+    if (!prepared || progress || needsConsent) return
+    const {body, signature} = prepared
+    const pending = new AbortController()
+    controller.current = pending
+    setProgress('Iniciando análise da seção…'); setError(''); setFeedback('')
+    try {
       const attempt = submission.current?.signature === signature ? submission.current : {signature, key: crypto.randomUUID()}
       submission.current = attempt
       const response = await request(path, token, {method: 'POST', body, signal: pending.signal, headers: {'Idempotency-Key': attempt.key}})
       const created = await response.json() as {id: string}
       submission.current = undefined
       if (!pending.signal.aborted) {
+        setPrepared(undefined)
         open(created.id)
         await refresh()
       }
@@ -165,8 +182,14 @@ export function ThesisSections({project, documents, articles, token, preview, op
         <button className="secondary" disabled={Boolean(progress)} onClick={addSection}><Plus size={16}/> Adicionar seção</button>
         <button className="secondary" disabled={Boolean(progress)} onClick={() => void save()}>Salvar seções</button>
         <button className="primary" disabled={Boolean(progress) || needsConsent || !drafts.some((item) => item.id === selected && item.title.trim() && rangesFor(item.pages, total).length)}
-          onClick={() => void save(selected)}><ScanText size={16}/> Analisar seção selecionada</button>
+          onClick={() => void save(selected)}><ScanText size={16}/> Preparar análise da seção</button>
       </div>
+      {prepared && <div className="stack">
+        <h3>{prepared.title}</h3>
+        <CitationCoverage key={documentId} token={token} path={`/projects/${project.id}/documents/${documentId}/citations`}/>
+        <RunEstimate estimate={prepared.estimate}/>
+        <button className="primary" disabled={Boolean(progress) || needsConsent} onClick={() => void queue()}>Iniciar análise da seção</button>
+      </div>}
     </>}
     {progress && <p role="status">{progress}</p>}
     {feedback && <p role="status">{feedback}</p>}
