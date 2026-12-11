@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from typing import NotRequired, TypedDict
 
-from .citations import grounded_citation
+from .citations import grounded_citation, nearby_citation
 from .db import dump
 from .judgment import indeterminate
 from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, object_schema, save_response
@@ -53,8 +53,9 @@ def make_claim(run, part, first, last, text, citation="", **data):
     quote = part["text"][first:last]
     location: Location = {"document": run["document"], "page": part["page"],
                           "start": part["start"] + first, "end": part["start"] + last}
+    grounded = grounded_citation(quote, citation) or nearby_citation(part["text"], first, last)
     return Claim(claim_id=digest([location, text]), claim=text, quote=quote,
-                 citation=grounded_citation(quote, citation), location=location,
+                 citation=grounded, location=location,
                  extraction_review=bool(part["review"]), **data)
 
 

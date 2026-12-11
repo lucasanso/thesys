@@ -36,21 +36,19 @@ def normalize(text):
 
 
 def literal_evidence(quotes, rows, *, allow_short_source=False):
-    if len(quotes) > 8:
-        return None
     by_id = {row["id"]: row for row in rows}
     evidence = []
-    for quote in quotes:
+    for quote in quotes[:8]:
         row = by_id.get(quote.chunk_id)
         if not row or not quote.quote.strip() or len(quote.quote) > 1800:
-            return None
+            continue
         positions = quote_span(row["text"], quote.quote) or approximate_evidence(row["text"], quote.quote)
         if positions is None:
-            return None
+            continue
         first, last = positions
         original = row["text"][first:last]
         if len(original) < 15 and not (allow_short_source and original == row["text"].strip()):
-            return None
+            continue
         start = row["start"] + first
         evidence.append({"chunk_id": row["id"], "quote": original, "document": row["document"],
                          "name": row["name"], "page": row["page"], "printed": row["printed"],
@@ -58,7 +56,8 @@ def literal_evidence(quotes, rows, *, allow_short_source=False):
                          "review_required": bool(row["review"]),
                          **({"rerank_score": row["rerank_score"]} if "rerank_score" in row else {}),
                          **({"format": row["format"]} if row.get("format") in {"txt", "docx"} else {})})
-    return evidence
+    # Unverifiable quotes are dropped; the judgment fails only when none of them can be located.
+    return None if quotes and not evidence else evidence
 
 
 def quote_form(text):
