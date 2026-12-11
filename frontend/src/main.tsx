@@ -701,6 +701,14 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
+  async function downloadDiagnostic() {
+    const response = await request('/audits/' + runId + '/diagnostic', token)
+    const url = URL.createObjectURL(await response.blob())
+    const link = document.createElement('a')
+    link.href = url; link.download = 'thesys-diagnostico-' + runId + '.md'; link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
   async function vote(row: Finding, agree: boolean, source: string | undefined) {
     try {
       await json('/audits/' + runId + '/results/' + row.claim_id + '/feedback', token, 'PUT',
@@ -762,6 +770,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           <button className="secondary" onClick={() => void download('json').catch(fail)}><ArrowDownToLine size={16}/> JSON</button>
           <button className="secondary" onClick={() => void download('pdf').catch(fail)}><ArrowDownToLine size={16}/> PDF</button>
           <button className="secondary" onClick={() => void download('docx').catch(fail)}><ArrowDownToLine size={16}/> DOCX</button>
+          <button className="secondary" title="Resultados, falhas, chamadas ao modelo, tempos e erros do log, para enviar ao suporte"
+            onClick={() => void downloadDiagnostic().catch(fail)}><ArrowDownToLine size={16}/> Relatório de diagnóstico</button>
         </div>
       </div>
     </Panel>
