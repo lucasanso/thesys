@@ -319,3 +319,22 @@ def test_metrics_count_hallucination_risk():
     rows = [{"verdict": "sustentada", "hallucination_risk": None},
             {"verdict": "contraditória", "hallucination_risk": "alta"}]
     assert metrics(rows)["hallucination_risk"] == {"alta": 1, "moderada": 0}
+
+
+def test_uncited_judge_is_told_the_sources_are_the_closest_articles(run, monkeypatch):
+    prompts = []
+
+    def call(project, run_id, step, instruction, *args, **kwargs):
+        prompts.append(instruction)
+        raise StopIteration
+
+    monkeypatch.setattr(judgment, "call", call)
+    monkeypatch.setattr(judgment, "cached_response", lambda *args: ("k", None))
+    monkeypatch.setattr(judgment, "researcher_examples", lambda project: [])
+    run = {**run, "id": "r", "prompt": "p"}
+    claim = {"claim_id": "c", "claim": "A", "quote": "A", "citation": "", "citation_status": "sem citação",
+             "location": {"page": 1}, "extraction_review": False}
+    with pytest.raises(StopIteration):
+        judgment.judge(run, claim, [{"id": "k", "document": "d", "name": "D", "page": 1, "section": "", "text": "t",
+                                     "review": False}], False)
+    assert prompts and "não tem citação" in prompts[0]
