@@ -1,0 +1,14 @@
+FROM rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0@sha256:4449f856653602317e4101a76fce599c7fcd58ccec2e539951fce5f73083179e
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 THESYS_OCR_MODELS=/opt/ocr-models
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+RUN python -m pip install --no-cache-dir easyocr==1.7.2 fastapi==0.166.0 uvicorn==0.56.0 \
+    && python -c 'import os, easyocr; easyocr.Reader(["pt", "en"], gpu=False, verbose=False, model_storage_directory=os.environ["THESYS_OCR_MODELS"])' \
+    && chmod -R a+rX /opt/ocr-models
+
+WORKDIR /app
+COPY thesys/ocr_contract.py thesys/ocr_rocm.py thesys/ocr_rocm_smoke.py /app/thesys/
+ENV HOME=/tmp
+USER 10001:10001
+ENTRYPOINT ["python", "-m", "uvicorn", "thesys.ocr_rocm:app", "--host", "0.0.0.0", "--port", "8091", "--limit-concurrency", "8", "--no-access-log"]

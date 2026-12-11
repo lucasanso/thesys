@@ -10,7 +10,7 @@ export type LiteralOverlap = {excerpt: string; words: number; start: number; end
   location?: {document: string; page: number; start: number; end: number}}
 export type Document = {
   id: string; name: string; kind: 'article' | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
-  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; language?: 'pt' | 'en' | 'und' }
+  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; ocr_pages?: number[]; language?: 'pt' | 'en' | 'und' }
 }
 export type PageRange = {first: number; last: number}
 export type ThesisSection = {id: string; title: string; ranges: PageRange[]}

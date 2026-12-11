@@ -583,6 +583,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
             <p>{doc.kind === 'article' ? 'Artigo' : doc.kind === 'thesis' ? 'Tese' : 'Material de análise'}
               {doc.metadata.language === 'pt' ? ' · Português' : doc.metadata.language === 'en' ? ' · Inglês' : ''}
               {doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
+            {Boolean(doc.metadata.ocr_pages?.length) && <p>OCR AMD em {doc.metadata.ocr_pages?.length} {doc.metadata.ocr_pages?.length === 1 ? 'página' : 'páginas'}.</p>}
             {Boolean(doc.metadata.review_pages?.length) && <p>Revisar extração nas páginas {doc.metadata.review_pages?.join(', ')}.</p>}
             {doc.error && <p role="status">{doc.error}</p>}</div>
             {status(doc.status)}

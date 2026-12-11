@@ -97,10 +97,11 @@ def digest(value):
 
 
 def inference_identity():
-    return (os.environ.get("LLM_BASE_URL", "").rstrip("/"), model(),
-            os.environ.get("LLM_MODEL_REVISION", ""), MAX_OUTPUT,
-            tuple(settings(name) for name in ("claims", "judgment", "chat")),
-            os.environ.get("LLM_CLAIMS_MODEL_REVISION", ""))
+    identity = (os.environ.get("LLM_BASE_URL", "").rstrip("/"), model(),
+                os.environ.get("LLM_MODEL_REVISION", ""), MAX_OUTPUT,
+                tuple(settings(name) for name in ("claims", "judgment", "chat")),
+                os.environ.get("LLM_CLAIMS_MODEL_REVISION", ""))
+    return identity if enabled("LLM_REWRITE_CLAIMS", True) else (*identity, "literal-claims")
 
 
 def legacy_inference_identity():

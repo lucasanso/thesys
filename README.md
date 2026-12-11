@@ -156,6 +156,10 @@ Para testar o fluxo completo com API e worker, exporte `THESYS_TEST_APP_TOKEN` c
 python backend/tests/check_research_workflow.py --url http://127.0.0.1:8080/ --artifacts /tmp/thesys-workflow
 ```
 
+### Usar OCR local com GPU AMD
+
+A branch `dev-local` oferece um perfil Docker Compose para placas AMD RDNA 4 em Linux. O perfil lê diretamente o texto já existente no PDF e usa a GPU para recuperar texto de páginas digitalizadas. A extração, a indexação e os embeddings continuam locais. [Instalação, teste e operação do OCR AMD](docs/ocr-amd.md)
+
 ## Operação e privacidade
 
 - O Nginx é a única porta publicada pelo Compose e só escuta no loopback. Para acesso remoto, configure HTTPS com autenticação via Tailscale ou infraestrutura institucional. SQLite e Qdrant ficam na rede privada do Compose.

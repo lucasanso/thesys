@@ -1,0 +1,39 @@
+services:
+  api:
+    environment:
+      LLM_REWRITE_CLAIMS: "0"
+  worker:
+    environment:
+      LLM_REWRITE_CLAIMS: "0"
+      OCR_ENABLED: "0"
+      OCR_ROCM_URL: http://ocr-rocm:8091
+    depends_on:
+      ocr-rocm:
+        condition: service_healthy
+    networks: [default, ocr-local]
+  ocr-rocm:
+    platform: linux/amd64
+    build:
+      context: backend
+      dockerfile: Dockerfile.ocr-rocm
+    devices:
+      - /dev/kfd:/dev/kfd
+      - ${THESYS_AMD_RENDER_NODE:-/dev/dri/renderD128}:${THESYS_AMD_RENDER_NODE:-/dev/dri/renderD128}
+    user: "10001:${THESYS_AMD_RENDER_GID:?Informe o GID do dispositivo render selecionado}"
+    group_add:
+      - "${THESYS_AMD_KFD_GID:?Informe o GID de /dev/kfd}"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    networks: [ocr-local]
+    mem_limit: 6g
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8091/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      start_period: 30s
+      retries: 12
+
+networks:
+  ocr-local:
+    internal: true
