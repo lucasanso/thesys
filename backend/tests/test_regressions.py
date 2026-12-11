@@ -135,10 +135,11 @@ def test_cancel_queued_pdf_releases_the_batch_and_keeps_it_for_reprocessing(proj
     assert client.post(cancel).json() == {"status": "cancelled"}
     assert client.post(cancel).json() == {"status": "cancelled"}
     assert not worker.process_once()
-    duplicate = client.post(endpoint, files=files)
-    assert duplicate.status_code == 202 and duplicate.json()["documents"][0]["duplicate"]
+    # Sending the cancelled PDF again restarts its import instead of reporting a duplicate.
+    again = client.post(endpoint, files=files)
+    assert again.status_code == 202 and again.json()["documents"][0]["status"] == "queued"
+    assert not again.json()["documents"][0].get("duplicate")
     assert client.get(f"/documents/{doc}/file").content == content
-    assert client.post(f"/documents/{doc}/reprocess").status_code == 202
     assert worker.process_once()
     assert client.get(endpoint).json()[0]["status"] == "ready"
     assert client.post(cancel).status_code == 409
@@ -284,9 +285,13 @@ def test_duplicate_pdf_is_identified_by_contents_across_document_types(project):
     assert duplicate["id"] == first["id"]
     with db.db() as conn:
         conn.execute("UPDATE documents SET status='ready' WHERE id=?", (first["id"],))
-    retry = client.post(endpoint, files=batch[:1], data={"kind": "article"}).json()["documents"][0]
-    assert retry["duplicate"] and retry["id"] == first["id"] and retry["kind"] == "thesis"
-    assert len(client.get(endpoint).json()) == 1
+    # A reference article is a different role: it is stored apart and the thesis never answers for it.
+    article = client.post(endpoint, files=batch[:1], data={"kind": "article"}).json()["documents"][0]
+    assert not article.get("duplicate") and article["id"] != first["id"] and article["kind"] == "article"
+    with db.db() as conn:
+        conn.execute("UPDATE documents SET status='ready' WHERE id=?", (article["id"],))
+    analysis = client.post(path + "/analysis/documents", files=batch[:1]).json()["documents"][0]
+    assert analysis["duplicate"] and analysis["id"] == first["id"] and analysis["kind"] == "thesis"
 
 
 def test_legacy_copies_of_the_thesis_do_not_enter_its_evidence_corpus(project):
@@ -439,3 +444,17 @@ def test_cache_is_partitioned_by_project_and_model_revision(project, monkeypatch
     assert llm.cached_response(key, "chat", "1", {"evidence": "Fonte diferente."})[1] is None
     monkeypatch.setenv("LLM_MODEL_REVISION", "2026-12-02")
     assert llm.cached_response(key, "chat", "1", prompt)[1] is None
+
+
+@pytest.mark.parametrize("state", ["cancelled", "failed"])
+def test_sending_a_cancelled_or_failed_pdf_again_requeues_it(project, state):
+    client, path = project
+    endpoint = path + "/documents"
+    content = b"%PDF-1.7\n% Artigo cancelado."
+    first = client.post(endpoint, files=[("files", ("a.pdf", content, "application/pdf"))],
+                        data={"kind": "article"}).json()["documents"][0]
+    with db.db() as conn:
+        conn.execute("UPDATE documents SET status=?, error='x' WHERE id=?", (state, first["id"]))
+    again = client.post(endpoint, files=[("files", ("a.pdf", content, "application/pdf"))],
+                        data={"kind": "article"}).json()["documents"][0]
+    assert not again.get("duplicate") and again["id"] == first["id"] and again["status"] == "queued"

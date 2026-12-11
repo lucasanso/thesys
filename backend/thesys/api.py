@@ -368,8 +368,12 @@ def save(conn, project, kind, format, name, content, *, session=None):
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind='chat' AND sha=?",
                                 (project, sha)).fetchone()
     elif format == "pdf":
+        # Reference articles and materials under analysis are separate: a thesis sent for analysis never turns
+        # into (or is answered with) a library article, and only articles form the knowledge base.
+        kinds = ["article"] if kind == "article" else ["thesis", "analysis"]
         existing = conn.execute("""SELECT * FROM documents WHERE project=? AND chat_session IS NULL AND format='pdf' AND sha=?
-                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, kind)).fetchone()
+                                   AND kind IN (SELECT value FROM json_each(?))
+                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, dump(kinds), kind)).fetchone()
     else:
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
                                 (project, kind, sha)).fetchone()
@@ -377,6 +381,15 @@ def save(conn, project, kind, format, name, content, *, session=None):
         if session is not None and format == "txt" and existing["chat_consumed"]:
             conn.execute("UPDATE documents SET chat_consumed=0 WHERE id=?", (existing["id"],))
             return doc_json(existing)
+        if session is None and existing["kind"] == kind and existing["status"] in {"cancelled", "failed"}:
+            # A cancelled or failed import is not in the library: sending the file again restarts it.
+            path = original(project, existing["id"], format)
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path.write_bytes(content)
+                path.chmod(0o600)
+            conn.execute("UPDATE documents SET status='queued',error=NULL,name=? WHERE id=?", (name, existing["id"]))
+            return doc_json(conn.execute("SELECT * FROM documents WHERE id=?", (existing["id"],)).fetchone())
         return {**doc_json(existing), "duplicate": True}
     doc = identifier()
     destination = original(project, doc, format)
@@ -842,8 +855,17 @@ def citation_choices(conn, document):
 def check_citations(project: str, document: str, user: User):
     with db() as conn:
         source = document_for(conn, document, user)
-        if source["project"] != project or source["kind"] not in {"thesis", "analysis"} or source["status"] != "ready":
-            raise HTTPException(422, "Selecione um material analisável e já extraído deste projeto.")
+        if source["project"] != project:
+            raise HTTPException(422, "Selecione um material deste projeto.")
+        if source["kind"] not in {"thesis", "analysis"}:
+            raise HTTPException(422, "Este PDF já está na biblioteca como artigo de referência, por isso não foi "
+                                     "importado de novo como material para análise. Remova-o da biblioteca e envie "
+                                     "de novo, ou escolha outro material.")
+        if source["status"] in {"queued", "running"}:
+            raise HTTPException(422, "O material ainda está sendo extraído. Aguarde a extração terminar.")
+        if source["status"] != "ready":
+            raise HTTPException(422, "A extração deste material foi cancelada ou falhou. Envie o PDF de novo para "
+                                     "reprocessá-lo.")
         pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (document,)).fetchall()
         parts, extracted = split_thesis(pages, {})
         record = conn.execute("SELECT text FROM bibliographies WHERE document=?", (document,)).fetchone()
