@@ -28,17 +28,18 @@ def parse_xml(content):
         info = {"title": title[:350], "authors": authors[:350], "year": int(year) if year.isdecimal() else None,
                 "doi": doi[:200]}
     refs = []
-    for entry in root.findall(".//tei:text/tei:back//tei:biblStruct", TEI):
+    for number, entry in enumerate(root.findall(".//tei:text/tei:back//tei:biblStruct", TEI), 1):
         raw = next((value(node) for node in entry.findall("./tei:note", TEI) if node.get("type") == "raw_reference"), "")
-        if raw:
-            refs.append(raw)
-            continue
         author = "; ".join(value(node) for node in entry.findall(".//tei:author/tei:persName", TEI))
         names = "; ".join(value(node) for node in entry.findall(".//tei:title", TEI))
         date = entry.find(".//tei:date", TEI)
         year = date.get("when", "") if date is not None else ""
         ids = " ".join(value(node) for node in entry.findall(".//tei:idno", TEI))
-        refs.append(" ".join(filter(None, (author, names, year, ids))))
+        structured = " ".join(filter(None, (author, year, names, ids)))
+        text = " ".join(filter(None, (raw, structured)))
+        if text:
+            # GROBID emits the bibliography in reading order, including for numbered styles.
+            refs.append(f"[{number}] {text}")
     return {key: val for key, val in info.items() if val}, "\n".join(filter(None, refs))[:280_000]
 
 

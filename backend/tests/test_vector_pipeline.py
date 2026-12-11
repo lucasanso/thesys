@@ -50,11 +50,13 @@ def test_pdf_to_semantic_chat(tmp_path, monkeypatch):
                 matches = conn.execute("SELECT count(*) FROM lexical WHERE lexical MATCH ? AND project=?",
                                        (expression, project)).fetchone()[0]
                 assert matches == 0
+            focused, = retrieval.retrieve(project, query, [document], passage_size=1400)
+            assert (focused["document"], focused["page"], focused["text"]) == (document, 1, quote)
             answer = client.post(path + "/chat", json={"question": query}).text
             events = [json.loads(line[6:]) for line in answer.splitlines() if line.startswith("data: ")]
             evidence = next(event["evidence"] for event in events if event["type"] == "answer")
             assert len(evidence) == 1
             assert (evidence[0]["document"], evidence[0]["page"], evidence[0]["quote"]) == (document, 1, quote)
         finally:
-            client.delete("/projects/" + project).raise_for_status()
+            client.delete("/projects/" + project, headers={"X-Thesys-Confirm-Token": token}).raise_for_status()
             retrieval.vector_client.cache_clear()

@@ -1,12 +1,18 @@
+import asyncio
 import csv
+import fcntl
 import hashlib
 import hmac
 import io
 import json
+import logging
 import os
+import re
 import shutil
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime
+from math import ceil
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -16,25 +22,60 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
-from .audit import CLASSES, Quote, citation_preview, literal_evidence, metrics, split_thesis
+from .audit import CLASSES, metrics, split_thesis
+from .audit_export import render_report
+from .citations import DOI, citation_key, citation_preview, normalized_words
+from .chat_answers import ChatAction, answer_chat, record_chat
+from .chat_sources import clean_chat_archives
+from .comparison import VERSION as COMPARISON_VERSION, comparison_summary, passages, source_batches
+from .confidence import estimate_confidence, extraction_confidence
 from .crossref import CrossrefUnavailable, lookup as lookup_crossref
-from .db import db, dump, identifier, initialize, original
-from .llm import (PROMPT_VERSION, STRING, Paused, array, cached_response, call, digest,
-                  inference_identity, model, object_schema, save_response)
-from .retrieval import clear_vectors, retrieve
+from .db import CHAT_RETENTION, create_chat_session, db, dump, identifier, initialize, original
+from .deep_analysis import VERSION as DEEP_VERSION
+from .language import identify_language
+from .llm import PROMPT_VERSION, Paused, check_provider, digest, inference_identity, model, settings
+from .messages import EXTRACTION_MESSAGES
+from .pdf_highlight import pdf_rectangles
+from .pilot import estimate_run, evaluate as evaluate_pilot
+from .retrieval import clear_vectors
 from .revision import MAX_CHARACTERS as MAX_REVISION_CHARACTERS, compare as compare_revisions
-from .style_analysis import MIN_SENTENCES, MIN_WORDS, VERSION as STYLE_VERSION, configured_calibration, inspect_excerpt, windows
+from .style_analysis import inspect_pages
 
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
-MAX_FILES = 10
+MAX_FILES = 100
+MAX_LIBRARY_PDFS = 200
+PDF_BATCH_BUSY = "Aguarde a conclusão do lote de PDFs deste projeto para enviar outro."
+UPLOAD_BATCH_SECONDS = 1800
+CHAT_SESSION_HEADER = "X-Thesys-Chat-Session"
+CONFIRM_TOKEN_HEADER = "X-Thesys-Confirm-Token"
+CHAT_PURGE_INTERVAL = 60
 TRIMMED = Annotated[str, StringConstraints(strip_whitespace=True)]
+ChatSessionHeader = Annotated[str | None, Header(alias=CHAT_SESSION_HEADER, max_length=64)]
+LOG = logging.getLogger(__name__)
+
+
+async def purge_chat_archives():
+    while True:
+        await asyncio.sleep(CHAT_PURGE_INTERVAL)
+        try:
+            await run_in_threadpool(clean_chat_archives)
+        except sqlite3.Error:
+            LOG.exception("Falha ao expurgar conversas arquivadas")
 
 
 @asynccontextmanager
 async def lifespan(_):
     initialize()
-    yield
+    await run_in_threadpool(clean_chat_archives)
+    cleanup = asyncio.create_task(purge_chat_archives())
+    try:
+        yield
+    finally:
+        cleanup.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup
 
 
 app = FastAPI(title="Thesys", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -76,7 +117,10 @@ def project_for(conn, project, user):
 
 def document_for(conn, document, user):
     row = conn.execute("""SELECT d.* FROM documents d JOIN projects p ON p.id=d.project
-                          WHERE d.id=? AND p.owner=?""", (document, user)).fetchone()
+                          WHERE d.id=? AND p.owner=? AND (d.chat_session IS NULL OR EXISTS
+                            (SELECT 1 FROM chat_sessions s WHERE s.id=d.chat_session AND
+                             (s.archived_at IS NULL OR s.archived_at > datetime('now', ?))))""",
+                       (document, user, CHAT_RETENTION)).fetchone()
     if not row:
         raise HTTPException(404, "Documento não encontrado.")
     return dict(row)
@@ -110,6 +154,10 @@ class AuditableText(BaseModel):
         return text
 
 
+class ChatSourceText(AuditableText):
+    text: str = Field(min_length=1, max_length=3000)
+
+
 class Metadata(BaseModel):
     title: TRIMMED = Field(min_length=1, max_length=350)
     authors: str = Field(default="", max_length=350)
@@ -126,6 +174,7 @@ class Scope(BaseModel):
     chapter: TRIMMED = Field(default="", max_length=120)
     bibliography: str = Field(default="", max_length=280_000)
     context: str = Field(default="", max_length=800)
+    citation_only: bool = False
 
     @model_validator(mode="after")
     def ordered(self):
@@ -135,8 +184,47 @@ class Scope(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    question: TRIMMED = Field(min_length=1, max_length=2000)
+    question: TRIMMED = Field(min_length=1, max_length=3000)
     language: str = Field(default="português", min_length=2, max_length=40)
+    mode: Literal["question", "analysis"] = "question"
+    action: ChatAction | None = None
+
+
+class ComparisonRequest(BaseModel):
+    document: TRIMMED = Field(min_length=1, max_length=100)
+    sources: list[TRIMMED] | None = Field(default=None, min_length=1, max_length=MAX_FILES)
+    profile_confirmed: bool = False
+    material_kind: Literal["thesis", "article", "other"] | None = None
+    language: Literal["pt", "en"] | None = None
+    section_id: str | None = Field(default=None, min_length=1, max_length=100)
+    citation_only: bool = False
+
+    @model_validator(mode="after")
+    def distinct(self):
+        if self.sources and (self.document in self.sources or len(set(self.sources)) != len(self.sources)):
+            raise ValueError("Selecione fontes distintas do material analisado.")
+        if self.sources and self.section_id:
+            raise ValueError("As seções usam os artigos da biblioteca do projeto.")
+        return self
+
+
+class CitationChoice(BaseModel):
+    citation: TRIMMED = Field(min_length=1, max_length=200)
+    article: TRIMMED = Field(min_length=1, max_length=100)
+
+
+class ThesisSection(BaseModel):
+    id: str = Field(min_length=1, max_length=100)
+    title: TRIMMED = Field(min_length=1, max_length=120)
+    pages: str = Field(min_length=1, max_length=800)
+
+
+class ThesisSections(BaseModel):
+    sections: list[ThesisSection] = Field(max_length=100)
+
+
+class UploadBatchRequest(BaseModel):
+    files: int = Field(ge=1, le=MAX_LIBRARY_PDFS)
 
 
 class StyleRequest(BaseModel):
@@ -164,9 +252,31 @@ class ReviewEvidence(BaseModel):
 
 
 class Review(BaseModel):
-    verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "indeterminada"]
+    verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte", "fonte não disponível", "indeterminada"]
     note: TRIMMED = Field(min_length=1, max_length=1000)
     evidence: ReviewEvidence | None = None
+    false_positive: bool = False
+
+
+class VerdictFeedback(BaseModel):
+    agree: bool
+    source_present: bool | None = None
+
+
+class PilotRecord(BaseModel):
+    manual_seconds: int = Field(gt=0, le=604800)
+    tool_seconds: int = Field(gt=0, le=604800)
+    citations_present: int = Field(ge=0, le=10000)
+    citations_correct: int = Field(ge=0, le=10000)
+    budget_usd: float = Field(ge=0, le=10000, allow_inf_nan=False)
+    reuse: bool
+    rating: int = Field(ge=0, le=10)
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.citations_correct > self.citations_present:
+            raise ValueError("Informe até o total de citações com PDF disponível.")
+        return self
 
 
 class RevisionRange(BaseModel):
@@ -202,6 +312,7 @@ def create_project(request: Project, user: User):
     project = identifier()
     with db() as conn:
         conn.execute("INSERT INTO projects(id,owner,name) VALUES (?,?,?)", (project, user, request.name.strip()))
+        create_chat_session(conn, project)
         return project_for(conn, project, user)
 
 
@@ -214,12 +325,15 @@ def consent(project: str, request: Consent, user: User):
 
 
 @app.delete("/projects/{project}", status_code=204)
-def delete_project(project: str, user: User):
+def delete_project(project: str, user: User, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+                   confirmation: Annotated[str | None, Header(alias=CONFIRM_TOKEN_HEADER)] = None):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         project_for(conn, project, user)
-        if any(conn.execute(f"SELECT 1 FROM {table} WHERE project=? AND status='running'", (project,)).fetchone()
-               for table in ("documents", "audits")):
+        if not credentials or not confirmation or not hmac.compare_digest(confirmation.encode(), credentials.credentials.encode()):
+            raise HTTPException(403, "Confirme a exclusão com o mesmo token de acesso usado para entrar no Thesys.")
+        if any(conn.execute(f"SELECT 1 FROM {table} WHERE project=? AND status IN ('running','cancelling')", (project,)).fetchone()
+               for table in ("documents", "audits", "chat_jobs")):
             raise HTTPException(409, "Aguarde a tarefa em execução antes de excluir o projeto.")
         clear_vectors(project)
         folder = original(project, "", "pdf").parent
@@ -234,7 +348,10 @@ def delete_project(project: str, user: User):
 
 
 def doc_json(row):
-    return {**dict(row), "metadata": json.loads(row["metadata"])}
+    data = dict(row)
+    data.pop("chat_consumed", None)
+    data["metadata"] = json.loads(row["metadata"])
+    return data
 
 
 @app.get("/projects/{project}/documents")
@@ -242,27 +359,39 @@ def documents(project: str, user: User):
     with db() as conn:
         project_for(conn, project, user)
         return [doc_json(row) for row in conn.execute(
-            "SELECT * FROM documents WHERE project=? ORDER BY created DESC,rowid DESC", (project,)
+            "SELECT * FROM documents WHERE project=? AND chat_session IS NULL ORDER BY created DESC,rowid DESC", (project,)
         )]
 
 
-def save(conn, project, kind, format, name, content):
+def save(conn, project, kind, format, name, content, *, session=None):
     sha = hashlib.sha256(content).hexdigest()
-    existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
-                            (project, kind, sha)).fetchone()
+    if session is not None:
+        sha = digest([session, sha])
+        existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind='chat' AND sha=?",
+                                (project, sha)).fetchone()
+    elif format == "pdf":
+        existing = conn.execute("""SELECT * FROM documents WHERE project=? AND chat_session IS NULL AND format='pdf' AND sha=?
+                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, kind)).fetchone()
+    else:
+        existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
+                                (project, kind, sha)).fetchone()
     if existing:
+        if session is not None and format == "txt" and existing["chat_consumed"]:
+            conn.execute("UPDATE documents SET chat_consumed=0 WHERE id=?", (existing["id"],))
+            return doc_json(existing)
         return {**doc_json(existing), "duplicate": True}
     doc = identifier()
     destination = original(project, doc, format)
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with destination.open("xb") as stream:
-        stream.write(content)
-    destination.chmod(0o600)
+    stream = destination.open("xb")
     try:
-        conn.execute("INSERT INTO documents(id,project,kind,format,name,sha) VALUES (?,?,?,?,?,?)",
-                     (doc, project, kind, format, name, sha))
+        with stream:
+            stream.write(content)
+        destination.chmod(0o600)
+        conn.execute("INSERT INTO documents(id,project,kind,format,name,sha,chat_session) VALUES (?,?,?,?,?,?,?)",
+                     (doc, project, kind, format, name, sha, session))
     except Exception:
-        destination.unlink()
+        destination.unlink(missing_ok=True)
         raise
     return doc_json(conn.execute("SELECT * FROM documents WHERE id=?", (doc,)).fetchone())
 
@@ -270,16 +399,54 @@ def save(conn, project, kind, format, name, content):
 @app.post("/projects/{project}/documents", status_code=202)
 async def upload(project: str, user: User, request: Request):
     await run_in_threadpool(check_project, project, user)
+    return await receive_documents(project, user, request)
+
+
+async def receive_documents(project, user, request, session=None, *, analysis=False):
+    max_files = MAX_FILES if session or analysis else MAX_LIBRARY_PDFS
+    # Larger library batches can use multiple requests without raising the per-request byte limit.
     limit = MAX_FILES * MAX_UPLOAD + 1024 * 1024
+    too_large = "O lote excede o limite de upload."
     content_length = request.headers.get("content-length", "")
     if content_length.isdecimal() and int(content_length) > limit:
-        raise HTTPException(413, "O lote excede o limite de upload.")
-    async with request.form(max_files=MAX_FILES, max_fields=1, max_part_size=1024) as form:
-        files = form.getlist("files")
-        kind = form.get("kind", "article")
-        if kind not in ("article", "thesis") or not files or not all(isinstance(file, UploadFile) for file in files):
-            raise HTTPException(422, "Envie até 10 PDFs e selecione um tipo de documento válido.")
-        return {"documents": await run_in_threadpool(save_uploads, project, user, files, kind)}
+        raise HTTPException(413, too_large)
+    invalid = (f"Envie de 1 a {max_files} PDFs ou DOCX." if session or analysis else
+               f"Envie de 1 a {max_files} PDFs e selecione um tipo de documento válido.")
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(422, invalid)
+    batch = request.headers.get("X-Thesys-Upload-Batch")
+    part = request.headers.get("Idempotency-Key")
+    if batch and (not part or len(part) > 100):
+        raise HTTPException(422, "Informe a chave da parte do lote.")
+
+    async def limited_body():
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > limit:
+                raise HTTPException(413, too_large)
+            yield chunk
+
+    with pdf_upload_lock(project):
+        await run_in_threadpool(check_pdf_queue, project, user, batch)
+        parser = MultiPartParser(request.headers, limited_body(), max_files=max_files, max_fields=1, max_part_size=1024)
+        try:
+            form = await parser.parse()
+        except MultiPartException:
+            raise HTTPException(400, invalid) from None
+        try:
+            files = form.getlist("files")
+            kind = form.get("kind", "article")
+            if kind not in ("article", "thesis") or not files or not all(isinstance(file, UploadFile) for file in files):
+                raise HTTPException(422, invalid)
+            kind = "analysis" if analysis else kind
+            if batch:
+                docs = await run_in_threadpool(save_upload_part, project, user, files, kind, session, batch, part, max_files)
+            else:
+                docs = await run_in_threadpool(save_uploads, project, user, files, kind, session)
+            return {"documents": docs}
+        finally:
+            await form.close()
 
 
 def check_project(project, user):
@@ -287,18 +454,95 @@ def check_project(project, user):
         project_for(conn, project, user)
 
 
-def save_uploads(project, user, files, kind):
+@contextmanager
+def pdf_upload_lock(project):
+    # Keep the lock inode outside the project folder, including if the project is deleted.
+    folder = original(project, "", "pdf").parents[1] / ".upload-locks"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (folder / (project + ".lock")).open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HTTPException(409, PDF_BATCH_BUSY) from None
+        yield
+
+
+def check_pdf_queue(project, user, batch=None):
+    with db() as conn:
+        project_for(conn, project, user)
+        active = conn.execute("SELECT id FROM upload_batches WHERE project=? AND expires>unixepoch()", (project,)).fetchone()
+        if active:
+            if active["id"] == batch:
+                return
+            raise HTTPException(409, PDF_BATCH_BUSY)
+        if batch:
+            raise HTTPException(409, "O lote de envio expirou. Selecione os arquivos novamente.")
+        if conn.execute("""SELECT 1 FROM documents WHERE project=? AND format='pdf'
+                           AND status IN ('queued','running','cancelling') LIMIT 1""", (project,)).fetchone():
+            raise HTTPException(409, PDF_BATCH_BUSY)
+
+
+@app.post("/projects/{project}/upload-batches", status_code=201)
+def start_upload_batch(project: str, user: User, request: UploadBatchRequest):
+    check_project(project, user)
+    with pdf_upload_lock(project):
+        check_pdf_queue(project, user)
+        with db() as conn:
+            project_for(conn, project, user)
+            conn.execute("DELETE FROM upload_batches WHERE expires<=unixepoch()")
+            batch = identifier()
+            conn.execute("INSERT INTO upload_batches(project,id,expected,expires) VALUES (?,?,?,unixepoch()+?)",
+                         (project, batch, request.files, UPLOAD_BATCH_SECONDS))
+    return {"id": batch}
+
+
+@app.delete("/projects/{project}/upload-batches/{batch}", status_code=204)
+def finish_upload_batch(project: str, batch: str, user: User):
+    check_project(project, user)
+    with pdf_upload_lock(project), db() as conn:
+        project_for(conn, project, user)
+        conn.execute("DELETE FROM upload_batches WHERE project=? AND id=?", (project, batch))
+    return Response(status_code=204)
+
+
+def save_upload_part(project, user, files, kind, session, batch, part, max_files):
+    fingerprint = digest([kind, session, [(item.filename, item.size) for item in files]])
+    with db() as conn:
+        prior = conn.execute("SELECT fingerprint,result FROM upload_batch_parts WHERE batch=? AND key=?", (batch, part)).fetchone()
+        if prior:
+            if prior["fingerprint"] != fingerprint:
+                raise HTTPException(409, "A chave desta parte já foi utilizada com outro envio.")
+            return json.loads(prior["result"])
+        row = conn.execute("SELECT expected,received FROM upload_batches WHERE id=? AND project=?", (batch, project)).fetchone()
+        if not row or row["received"] + len(files) > row["expected"]:
+            raise HTTPException(422, "O envio ultrapassa a quantidade de arquivos declarada para o lote.")
+        if row["received"] + len(files) > max_files:
+            raise HTTPException(422, f"Envie até {max_files} arquivos para este destino.")
+    result = save_uploads(project, user, files, kind, session)
+    with db() as conn:
+        conn.execute("""UPDATE upload_batches SET received=received+?, expires=unixepoch()+?
+                        WHERE project=? AND id=?""", (len(files), UPLOAD_BATCH_SECONDS, project, batch))
+        conn.execute("INSERT INTO upload_batch_parts VALUES (?,?,?,?)", (batch, part, fingerprint, dump(result)))
+    return result
+
+
+def save_uploads(project, user, files, kind, session=None):
     results = []
     for uploaded in files:
         name = Path(uploaded.filename or "documento.pdf").name[:180]
         content = uploaded.file.read(MAX_UPLOAD + 1)
-        if len(content) > MAX_UPLOAD or not content.startswith(b"%PDF-"):
-            results.append({"name": name, "error": "Arquivo acima do limite ou com assinatura PDF inválida."})
+        word = bool((session or kind == "analysis") and name.casefold().endswith(".docx"))
+        signature = b"PK\x03\x04" if word else b"%PDF-"
+        if len(content) > MAX_UPLOAD or not content.startswith(signature):
+            results.append({"name": name, "error": "Arquivo acima do limite ou com formato inválido."})
             continue
         with db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             project_for(conn, project, user)
-            results.append(save(conn, project, kind, "pdf", name, content))
+            if session:
+                active_chat(conn, project, session)
+            results.append(save(conn, project, "chat" if session else kind, "docx" if word else "pdf",
+                                name, content, session=session))
     return results
 
 
@@ -308,6 +552,75 @@ def add_text(project: str, request: AuditableText, user: User):
         conn.execute("BEGIN IMMEDIATE")
         project_for(conn, project, user)
         return save(conn, project, "thesis", "txt", request.name, request.text.encode())
+
+
+@app.post("/projects/{project}/analysis/documents", status_code=202)
+async def upload_analysis_documents(project: str, user: User, request: Request):
+    await run_in_threadpool(check_project, project, user)
+    return await receive_documents(project, user, request, analysis=True)
+
+
+@app.post("/projects/{project}/analysis/text", status_code=202)
+def add_analysis_text(project: str, request: AuditableText, user: User):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project_for(conn, project, user)
+        return save(conn, project, "analysis", "txt", request.name, request.text.encode())
+
+
+def section_document(conn, project, document, user):
+    item = document_for(conn, document, user)
+    if item["project"] != project or item["chat_session"] is not None or item["format"] != "pdf" or item["status"] != "ready":
+        raise HTTPException(422, "Selecione um PDF do projeto com extração concluída.")
+    return conn.execute("SELECT count(*) FROM pages WHERE document=?", (document,)).fetchone()[0]
+
+
+def saved_sections(conn, document):
+    row = conn.execute("SELECT sections FROM thesis_sections WHERE document=?", (document,)).fetchone()
+    return json.loads(row["sections"]) if row else []
+
+
+@app.get("/projects/{project}/analysis/documents/{document}/sections")
+def list_thesis_sections(project: str, document: str, user: User):
+    with db() as conn:
+        count = section_document(conn, project, document, user)
+        return {"pages": count, "sections": saved_sections(conn, document)}
+
+
+@app.put("/projects/{project}/analysis/documents/{document}/sections")
+def save_thesis_sections(project: str, document: str, request: ThesisSections, user: User):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        count = section_document(conn, project, document, user)
+        used = set()
+        saved = []
+        if len({item.id for item in request.sections}) != len(request.sections):
+            raise HTTPException(422, "Identificadores de seção repetidos.")
+        for item in request.sections:
+            ranges = []
+            for value in item.pages.split(","):
+                match = re.fullmatch(r"\s*(\d{1,4})(?:\s*[-–]\s*(\d{1,4}))?\s*", value)
+                if not match:
+                    raise HTTPException(422, f"Informe páginas ou intervalos válidos em {item.title}.")
+                first = int(match[1])
+                last = int(match[2] or match[1])
+                if not 1 <= first <= last <= count:
+                    raise HTTPException(422, f"As páginas de {item.title} devem estar entre 1 e {count}.")
+                pages = set(range(first, last + 1))
+                if used & pages:
+                    raise HTTPException(422, f"Há páginas repetidas nos intervalos de {item.title}.")
+                used.update(pages)
+                ranges.append({"first": first, "last": last})
+            saved.append({"id": item.id, "title": item.title, "ranges": sorted(ranges, key=lambda span: span["first"])})
+        conn.execute("INSERT INTO thesis_sections VALUES (?,?) ON CONFLICT(document) DO UPDATE SET sections=excluded.sections",
+                     (document, dump(saved)))
+        return {"pages": count, "sections": saved}
+
+
+def only_section_pages(pages, section):
+    if not section:
+        return pages
+    return [page for page in pages if any(span["first"] <= page["number"] <= span["last"] for span in section["ranges"])]
 
 
 @app.patch("/documents/{document}/metadata")
@@ -339,13 +652,31 @@ def verify_doi(document: str, user: User):
         raise HTTPException(503, str(error)) from None
 
 
+@app.post("/documents/{document}/cancel", status_code=202)
+def cancel_document(document: str, user: User):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        record = document_for(conn, document, user)
+        if record["format"] != "pdf" or record["chat_session"] is not None:
+            raise HTTPException(422, "Selecione um PDF da biblioteca do projeto.")
+        state = record["status"]
+        if state in {"cancelling", "cancelled"}:
+            return {"status": state}
+        if state not in {"queued", "running"}:
+            raise HTTPException(409, "Este PDF já saiu da fila de processamento.")
+        state = "cancelled" if state == "queued" else "cancelling"
+        conn.execute("UPDATE documents SET status=?,error=NULL WHERE id=?", (state, document))
+        return {"status": state}
+
+
 @app.post("/documents/{document}/reprocess", status_code=202)
 def reprocess(document: str, user: User):
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         record = document_for(conn, document, user)
-        if record["status"] != "failed":
-            raise HTTPException(409, "Apenas extrações com falha podem ser reenviadas.")
-        conn.execute("UPDATE documents SET status='queued',error=NULL WHERE id=? AND status='failed'", (document,))
+        if record["status"] not in {"failed", "cancelled"}:
+            raise HTTPException(409, "Apenas extrações canceladas ou com falha podem ser reenviadas.")
+        conn.execute("UPDATE documents SET status='queued',error=NULL WHERE id=?", (document,))
     return {"status": "queued"}
 
 
@@ -367,6 +698,19 @@ def page_preview(document: str, page: int, user: User):
         if not page_data:
             raise HTTPException(404, "Página indisponível.")
         return dict(page_data)
+
+
+@app.get("/documents/{document}/pages/{page}/highlight")
+def page_highlight(document: str, page: int, start: int, end: int, user: User):
+    with db() as conn:
+        record = document_for(conn, document, user)
+        data = conn.execute("SELECT text FROM pages WHERE document=? AND number=?", (document, page)).fetchone()
+    if not data or record["format"] != "pdf":
+        raise HTTPException(404, "Página do PDF indisponível.")
+    text = data["text"]
+    if not 0 <= start < end <= len(text) or end - start > 4000:
+        raise HTTPException(422, "Selecione um intervalo válido da página.")
+    return {"rectangles": pdf_rectangles(original(record["project"], document, "pdf"), page, text, start, end)}
 
 
 def revision_pages(conn, project, user, selection):
@@ -427,23 +771,7 @@ def style_analysis(project: str, request: StyleRequest, user: User):
     if sum(len(page["text"]) for page in pages) > 60_000:
         raise HTTPException(413, "Selecione um intervalo com até 60 mil caracteres extraídos.")
 
-    calibration = configured_calibration()
-    active = calibration if request.profile_confirmed else None
-    results = []
-    for page in pages:
-        if page["review"]:
-            results.append({"page": page["number"], "start": None, "end": None, "excerpt": "", "words": 0,
-                            "sentences": 0, "score": None, "estimate": None, "signals": [], "reason": "extracao_em_revisao"})
-            continue
-        segments = list(windows(page["text"])) or [(0, 0, "")]
-        for start, end, excerpt in segments:
-            entry = inspect_excerpt(excerpt, active)
-            if entry["reason"] == "sem_calibracao" and calibration:
-                entry["reason"] = "perfil_nao_confirmado"
-            results.append({"page": page["number"], "start": start, "end": end, "excerpt": excerpt, **entry})
-    return {"version": STYLE_VERSION, "minimum_words": MIN_WORDS, "minimum_sentences": MIN_SENTENCES,
-            "calibration": {"corpus": calibration["corpus"], **calibration["validation"]} if calibration else None,
-            "results": results}
+    return inspect_pages(pages, request.profile_confirmed)
 
 
 @app.get("/projects/{project}/audits")
@@ -457,7 +785,32 @@ def audits(project: str, user: User):
 
 def summary(run):
     return {**{key: run[key] for key in ("id", "document", "model", "prompt", "status", "next_part", "total", "error", "created")},
-            "scope": json.loads(run["scope"]), "corpus_size": len(json.loads(run["corpus"]))}
+            "scope": json.loads(run["scope"]), "corpus_size": len(json.loads(run["corpus"])), "error_code": run.get("error_code")}
+
+
+def previous_audit(conn, project, key, fingerprint):
+    if key:
+        previous = conn.execute("""SELECT r.fingerprint,r.audit,a.status FROM audit_requests r
+                                  JOIN audits a ON a.id=r.audit WHERE r.project=? AND r.key=?""", (project, key)).fetchone()
+        if previous:
+            if previous["fingerprint"] != fingerprint:
+                raise HTTPException(409, "A chave de criação já foi utilizada com outro escopo.")
+            return {"id": previous["audit"], "status": previous["status"]}
+    return None
+
+
+def save_audit(conn, project, document, scope, parts, bibliography, corpus, version, key, fingerprint):
+    run = identifier()
+    conn.execute("""INSERT INTO audits(id,project,document,scope,corpus,bibliography,model,prompt,total)
+                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                 (run, project, document, dump(scope), dump(corpus), bibliography, model(), version, len(parts)))
+    conn.executemany("INSERT INTO audit_parts(audit,part,payload) VALUES (?,?,?)",
+                     [(run, index, dump(part)) for index, part in enumerate(parts)])
+    if model() and os.environ.get("LLM_BASE_URL"):
+        conn.execute("INSERT INTO audit_inference VALUES (?,?)", (run, digest(inference_identity())))
+    if key:
+        conn.execute("INSERT INTO audit_requests VALUES (?,?,?,?)", (project, key, fingerprint, run))
+    return {"id": run, "status": "queued"}
 
 
 def scope_plan(conn, project, user, scope):
@@ -471,27 +824,150 @@ def scope_plan(conn, project, user, scope):
     if not parts:
         raise HTTPException(422, "Nenhum trecho extraível no escopo informado.")
     structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (scope.document,)).fetchone()
-    bibliography = "\n".join(filter(None, (scope.bibliography, structured[0] if structured else "", extracted))).strip()
+    bibliography = (scope.bibliography.strip() or (structured[0] if structured else "") or extracted).strip()
     return own, fields, parts, bibliography
 
 
-def corpus_for(conn, project):
+def corpus_for(conn, project, thesis):
     return [doc_json(row) for row in conn.execute(
-        "SELECT id,sha,metadata FROM documents WHERE project=? AND kind='article' AND status='ready' ORDER BY id",
-        (project,)
+        """SELECT id,sha,metadata,name FROM documents WHERE project=? AND kind='article' AND status='ready'
+           AND sha <> (SELECT sha FROM documents WHERE id=?) ORDER BY id""",
+        (project, thesis),
     )]
+
+
+def citation_choices(conn, document):
+    return dict(conn.execute("SELECT marker,article FROM citation_choices WHERE thesis=?", (document,)).fetchall())
+
+
+@app.get("/projects/{project}/documents/{document}/citations")
+def check_citations(project: str, document: str, user: User):
+    with db() as conn:
+        source = document_for(conn, document, user)
+        if source["project"] != project or source["kind"] not in {"thesis", "analysis"} or source["status"] != "ready":
+            raise HTTPException(422, "Selecione um material analisável e já extraído deste projeto.")
+        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (document,)).fetchall()
+        parts, extracted = split_thesis(pages, {})
+        record = conn.execute("SELECT text FROM bibliographies WHERE document=?", (document,)).fetchone()
+        bibliography = (record[0] if record else "") or extracted
+        return citation_preview(parts, bibliography, corpus_for(conn, project, document),
+                                choices=citation_choices(conn, document))
+
+
+@app.put("/projects/{project}/documents/{document}/citations")
+def select_citation(project: str, document: str, request: CitationChoice, user: User):
+    coverage = check_citations(project, document, user)
+    key = citation_key(request.citation)
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        article = document_for(conn, request.article, user)
+        if article["project"] != project or article["kind"] != "article" or article["status"] != "ready":
+            raise HTTPException(422, "Escolha um artigo disponível na biblioteca deste projeto.")
+        allowed = any(citation_key(row["citation"]) == key and any(item["id"] == request.article for item in row["candidates"])
+                      for row in coverage["pending"])
+        previous = citation_choices(conn, document).get(key)
+        if not allowed and previous != request.article:
+            raise HTTPException(422, "O artigo não é uma das opções identificadas para esta referência.")
+        conn.execute("""INSERT INTO citation_choices VALUES (?,?,?) ON CONFLICT(thesis,marker)
+                        DO UPDATE SET article=excluded.article""", (document, key, request.article))
+    return check_citations(project, document, user)
+
+
+@app.get("/projects/{project}/documents/{document}/citations/doi")
+def check_reference_doi(project: str, document: str, doi: str, user: User):
+    with db() as conn:
+        record = document_for(conn, document, user)
+        if record["project"] != project or record["kind"] not in {"thesis", "analysis"}:
+            raise HTTPException(404, "Documento indisponível para conferência de referências.")
+        stored = conn.execute("SELECT text FROM bibliographies WHERE document=?", (document,)).fetchone()
+        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (document,)).fetchall()
+        _, plain = split_thesis(pages, {})
+        bibliography = (stored[0] if stored else "") or plain
+    candidate = doi.strip().casefold()
+    if not DOI.fullmatch(candidate) or len(candidate) > 200:
+        raise HTTPException(422, "Informe um DOI válido.")
+    entries = [line for line in bibliography.splitlines() if any(item[0].casefold().rstrip(".,;)") == candidate for item in DOI.finditer(line))]
+    if not entries:
+        raise HTTPException(422, "Selecione um DOI presente nas referências do material.")
+    try:
+        result = lookup_crossref(candidate, {})
+    except CrossrefUnavailable as failure:
+        raise HTTPException(503, str(failure)) from None
+    remote = next((row["registered"] for row in result.get("comparison", []) if row["field"] == "title"), "")
+    return {"doi": candidate, "registered_title": remote,
+            "status": "match" if remote and any(normalized_words(remote) in normalized_words(entry) for entry in entries) else
+                      "different" if remote else result["status"]}
+
+
+def provider_report(conn, project):
+    try:
+        selected, _, mode, reasoning = settings("judgment")
+        extraction, _, _, extraction_reasoning = settings("claims")
+        key = digest(inference_identity())
+    except Paused as failure:
+        return {"status": "failed", "detail": str(failure), "configured": False}
+    checked = conn.execute("SELECT status,detail,checked_at FROM provider_checks WHERE project=? AND fingerprint=?",
+                           (project, key)).fetchone()
+    output_samples = {}
+    for row in conn.execute("""SELECT model,step,output FROM usage WHERE project=? AND status='recorded'
+                              AND model IN (?,?) AND step IS NOT NULL ORDER BY rowid DESC LIMIT 500""",
+                            (project, selected, extraction)):
+        if row["step"].startswith("provider_health"):
+            continue
+        output_samples.setdefault(row["step"], []).append(row["output"])
+    usage_profile = {key: {"sample": len(values), "p95": sorted(values)[ceil(0.95 * len(values)) - 1]}
+                     for key, values in output_samples.items()}
+    return {"configured": bool(selected and os.environ.get("LLM_API_KEY") and os.environ.get("LLM_BASE_URL")),
+            "model": selected, "extraction_model": extraction, "reasoning": reasoning or extraction_reasoning, "mode": mode,
+            "output_profile": usage_profile,
+            **(dict(checked) if checked else {"status": "untested"})}
+
+
+def ensure_provider(conn, project):
+    state = provider_report(conn, project)
+    if state["status"] == "failed":
+        raise HTTPException(409, "O teste do provedor falhou. Revise e teste a conexão em Configurações.")
+
+
+@app.get("/projects/{project}/llm")
+def get_provider(project: str, user: User):
+    with db() as conn:
+        project_for(conn, project, user)
+        return provider_report(conn, project)
+
+
+@app.post("/projects/{project}/llm/check")
+def test_provider(project: str, user: User):
+    with db() as conn:
+        project_for(conn, project, user)
+        try:
+            key = digest(inference_identity())
+        except Paused:
+            return provider_report(conn, project)
+    try:
+        check_provider(project)
+        status, detail = "ok", "O provedor devolveu a resposta esperada."
+    except Paused as failure:
+        status, detail = "failed", str(failure)
+    with db() as conn:
+        conn.execute("""INSERT INTO provider_checks(project,fingerprint,status,detail) VALUES (?,?,?,?)
+                        ON CONFLICT(project,fingerprint) DO UPDATE SET status=excluded.status,detail=excluded.detail,
+                        checked_at=CURRENT_TIMESTAMP""", (project, key, status, detail))
+        return provider_report(conn, project)
 
 
 @app.post("/projects/{project}/audits/preview")
 def preview_audit(project: str, scope: Scope, user: User):
     with db() as conn:
         own, _, parts, bibliography = scope_plan(conn, project, user, scope)
-        corpus = corpus_for(conn, project)
+        corpus = corpus_for(conn, project, scope.document)
+        choices = citation_choices(conn, scope.document)
+        estimate = estimate_run(conn, project, len(parts), mode="audit")
     return {"parts": len(parts), "pages": len({part["page"] for part in parts}),
             "review_pages": sorted({part["page"] for part in parts if part["review"]}),
             "corpus_size": len(corpus), "has_references": bool(bibliography),
-            "citation_check": citation_preview(parts, bibliography, corpus),
-            "consent": bool(own["consent"]), "model": model()}
+            "citation_check": citation_preview(parts, bibliography, corpus, choices=choices),
+            "consent": bool(own["consent"]), "model": model(), "estimate": estimate}
 
 
 @app.post("/projects/{project}/audits", status_code=202)
@@ -501,38 +977,144 @@ def queue(project: str, scope: Scope, user: User,
         conn.execute("BEGIN IMMEDIATE")
         own = project_for(conn, project, user)
         fingerprint = digest(scope.model_dump())
-        if idempotency_key:
-            previous = conn.execute("""SELECT r.fingerprint,r.audit,a.status FROM audit_requests r
-                                      JOIN audits a ON a.id=r.audit WHERE r.project=? AND r.key=?""",
-                                    (project, idempotency_key)).fetchone()
-            if previous:
-                if previous["fingerprint"] != fingerprint:
-                    raise HTTPException(409, "A chave de criação já foi utilizada com outro escopo.")
-                return {"id": previous["audit"], "status": previous["status"]}
+        if previous := previous_audit(conn, project, idempotency_key, fingerprint):
+            return previous
         if not own["consent"]:
             raise HTTPException(409, "Autorize o envio de trechos antes de iniciar a auditoria.")
+        ensure_provider(conn, project)
         _, fields, parts, bibliography = scope_plan(conn, project, user, scope)
         if not bibliography and not scope.context.strip():
             raise HTTPException(422, "Informe as referências bibliográficas ou descreva o contexto do trecho.")
-        corpus = corpus_for(conn, project)
-        run = identifier()
-        conn.execute("""INSERT INTO audits(id,project,document,scope,corpus,bibliography,model,prompt,total)
-                        VALUES (?,?,?,?,?,?,?,?,?)""",
-                     (run, project, scope.document, dump(fields), dump(corpus), bibliography,
-                      model(), PROMPT_VERSION, len(parts)))
-        conn.executemany("INSERT INTO audit_parts(audit,part,payload) VALUES (?,?,?)",
-                         [(run, index, dump(part)) for index, part in enumerate(parts)])
-        if model() and os.environ.get("LLM_BASE_URL"):
-            conn.execute("INSERT INTO audit_inference VALUES (?,?)", (run, digest(inference_identity())))
-        if idempotency_key:
-            conn.execute("INSERT INTO audit_requests VALUES (?,?,?,?)", (project, idempotency_key, fingerprint, run))
-        return {"id": run, "status": "queued"}
+        corpus = corpus_for(conn, project, scope.document)
+        fields["citation_choices"] = citation_choices(conn, scope.document)
+        fields["estimate"] = estimate_run(conn, project, len(parts), mode="audit")
+        return save_audit(conn, project, scope.document, fields, parts, bibliography, corpus, PROMPT_VERSION,
+                          idempotency_key, fingerprint)
+
+
+@app.post("/projects/{project}/analysis/preview")
+def estimate_analysis(project: str, selection: ComparisonRequest, user: User):
+    with db() as conn:
+        record = document_for(conn, selection.document, user)
+        if record["project"] != project or record["kind"] not in {"thesis", "analysis"} or record["status"] != "ready":
+            raise HTTPException(422, "Selecione um material já extraído deste projeto.")
+        section = next((item for item in saved_sections(conn, selection.document) if item["id"] == selection.section_id), None)
+        if selection.section_id and not section:
+            raise HTTPException(422, "Salve a seção para estimar a análise.")
+        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (selection.document,)).fetchall()
+        parts = sum(1 for _ in passages(only_section_pages(pages, section), 1400))
+        return estimate_run(conn, project, parts)
+
+
+@app.post("/projects/{project}/analysis", status_code=202)
+def queue_comparison(project: str, selection: ComparisonRequest, user: User,
+                     idempotency_key: Annotated[str | None, Header(min_length=1, max_length=100)] = None):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        own = project_for(conn, project, user)
+        section = None
+        if selection.section_id:
+            section_document(conn, project, selection.document, user)
+            section = next((item for item in saved_sections(conn, selection.document) if item["id"] == selection.section_id), None)
+            if not section:
+                raise HTTPException(422, "Salve a seção antes de iniciar a análise.")
+        fingerprint = digest([COMPARISON_VERSION, selection.model_dump(include={"document", "sources"})] if selection.sources
+                             else [DEEP_VERSION, selection.model_dump(), section])
+        if previous := previous_audit(conn, project, idempotency_key, fingerprint):
+            return previous
+        auto_corpus = corpus_for(conn, project, selection.document) if selection.sources is None else []
+        if (selection.sources or auto_corpus) and not own["consent"]:
+            raise HTTPException(409, "Autorize o envio de trechos antes de iniciar a análise.")
+        if selection.sources or auto_corpus:
+            ensure_provider(conn, project)
+        corpus = []
+        for doc in (selection.document, *(selection.sources or [])):
+            document = document_for(conn, doc, user)
+            if document["project"] != project or document["chat_session"] is not None or document["status"] != "ready":
+                raise HTTPException(422, "Selecione documentos deste projeto com extração concluída.")
+            doc_pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (doc,)).fetchall()
+            checked = only_section_pages(doc_pages, section if doc == selection.document else None)
+            if any(page["review"] for page in checked) or not any(page["text"].strip() for page in checked):
+                raise HTTPException(422, f"{document['name']} tem páginas que exigem revisão. Envie uma versão com texto extraível ou cole a transcrição.")
+            corpus.append({key: document[key] for key in ("id", "name", "kind", "format", "sha")} | {"pages": len(doc_pages)})
+        target, *sources = corpus
+        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (target["id"],)).fetchall()
+        selected_pages = only_section_pages(pages, section)
+        parts = list(passages(selected_pages, 1400))
+        if not parts:
+            raise HTTPException(422, "O material não contém texto extraível para comparar.")
+        scope = {"first": 1, "last": target["pages"], "chapter": "", "paragraph_first": 1, "paragraph_last": len(parts)}
+        if selection.sources is None:
+            material_kind = target["kind"] if target["kind"] in {"thesis", "article"} else "other"
+            sample = "\n".join(page["text"][:3000] for page in pages[:4])
+            scope.update(mode="deep", profile_confirmed=selection.profile_confirmed, citation_only=selection.citation_only,
+                         citation_choices=citation_choices(conn, selection.document),
+                         estimate=estimate_run(conn, project, len(parts)) if auto_corpus else {"parts": len(parts), "sample": 0, "cost_usd": 0, "seconds": None},
+                         material_kind="thesis" if section else selection.material_kind or material_kind,
+                         language=selection.language or identify_language(sample))
+            if section:
+                scope.update(section=section, first=selected_pages[0]["number"], last=selected_pages[-1]["number"])
+            _, extracted = split_thesis(pages, scope)
+            structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (target["id"],)).fetchone()
+            bibliography = (structured["text"] if structured else "") or extracted
+            return save_audit(conn, project, target["id"], scope, parts, bibliography, auto_corpus, DEEP_VERSION, idempotency_key, fingerprint)
+        batches = sum(1 for _ in source_batches(conn, sources))
+        if not batches:
+            raise HTTPException(422, "As fontes não contêm texto extraível para comparar.")
+        scope.update(mode="analysis", source_pages=sum(source["pages"] for source in sources), source_batches=batches)
+        return save_audit(conn, project, target["id"], scope, parts, "", sources, COMPARISON_VERSION, idempotency_key, fingerprint)
 
 
 @app.get("/audits/{audit}")
 def audit_status(audit: str, user: User):
     with db() as conn:
         return summary(audit_for(conn, audit, user))
+
+
+@app.post("/audits/{audit}/retry-locations", status_code=202)
+def retry_audit_locations(audit: str, user: User, part: int | None = None):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = audit_for(conn, audit, user)
+        project = previous["project"]
+        fingerprint = digest(["retry-locations", audit] if part is None else ["retry-locations", audit, part])
+        key = f"retry-locations:{audit}" if part is None else f"retry-locations:{audit}:{part}"
+        if existing := previous_audit(conn, project, key, fingerprint):
+            return existing
+        scope = json.loads(previous["scope"])
+        if previous["status"] != "completed" or scope.get("mode") != "deep":
+            raise HTTPException(409, "Selecione uma análise profunda concluída.")
+        if not project_for(conn, project, user)["consent"]:
+            raise HTTPException(409, "Autorize o envio de trechos para reprocessar a análise.")
+        ensure_provider(conn, project)
+        if previous["model"] != model() or previous["prompt"] != DEEP_VERSION:
+            raise HTTPException(409, "O modelo da análise mudou. Inicie uma nova análise para usar o modelo atual.")
+        affected = [row["part"] for row in conn.execute("""
+            SELECT DISTINCT part FROM results WHERE audit=? AND review IS NULL
+            AND (? IS NULL OR part=?) AND (json_extract(payload,'$.extraction_status')='localizacao_nao_confirmada'
+                OR json_extract(payload,'$.extraction_issue') IS NOT NULL) ORDER BY part
+        """, (audit, part, part))]
+        if not affected:
+            raise HTTPException(409, "Esta análise não tem trechos pendentes de localização.")
+        parts = [json.loads(row["payload"]) for row in conn.execute(
+            "SELECT payload FROM audit_parts WHERE audit=? ORDER BY part", (audit,),
+        )]
+        for index in affected:
+            parts[index]["retry_extraction"] = True
+        scope["estimate"] = estimate_run(conn, project, len(affected))
+        created = save_audit(conn, project, previous["document"], scope, parts, previous["bibliography"],
+                             json.loads(previous["corpus"]), DEEP_VERSION, key, fingerprint)
+        new = created["id"]
+        conn.execute("""INSERT INTO results(audit,claim_id,part,payload,review)
+                        SELECT ?,claim_id,part,payload,review FROM results WHERE audit=?
+                        AND part NOT IN (SELECT value FROM json_each(?))""", (new, audit, dump(affected)))
+        conn.execute("""UPDATE audit_parts AS p SET drafts=(
+                           SELECT json_group_array(json(r.payload)) FROM results r WHERE r.audit=p.audit AND r.part=p.part)
+                        WHERE audit=? AND part NOT IN (SELECT value FROM json_each(?))""", (new, dump(affected)))
+        conn.execute("""INSERT INTO audit_feedback SELECT ?,f.claim_id,f.payload FROM audit_feedback f
+                        JOIN results r ON r.audit=? AND r.claim_id=f.claim_id WHERE f.audit=?""", (new, new, audit))
+        conn.execute("UPDATE audits SET next_part=? WHERE id=?", (affected[0], new))
+        return created
 
 
 @app.post("/audits/{audit}/{action}", status_code=202)
@@ -552,9 +1134,30 @@ def control(audit: str, user: User, action: Literal["cancel", "resume"]):
 
 def report(conn, run):
     results = []
-    for row in conn.execute("SELECT payload,review FROM results WHERE audit=? ORDER BY part,claim_id", (run["id"],)):
+    technical = {}
+    sections = saved_sections(conn, run["document"])
+    scope = json.loads(run["scope"])
+    for row in conn.execute("""SELECT r.part,r.payload,r.review,f.payload AS feedback FROM results r
+                            LEFT JOIN audit_feedback f ON f.audit=r.audit AND f.claim_id=r.claim_id
+                            WHERE r.audit=? ORDER BY r.part,r.claim_id""", (run["id"],)):
         result = json.loads(row["payload"])
+        result["part"] = row["part"]
+        page = result.get("location", {}).get("page", 0)
+        result["chapter"] = scope.get("chapter") or next((section["title"] for section in sections
+            if any(first["first"] <= page <= first["last"] for first in section["ranges"])), "Sem seção definida")
+        issue = result.get("extraction_issue")
+        if issue or result.get("extraction_status") == "localizacao_nao_confirmada":
+            issue = issue or "span_invalido"
+            technical.setdefault(row["part"], set()).add(issue)
+            result["extraction_detail"] = EXTRACTION_MESSAGES.get(issue)
         result["review"] = json.loads(row["review"]) if row["review"] else None
+        result["feedback"] = json.loads(row["feedback"]) if row["feedback"] else None
+        result["extraction_confidence"] = extraction_confidence(result)
+        if "confidence" not in result:
+            result["confidence"] = estimate_confidence(
+                result["verdict"], result["evidence"], cited=bool(result.get("citation")),
+                pending=bool(result.get("missing_information") or result.get("numbers_to_review")),
+            )
         results.append(result)
     progress = conn.execute("""SELECT count(*) pages_in_scope,
                                 count(CASE WHEN pending=0 THEN 1 END) pages_processed
@@ -575,11 +1178,38 @@ def report(conn, run):
                               count(CASE WHEN status IN ('pending','unknown') THEN 1 END) unconfirmed_calls
                               FROM usage WHERE project=? AND run=?""",
                               (run["project"], run["id"])).fetchone())
-    return {**summary(run), "metrics": metrics(results), "pending_review": sum(
+    literal = conn.execute("""SELECT json_extract(payload,'$.literal_overlap') FROM audit_parts WHERE audit=?
+                              AND json_type(payload,'$.literal_overlap') IS NOT NULL ORDER BY part""", (run["id"],)).fetchall()
+    details = summary(run)
+    if details["scope"].get("mode") == "analysis":
+        details["sources"] = json.loads(run["corpus"])
+        if run["status"] == "completed":
+            details["comparison"] = comparison_summary(results)
+    if details["scope"].get("mode") == "deep":
+        articles = {item["id"]: item["metadata"] for item in json.loads(run["corpus"])}
+        evidenced = {evidence["document"]: evidence for item in results for evidence in item["evidence"]}
+        details["articles"] = [{**source, "title": articles[document].get("title"), "doi": articles[document].get("doi")}
+                               for document, source in evidenced.items() if document in articles]
+        if run["status"] == "completed":
+            details["comparison"] = comparison_summary(results)
+            pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],))
+            scope = details["scope"]
+            details["style"] = inspect_pages(only_section_pages(pages, scope.get("section")),
+                                             scope.get("profile_confirmed", False) and scope.get("language") == "pt")
+    fallback_percent = round(100 * len(technical) / run["total"], 1) if run["total"] else 0
+    payload = {**details, "metrics": metrics(results), "pending_review": sum(
         r["needs_review"] and not r["review"] for r in results
     ), "pages_processed": pages_processed, "pages_in_scope": pages_in_scope,
-        "results": results, "usage": usage,
+        "results": results, "usage": usage, "technical_health": {
+            "affected_parts": len(technical), "percentage": fallback_percent, "alert": fallback_percent > 5,
+            "issues": {key: sum(key in issue for issue in technical.values()) for key in EXTRACTION_MESSAGES
+                       if any(key in issue for issue in technical.values())}}, "literal_check": {
+            "checked_parts": len(literal), "matches": [json.loads(row[0]) for row in literal if row[0]]},
         "reviewed_metrics": metrics([{"verdict": r["review"]["verdict"]} for r in results if r["review"]])}
+    if run["status"] == "completed" and scope.get("mode") != "analysis":
+        pilot = conn.execute("SELECT payload FROM audit_pilot WHERE audit=?", (run["id"],)).fetchone()
+        payload["pilot"] = evaluate_pilot(payload, json.loads(pilot[0]) if pilot else None)
+    return payload
 
 
 @app.get("/audits/{audit}/results")
@@ -587,6 +1217,28 @@ def results(audit: str, user: User):
     with db() as conn:
         conn.execute("BEGIN")
         return report(conn, audit_for(conn, audit, user))
+
+
+@app.put("/audits/{audit}/results/{claim}/feedback")
+def save_verdict_feedback(audit: str, claim: str, request: VerdictFeedback, user: User):
+    with db() as conn:
+        run = audit_for(conn, audit, user)
+        if run["status"] != "completed" or not conn.execute("SELECT 1 FROM results WHERE audit=? AND claim_id=?", (audit, claim)).fetchone():
+            raise HTTPException(409, "A avaliação estará disponível em uma auditoria concluída.")
+        conn.execute("""INSERT INTO audit_feedback VALUES (?,?,?) ON CONFLICT(audit,claim_id)
+                        DO UPDATE SET payload=excluded.payload""", (audit, claim, dump(request.model_dump())))
+    return request.model_dump()
+
+
+@app.put("/audits/{audit}/pilot")
+def record_pilot(audit: str, request: PilotRecord, user: User):
+    with db() as conn:
+        run = audit_for(conn, audit, user)
+        if run["status"] != "completed":
+            raise HTTPException(409, "Conclua a análise antes de registrar o piloto.")
+        conn.execute("""INSERT INTO audit_pilot VALUES (?,?) ON CONFLICT(audit) DO UPDATE SET payload=excluded.payload""",
+                     (audit, dump(request.model_dump())))
+        return report(conn, run)["pilot"]
 
 
 @app.put("/audits/{audit}/results/{claim}/review")
@@ -612,95 +1264,187 @@ def review(audit: str, claim: str, request: Review, user: User):
         if request.verdict != "indeterminada" and not (verified or json.loads(record[0])["evidence"]):
             raise HTTPException(422, "Uma classificação conclusiva exige evidência registrada.")
         reviewed = {"verdict": request.verdict, "note": request.note, "evidence": verified,
-                    "reviewer": user, "reviewed_at": datetime.now(UTC).isoformat()}
+                    "reviewer": user, "reviewed_at": datetime.now(UTC).isoformat(), "false_positive": request.false_positive}
         conn.execute("UPDATE results SET review=? WHERE audit=? AND claim_id=?", (dump(reviewed), audit, claim))
     return reviewed
 
 
 @app.get("/audits/{audit}/export/{format}")
-def export(audit: str, format: Literal["csv", "json"], user: User):
+def export(audit: str, format: Literal["csv", "json", "pdf", "docx"], user: User, chapter: str | None = None):
     with db() as conn:
         conn.execute("BEGIN")
         data = report(conn, audit_for(conn, audit, user))
+    if chapter is not None:
+        rows = [row for row in data["results"] if row["chapter"] == chapter]
+        if not rows:
+            raise HTTPException(404, "Capítulo sem achados para exportar.")
+        data["results"] = rows
+        data["metrics"] = metrics(rows)
+        data["pages_processed"] = data["pages_in_scope"] = len({row["location"]["page"] for row in rows})
     headers = {"Content-Disposition": f'attachment; filename="thesys-{audit}.{format}"'}
     if format == "json":
         return JSONResponse(data, headers=headers)
+    if format in {"pdf", "docx"}:
+        body, media_type = render_report(data, format)
+        return Response(body, media_type=media_type, headers=headers)
     out = io.StringIO()
     writer = csv.writer(out)
     fields = ("claim", "citation", "verdict", "rationale", "location", "evidence", "recommendation", "review")
-    writer.writerow(fields)
+    writer.writerow((*fields, "confidence_score", "confidence_level", "confidence_factors", "scope_match", "target_excerpt"))
     for row in data["results"]:
         values = [value if isinstance(value := row[key], str) else dump(value) for key in fields]
+        confidence = row["confidence"]
+        values.extend([str(confidence["score"]) if confidence["score"] is not None else "",
+                       confidence["level"], " | ".join(confidence["factors"]),
+                       row.get("scope_match") or "", row.get("quote") or ""])
         writer.writerow(["'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value for value in values])
     return Response(out.getvalue(), media_type="text/csv", headers=headers)
 
 
 @app.get("/projects/{project}/chat")
-def history(project: str, user: User):
+def history(project: str, user: User, response: Response):
+    with db() as conn:
+        conn.execute("BEGIN")
+        project_for(conn, project, user)
+        session = active_chat(conn, project)
+        response.headers[CHAT_SESSION_HEADER] = session
+        rows = conn.execute("SELECT question,response FROM chat WHERE session=? ORDER BY id DESC LIMIT 100", (session,))
+        return list(reversed(chat_turns(rows)))
+
+
+def active_chat(conn, project, expected=None):
+    session = conn.execute("SELECT id FROM chat_sessions WHERE project=? AND archived_at IS NULL", (project,)).fetchone()
+    if session is None or (expected is not None and expected != session["id"]):
+        raise HTTPException(409, "A conversa atual mudou. Atualize o chat e tente novamente.")
+    return session["id"]
+
+
+def chat_turns(rows):
+    return [{"question": row["question"], "response": json.loads(row["response"])} for row in rows]
+
+
+ARCHIVE_COLUMNS = """s.id,strftime('%Y-%m-%dT%H:%M:%SZ',s.archived_at) AS archived_at,
+                     strftime('%Y-%m-%dT%H:%M:%SZ',s.archived_at,'+30 days') AS expires_at,
+                     (SELECT substr(question,1,100) FROM chat WHERE session=s.id ORDER BY id LIMIT 1) AS title"""
+
+
+@app.get("/projects/{project}/chat/archive")
+def chat_archive(project: str, user: User):
     with db() as conn:
         project_for(conn, project, user)
-        rows = conn.execute("SELECT * FROM chat WHERE project=? ORDER BY id DESC LIMIT 100", (project,)).fetchall()
-        return [{"question": row["question"], "response": json.loads(row["response"])} for row in reversed(rows)]
+        return [dict(row) for row in conn.execute(f"""SELECT {ARCHIVE_COLUMNS} FROM chat_sessions s
+                    WHERE s.project=? AND s.archived_at > datetime('now', ?) ORDER BY s.archived_at DESC,s.rowid DESC""",
+                                                   (project, CHAT_RETENTION))]
+
+
+@app.get("/projects/{project}/chat/archive/{session}")
+def archived_chat(project: str, session: str, user: User):
+    with db() as conn:
+        conn.execute("BEGIN")
+        project_for(conn, project, user)
+        archived = conn.execute(f"""SELECT {ARCHIVE_COLUMNS} FROM chat_sessions s
+                      WHERE s.project=? AND s.id=? AND s.archived_at > datetime('now', ?)""",
+                                (project, session, CHAT_RETENTION)).fetchone()
+        if archived is None:
+            raise HTTPException(404, "Conversa arquivada indisponível ou expirada.")
+        messages = chat_turns(conn.execute("SELECT question,response FROM chat WHERE session=? ORDER BY id", (session,)))
+        return {**dict(archived), "messages": messages, "sources": chat_sources(conn, session)}
+
+
+@app.post("/projects/{project}/chat/archive", status_code=201)
+def archive_chat(project: str, user: User, expected: ChatSessionHeader = None):
+    check_project(project, user)
+    with pdf_upload_lock(project), db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project_for(conn, project, user)
+        session = active_chat(conn, project, expected)
+        if not conn.execute("SELECT 1 FROM chat WHERE session=? UNION ALL SELECT 1 FROM documents WHERE chat_session=? LIMIT 1",
+                            (session, session)).fetchone():
+            raise HTTPException(409, "A conversa atual ainda está vazia.")
+        conn.execute("UPDATE chat_sessions SET archived_at=CURRENT_TIMESTAMP WHERE id=?", (session,))
+        return {"session": create_chat_session(conn, project)}
+
+
+def chat_sources(conn, session):
+    return [doc_json(row) for row in conn.execute("""SELECT * FROM documents WHERE chat_session=?
+                    AND chat_consumed=0 ORDER BY rowid DESC""", (session,))]
+
+
+def project_chat(project, user, expected):
+    with db() as conn:
+        project_for(conn, project, user)
+        return active_chat(conn, project, expected)
+
+
+@app.get("/projects/{project}/chat/sources")
+def current_chat_sources(project: str, user: User, expected: ChatSessionHeader = None):
+    with db() as conn:
+        conn.execute("BEGIN")
+        project_for(conn, project, user)
+        return chat_sources(conn, active_chat(conn, project, expected))
+
+
+@app.post("/projects/{project}/chat/sources/files", status_code=202)
+async def attach_chat_files(project: str, user: User, request: Request, expected: ChatSessionHeader = None):
+    session = await run_in_threadpool(project_chat, project, user, expected)
+    return await receive_documents(project, user, request, session)
+
+
+@app.post("/projects/{project}/chat/sources/text", status_code=202)
+def attach_chat_text(project: str, user: User, request: ChatSourceText, expected: ChatSessionHeader = None):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project_for(conn, project, user)
+        session = active_chat(conn, project, expected)
+        return save(conn, project, "chat", "txt", request.name, request.text.encode(), session=session)
 
 
 @app.post("/projects/{project}/chat")
-def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, Header()] = ""):
+def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, Header()] = "",
+         expected: ChatSessionHeader = None, prefer: Annotated[str, Header()] = "",
+         idempotency_key: Annotated[str | None, Header(min_length=1, max_length=100)] = None):
+    asynchronous = prefer.strip().lower() == "respond-async"
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         owned = project_for(conn, project, user)
+        session = active_chat(conn, project, expected)
+        if asynchronous and idempotency_key:
+            previous = conn.execute("SELECT id,payload FROM chat_jobs WHERE session=? AND request_key=?",
+                                    (session, idempotency_key)).fetchone()
+            if previous:
+                saved = json.loads(previous["payload"])
+                if (saved["question"], saved["language"], saved.get("mode", "question"), saved.get("action")) != (
+                    request.question, request.language, request.mode, request.action
+                ):
+                    raise HTTPException(409, "Esta solicitação já foi usada com outra pergunta.")
+                return JSONResponse({"job": previous["id"]}, status_code=202)
+        if request.mode == "analysis":
+            raise HTTPException(422, "Use o modo Análise para comparar material e fontes fora do chat.")
+        if conn.execute("""SELECT 1 FROM documents WHERE chat_session=? AND chat_consumed=0
+                          AND status IN ('queued','running') LIMIT 1""",
+                        (session,)).fetchone():
+            raise HTTPException(409, "Aguarde a indexação das fontes desta conversa antes de enviar a pergunta.")
         docs = [row[0] for row in conn.execute(
-            "SELECT id FROM documents WHERE project=? AND kind='article' AND status='ready'", (project,)
+            """SELECT id FROM documents WHERE project=? AND status='ready'
+               AND (kind='article' OR (chat_session=? AND chat_consumed=0))""", (project, session)
         )]
+        # Keep the saved source IDs readable for this answer and its history only.
+        conn.execute("""UPDATE documents SET chat_consumed=1 WHERE chat_session=? AND format='txt'
+                        AND status='ready' AND chat_consumed=0""", (session,))
+        if asynchronous:
+            job = identifier()
+            payload = {"question": request.question, "language": request.language, "documents": docs,
+                       "mode": request.mode, "action": request.action}
+            conn.execute("INSERT INTO chat_jobs(id,project,session,request_key,payload) VALUES (?,?,?,?,?)",
+                         (job, project, session, idempotency_key or job, dump(payload)))
+            return JSONResponse({"job": job}, status_code=202)
 
     def answer():
-        response = {"text": "Evidência insuficiente. Informe a referência ou importe o artigo.", "evidence": []}
-        local_evidence = []
-        try:
-            rows = [row for row in retrieve(project, request.question, docs, limit=5, allow_lexical_fallback=True)
-                    if not row["review"] and len(row["text"]) >= 15]
-            local_evidence = literal_evidence([
-                Quote(chunk_id=row["id"], quote=row["text"][:350]) for row in rows
-            ], rows) or []
-            if rows and owned["consent"] and model():
-                aliases = {str(i): {**row, "text": row["text"][:1900]} for i, row in enumerate(rows, 1)}
-                sent = [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]
-                schema = object_schema(text=STRING, evidence=array(object_schema(
-                    chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING
-                )))
-                payload = {"question": request.question, "language": request.language, "excerpts": sent}
-                key, cached = cached_response(project, "chat", PROMPT_VERSION, [payload, aliases])
-                chat_id = identifier()
-                for _ in range(2):
-                    raw = cached if cached is not None else call(
-                               project, chat_id, "chat", "Responda no idioma solicitado, apenas com evidência "
-                               "recuperada e citações literais. Sem suporte, declare evidência insuficiente. "
-                               "Não calcule indicadores globais.", payload, schema)
-                    if not isinstance(raw, dict) or not isinstance(raw.get("text"), str) or not raw["text"].strip():
-                        continue
-                    try:
-                        quotes = [Quote.model_validate(item) for item in raw.get("evidence", [])]
-                    except (ValueError, TypeError):
-                        continue
-                    evidence = literal_evidence([
-                        Quote(chunk_id=aliases.get(quote.chunk_id, {}).get("id", ""), quote=quote.quote) for quote in quotes
-                    ], list(aliases.values()))
-                    if evidence:
-                        response = {"text": raw["text"], "evidence": evidence}
-                        if cached is None:
-                            save_response(project, key, raw)
-                        break
-            elif rows:
-                response = {"text": "Encontrei trechos para conferência. A avaliação com IA requer consentimento e modelo configurado.",
-                            "evidence": local_evidence}
-        except Paused as reason:
-            response = {"text": str(reason), "evidence": local_evidence}
-        except Exception:
-            response["text"] = "A recuperação está indisponível. Tente novamente após verificar os serviços."
+        result = answer_chat(project, session, request.question, request.language, docs, bool(owned["consent"]),
+                             identifier(), mode=request.mode, action=request.action)
         with db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("SELECT 1 FROM projects WHERE id=? AND owner=?", (project, user)).fetchone():
-                conn.execute("INSERT INTO chat(project,question,response) VALUES (?,?,?)",
-                             (project, request.question, dump(response)))
-        return response
+            record_chat(conn, project, session, request.question, result)
+        return result
 
     if accept.strip().lower() == "application/json":
         return answer()
@@ -711,3 +1455,17 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/projects/{project}/chat/jobs/{job}")
+def chat_job(project: str, job: str, user: User):
+    with db() as conn:
+        project_for(conn, project, user)
+        row = conn.execute("""SELECT j.status,j.error,c.response FROM chat_jobs j JOIN chat_sessions s ON s.id=j.session
+                            LEFT JOIN chat c ON c.id=j.turn WHERE j.id=? AND j.project=?
+                            AND (s.archived_at IS NULL OR s.archived_at > datetime('now', ?))""",
+                           (job, project, CHAT_RETENTION)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Pergunta indisponível ou expirada.")
+        return {"status": row["status"], "error": row["error"],
+                "response": json.loads(row["response"]) if row["response"] is not None else None}

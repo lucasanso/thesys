@@ -1,13 +1,16 @@
 import logging
 import os
 import re
+import unicodedata
 from hashlib import sha256
-from functools import lru_cache
+from functools import lru_cache, wraps
+from contextvars import ContextVar
 
 from .db import db, dump
 from .llm import Paused
 
 LOG = logging.getLogger(__name__)
+QUERY_VECTORS = ContextVar("audit_query_vectors", default=None)
 
 REFERENCES = re.compile(r"(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references|referências(?: bibliográficas)?|bibliografia)\s*$")
 HEADINGS = re.compile(
@@ -16,12 +19,65 @@ HEADINGS = re.compile(
     r"limitações|limitations|conclusão|conclusions?)\s*$"
 )
 TERMS = re.compile(r"\w{3,}", re.UNICODE)
+COMMON_TERMS = set("""
+    aos com como das dos ela ele eles elas essa esse esta este isso mais nas nos numa onde para pela pelo
+    por que qual quais quando quanto sao seus suas sobre tambem tem todas todos uma voce
+    about and are been being both did does for from had has have how its may more of only ours
+    should than that the their them there these they this those was were what when where which while will with would your
+""".split())
 EMBEDDING = os.environ.get("EMBEDDING_MODEL", "BAAI/bge-m3")
 COLLECTION = "thesys_chunks_v1_" + sha256(EMBEDDING.encode()).hexdigest()[:10]
 
 
 def tokenize(text):
     return list(dict.fromkeys(TERMS.findall(text.casefold())))
+
+
+def search_terms(text):
+    normalized = "".join(char for char in unicodedata.normalize("NFKD", text.casefold())
+                         if not unicodedata.combining(char))
+    terms = tokenize(normalized)
+    return [term for term in terms if term not in COMMON_TERMS] or terms
+
+
+def passage_windows(row, size):
+    text = row["text"]
+    if len(text) <= size:
+        yield row
+        return
+    start = 0
+    while start < len(text):
+        end = min(start + size, len(text))
+        if end < len(text):
+            boundary = max(text.rfind("\n", end - size // 6, end), text.rfind(" ", end - size // 6, end))
+            if boundary > start:
+                end = boundary + 1
+        fragment = text[start:end]
+        left = start + len(fragment) - len(fragment.lstrip())
+        right = start + len(fragment.rstrip())
+        if left < right:
+            yield {**row, "text": text[left:right], "start": row["start"] + left, "end": row["start"] + right}
+        if end == len(text):
+            break
+        overlap_start = end - size // 5
+        boundary = text.find(" ", overlap_start, end)
+        start = boundary + 1 if boundary >= 0 else overlap_start
+
+
+def focused_passages(rows, terms, size, rerank):
+    query_terms = set(terms)
+    candidates = []
+    for row in rows:
+        windows = list(passage_windows(row, size))
+        ranked = sorted(windows, key=lambda item: len(query_terms.intersection(search_terms(item["text"]))), reverse=True)
+        if not ranked:
+            continue
+        candidates.append(ranked[0])
+        if rerank and len(ranked) > 1:
+            # With no shared terms, give the multilingual reranker another part of the passage.
+            overlap = query_terms.intersection(search_terms(ranked[0]["text"]))
+            candidates.append(ranked[1] if overlap else ranked[-1])
+    return candidates
 
 
 def chunks(pages):
@@ -77,7 +133,7 @@ def embedding():
     return TextEmbedding(EMBEDDING, threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
 
 
-def index_vectors(project, document, rows):
+def index_vectors(project, document, rows, *, checkpoint=None):
     if not os.environ.get("QDRANT_URL") or not rows:
         return
     from qdrant_client import models
@@ -88,15 +144,20 @@ def index_vectors(project, document, rows):
             size=encoder.get_embedding_size(EMBEDDING), distance=models.Distance.COSINE
         ))
     for start in range(0, len(rows), 16):
+        if checkpoint:
+            checkpoint()
         batch = rows[start:start + 16]
         texts = [row[-1] for row in batch]
         if EMBEDDING == "intfloat/multilingual-e5-small":
             texts = ["passage: " + text for text in texts]
         vectors = encoder.embed(texts, batch_size=2)
-        client.upsert(COLLECTION, [
+        points = [
             models.PointStruct(id=row[0], vector=vector.tolist(), payload={"project": project, "document": document})
             for row, vector in zip(batch, vectors)
-        ], wait=True)
+        ]
+        if checkpoint:
+            checkpoint()
+        client.upsert(COLLECTION, points, wait=True)
 
 
 def clear_vectors(project, document=None):
@@ -115,6 +176,29 @@ def clear_vectors(project, document=None):
         ])), wait=True)
 
 
+def query_embedding_scope(func):
+    @wraps(func)
+    def scoped(*args, **kwargs):
+        token = QUERY_VECTORS.set({})
+        try:
+            return func(*args, **kwargs)
+        finally:
+            QUERY_VECTORS.reset(token)
+    return scoped
+
+
+def query_vector(query):
+    cache = QUERY_VECTORS.get()
+    if cache is not None and query in cache:
+        return cache[query]
+    encoder = embedding()
+    vectors = encoder.embed("query: " + query) if EMBEDDING == "intfloat/multilingual-e5-small" else encoder.query_embed(query)
+    vector = next(iter(vectors)).tolist()
+    if cache is not None:
+        cache[query] = vector
+    return vector
+
+
 def semantic_ids(project, query, documents, limit):
     if not os.environ.get("QDRANT_URL"):
         return []
@@ -122,10 +206,7 @@ def semantic_ids(project, query, documents, limit):
     client = vector_client()
     if not client.collection_exists(COLLECTION):
         raise RuntimeError("Índice vetorial indisponível.")
-    encoder = embedding()
-    vectors = encoder.embed("query: " + query) if EMBEDDING == "intfloat/multilingual-e5-small" else encoder.query_embed(query)
-    vector = next(iter(vectors)).tolist()
-    hits = client.query_points(COLLECTION, query=vector, limit=limit, query_filter=models.Filter(must=[
+    hits = client.query_points(COLLECTION, query=query_vector(query), limit=limit, query_filter=models.Filter(must=[
         models.FieldCondition(key="project", match=models.MatchValue(value=project)),
         models.FieldCondition(key="document", match=models.MatchAny(any=documents))
     ])).points
@@ -138,8 +219,8 @@ def reranker():
     return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
 
 
-def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False):
-    terms = tokenize(query)[:40]
+def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False, passage_size=None):
+    terms = search_terms(query)[:40]
     if not terms or not documents:
         return []
     expression = " OR ".join(f'"{term}"' for term in terms)
@@ -153,28 +234,41 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
     with db() as conn:
         lexical = conn.execute("""
             SELECT lexical.id FROM lexical JOIN chunks c ON c.id=lexical.id
-            WHERE lexical MATCH ? AND lexical.project=? AND c.document IN (SELECT value FROM json_each(?))
+            JOIN pages p ON p.document=c.document AND p.number=c.page
+            WHERE lexical MATCH ? AND lexical.project=? AND (?=0 OR p.review=0)
+              AND c.document IN (SELECT value FROM json_each(?))
             ORDER BY bm25(lexical) LIMIT ?
-        """, (expression, project, dump(documents), candidate_limit)).fetchall()
+        """, (expression, project, int(passage_size is not None), dump(documents), candidate_limit)).fetchall()
         ranked = {}
         for ids in ([row[0] for row in lexical], semantic):
             for index, item in enumerate(ids):
                 ranked[item] = ranked.get(item, 0) + 1 / (60 + index)
         ids = sorted(ranked, key=ranked.get, reverse=True)[:candidate_limit]
         rows = conn.execute("""
-            SELECT c.*, d.name, p.printed, p.review FROM chunks c JOIN documents d ON d.id=c.document
+            SELECT c.*, d.name, d.format, p.printed, p.review FROM chunks c JOIN documents d ON d.id=c.document
             JOIN pages p ON p.document=c.document AND p.number=c.page
-            WHERE d.project=? AND d.status='ready' AND c.id IN (SELECT value FROM json_each(?))
+            WHERE d.project=? AND d.status='ready' AND (?=0 OR p.review=0) AND c.id IN (SELECT value FROM json_each(?))
                   AND d.id IN (SELECT value FROM json_each(?))
-        """, (project, dump(ids), dump(documents))).fetchall()
+        """, (project, int(passage_size is not None), dump(ids), dump(documents))).fetchall()
     by_id = {row["id"]: dict(row) for row in rows}
     ordered = [by_id[item] for item in ids if item in by_id]
-    if ordered and os.environ.get("RERANKER_MODEL"):
+    use_reranker = bool(os.environ.get("RERANKER_MODEL"))
+    if passage_size is not None:
+        ordered = focused_passages(ordered, terms, passage_size, use_reranker)
+    if ordered and use_reranker:
         try:
             scores = reranker().rerank(query, [row["text"] for row in ordered], batch_size=4)
-            ordered = [row for _, row in sorted(zip(scores, ordered), key=lambda pair: pair[0], reverse=True)]
+            ordered = [{**row, "rerank_score": round(float(score), 4)}
+                       for score, row in sorted(zip(scores, ordered), key=lambda pair: pair[0], reverse=True)]
         except Exception as error:
             LOG.warning("Reranking failed project=%s type=%s", project, type(error).__name__)
             if not allow_lexical_fallback:
                 raise Paused("O reranqueamento local está indisponível. O progresso foi preservado.") from None
-    return ordered[:limit]
+    if passage_size is None:
+        return ordered[:limit]
+    selected = {}
+    for row in ordered:
+        selected.setdefault(row["id"], row)
+        if len(selected) == limit:
+            break
+    return list(selected.values())

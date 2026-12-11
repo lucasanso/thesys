@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { GlobalWorkerOptions, Util, getDocument, type PDFDocumentProxy } from 'pdfjs-dist'
 import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { credentials, type Source } from './client'
+import { credentials, json, type Source } from './client'
 
 GlobalWorkerOptions.workerSrc = worker
 
@@ -13,7 +13,7 @@ export default function PdfViewer({source, token, close}: {source: Source; token
   const [pdf, setPdf] = useState<PDFDocumentProxy>()
   const [error, setError] = useState('')
   const [ready, setReady] = useState(false)
-  const [highlight, setHighlight] = useState<{left: string; top: string; width: string; height: string}>()
+  const [highlights, setHighlights] = useState<{left: string; top: string; width: string; height: string}[]>([])
 
   useEffect(() => { dialog.current?.showModal() }, [])
   useEffect(() => {
@@ -33,7 +33,7 @@ export default function PdfViewer({source, token, close}: {source: Source; token
     let active = true
     let cancel = () => {}
     setReady(false)
-    setHighlight(undefined)
+    setHighlights([])
     setError('')
     pdf.getPage(page).then((original) => {
       if (!active) return
@@ -46,6 +46,24 @@ export default function PdfViewer({source, token, close}: {source: Source; token
         if (!active) return
         setReady(true)
         if (page !== source.page || !source.quote) return
+        if (source.start !== undefined && source.end !== undefined) {
+          const path = '/documents/' + source.document + '/pages/' + page + '/highlight?start=' + source.start + '&end=' + source.end
+          const result = await json<{rectangles: number[][]}>(path, token).catch(() => undefined)
+          if (!active) return
+          if (result?.rectangles.length) {
+            setHighlights(result.rectangles.map(([left, top, right, bottom]) => {
+              const start = [original.view[0] + left, original.view[3] - top]
+              const end = [original.view[0] + right, original.view[3] - bottom]
+              Util.applyTransform(start, viewport.transform)
+              Util.applyTransform(end, viewport.transform)
+              const [x1, y1] = start
+              const [x2, y2] = end
+              return {left: (100 * Math.min(x1, x2) / viewport.width) + '%', top: (100 * Math.min(y1, y2) / viewport.height) + '%',
+                width: (100 * Math.abs(x2 - x1) / viewport.width) + '%', height: (100 * Math.abs(y2 - y1) / viewport.height) + '%'}
+            }))
+            return
+          }
+        }
         const text = await original.getTextContent().catch(() => undefined)
         if (!active || !text) return
         const normalize = (value: string) => value.trim().replace(/\s+/g, ' ')
@@ -55,12 +73,12 @@ export default function PdfViewer({source, token, close}: {source: Source; token
         const [a, b, c, d, x, y] = Util.transform(viewport.transform, line.transform)
         if (Math.abs(b) > 0.1 || Math.abs(c) > 0.1 || a <= 0) return
         const height = Math.abs(d)
-        setHighlight({left: (100 * x / viewport.width) + '%', top: (100 * (y - height) / viewport.height) + '%',
-          width: (100 * line.width * viewport.scale / viewport.width) + '%', height: (115 * height / viewport.height) + '%'})
+        setHighlights([{left: (100 * x / viewport.width) + '%', top: (100 * (y - height) / viewport.height) + '%',
+          width: (100 * line.width * viewport.scale / viewport.width) + '%', height: (115 * height / viewport.height) + '%'}])
       })
     }).catch(() => { if (active) setError('Não foi possível renderizar a página.') })
     return () => { active = false; cancel() }
-  }, [pdf, page, source.page, source.quote])
+  }, [pdf, page, source.page, source.quote, source.document, source.start, source.end, token])
 
   return <dialog ref={dialog} onCancel={close} aria-label="Visualizador de evidência">
     <div className="dialog-header">
@@ -76,7 +94,7 @@ export default function PdfViewer({source, token, close}: {source: Source; token
     <div className="pdf-surface">{error ? <p role="alert">{error}</p> : !ready && <p role="status">Carregando página…</p>}
       <div className="pdf-page" hidden={!ready}>
         <canvas ref={canvas} aria-label={'Página ' + page + ' do PDF'}/>
-        {highlight && <span className="pdf-highlight" aria-hidden="true" style={highlight}/>}
+        {highlights.map((highlight, index) => <span key={index} className="pdf-highlight" aria-hidden="true" style={highlight}/>)}
       </div>
     </div>
   </dialog>

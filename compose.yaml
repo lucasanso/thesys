@@ -23,6 +23,11 @@ services:
       api:
         condition: service_healthy
     mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "wget", "-Y", "off", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
   api:
     <<: *backend
     command: ["uvicorn", "thesys.api:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log"]

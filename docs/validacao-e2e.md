@@ -4,6 +4,20 @@ O teste usa um artigo e uma tese sintéticos. A tese contém uma afirmação sus
 
 ## Reproduzir
 
+Para conferir o GPT-5 nano com custo baixo antes da auditoria completa, use o Compose já iniciado com o endpoint, a chave e as tarifas da OpenAI. Substitua `pesquisador` pelo nome de um usuário de teste em `THESYS_USERS`.
+
+```sh
+docker compose exec -T -e THESYS_TEST_USER=pesquisador api python - < backend/tests/check_gpt_chat.py
+```
+
+O teste cria um projeto com dados sintéticos e envia uma pergunta curta ao worker. A confirmação exige uma resposta do GPT-5 nano registrada com provedor, tokens e custo. O projeto fica disponível no Thesys para conferência.
+
+Se o provedor rejeitar a solicitação, consulte a linha de diagnóstico mais recente. Ela mostra a etapa e o status HTTP. Códigos e parâmetros reconhecidos também aparecem na linha.
+
+```sh
+docker compose logs --since=30m api worker | grep 'LLM failure' | tail -n 5
+```
+
 Use uma instância de teste com Qdrant e um endpoint HTTPS de Chat Completions com JSON Schema. Configure um usuário de teste, um modelo real e as tarifas do endpoint em `.env`, conforme o [README](../README.md). O script cria um projeto na instância e salva os PDFs e as exportações no diretório indicado. Use um diretório ainda inexistente.
 
 ```sh
@@ -21,6 +35,22 @@ unset THESYS_TEST_APP_TOKEN
 O script também repete a auditoria no mesmo projeto e confere que o relatório preserva os julgamentos e evidências, com zero novas chamadas ao modelo. O teste funcional cobre três afirmações. O [benchmark científico](benchmark.md) cobre a avaliação de qualidade em um corpus anotado.
 
 ## Execução registrada
+
+### Classificações da análise profunda
+
+Em 11 de dezembro de 2026, a API e o worker processaram material sintético em português e artigos em inglês com o Qwen3-4B-Instruct local. A validação conferiu o rótulo, o texto literal, a localização da evidência e a exportação em JSON e CSV.
+
+| Caso | Resultado observado |
+| --- | --- |
+| O estudo citado informa o mesmo aumento de 7% atribuído ao grupo de adultos. | Sustentada |
+| A afirmação informa 30% e o mesmo ensaio informa 7% para a mesma medida. | Contraditória |
+| A afirmação fala de crianças e a passagem recuperada trata de adultos. | Indeterminada |
+| A afirmação generaliza para todas as idades. O artigo informa melhora em adultos e declara que faltam resultados dos demais grupos. | Parcial |
+| A afirmação atribui causa ao suplemento. O artigo citado declara que seu desenho observacional não permite estabelecer causalidade. | Não sustentada |
+
+Os cinco casos exercitaram a recuperação lexical. O teste de integração com o Qdrant confere separadamente a recuperação vetorial multilíngue e a passagem com localização preservada. Para medir desempenho em material de pesquisa anotado, use o [benchmark](benchmark.md).
+
+### Auditoria completa
 
 Em 10 de dezembro de 2026, o teste passou no Chromium com Qdrant 1.15.5 e o modelo Qwen3-4B-Instruct-2507 quantizado em Q4_K_M, servido localmente pelo llama.cpp b7400. O gateway usou HTTPS e respostas estruturadas.
 

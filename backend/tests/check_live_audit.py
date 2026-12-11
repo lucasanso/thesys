@@ -7,6 +7,7 @@ import secrets
 from pathlib import Path
 
 import pymupdf
+from docx import Document
 from playwright.sync_api import expect, sync_playwright
 
 SUPPORTED = "O grupo A apresentou ganho de 12% na acurácia"
@@ -25,24 +26,23 @@ def write_pdf(path, title, pages, author=""):
         pdf.save(path)
 
 
-def fixtures(folder):
+def fixtures(folder, single_claim=False):
     article, thesis = folder / "artigo-sintetico.pdf", folder / "tese-sintetica.pdf"
     write_pdf(article, ARTICLE_TITLE, [
         [ARTICLE_TITLE, "Silva, 2024", "O ensaio comparou dois grupos em condições controladas."],
         ["Resultados", "O grupo A apresentou ganho de 12% na acurácia.",
          "O grupo B apresentou ganho de 7% na acurácia."],
     ], author="Silva")
+    claims = [(SUPPORTED, "(Silva, 2024)"), (CONTRADICTED, "(Silva, 2024)"), (MISSING, "(Pires, 2022)")]
     write_pdf(thesis, "Tese sintética", [
-        [f"{claim} {citation}." for claim, citation in (
-            (SUPPORTED, "(Silva, 2024)"), (CONTRADICTED, "(Silva, 2024)"), (MISSING, "(Pires, 2022)")
-        )],
+        [f"{claim} {citation}." for claim, citation in (claims[:1] if single_claim else claims)],
         ["Referências", f"Silva, P. {ARTICLE_TITLE}. 2024.",
          "Pires, R. Estudo sintético de acurácia. 2022."],
     ])
     return article, thesis
 
 
-def assert_exports(folder, expected_model):
+def assert_exports(folder, expected_model, single_claim=False):
     report = json.loads((folder / "auditoria.json").read_text())
     with (folder / "auditoria.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
@@ -51,14 +51,17 @@ def assert_exports(folder, expected_model):
     assert report["usage"]["input"] > 0 and report["usage"]["output"] > 0
     assert report["pages_processed"] == report["pages_in_scope"] == 1
     findings = report["results"]
-    assert len(rows) == len(findings) == 3
-    assert len({item["claim_id"] for item in findings}) == 3
+    count = 1 if single_claim else 3
+    assert len(rows) == len(findings) == count
+    assert len({item["claim_id"] for item in findings}) == count
     with pymupdf.open(folder / "artigo-sintetico.pdf") as pdf:
         page_text = {
             i: "\n\n".join(block[4].strip() for block in page.get_text("blocks", sort=True) if block[6] == 0)
             for i, page in enumerate(pdf, 1)
         }
-    expected = {SUPPORTED: "sustentada", CONTRADICTED: "contraditória", MISSING: "indeterminada"}
+    expected = {SUPPORTED: "sustentada"}
+    if not single_claim:
+        expected.update({CONTRADICTED: "contraditória", MISSING: "fonte não disponível"})
     for original, verdict in expected.items():
         item, = (i for i in findings if original in i["quote"])
         assert item["verdict"] == verdict, item
@@ -70,18 +73,24 @@ def assert_exports(folder, expected_model):
             assert json.loads(row[field]) == item[field], field
         for evidence in item["evidence"]:
             assert page_text[evidence["page"]][evidence["start"]:evidence["end"]] == evidence["quote"]
-        if verdict == "indeterminada":
+        if verdict == "fonte não disponível":
             assert not item["evidence"] and item["needs_review"]
+            assert item["confidence"]["score"] is None and not row["confidence_score"]
         else:
             number = "12%" if verdict == "sustentada" else "7%"
             assert any(number in evidence["quote"] and evidence["page"] == 2 for evidence in item["evidence"])
-    assert report["metrics"]["iff"] == 50
-    assert abs(report["metrics"]["coverage"] - 200 / 3) < 0.01
+            assert 0 < item["confidence"]["score"] <= 100
+            assert int(row["confidence_score"]) == item["confidence"]["score"]
+    assert report["metrics"]["iff"] == (100 if single_claim else 50)
+    assert abs(report["metrics"]["coverage"] - (100 if single_claim else 200 / 3)) < 0.01
+    with pymupdf.open(folder / "auditoria.pdf") as pdf:
+        assert "Relatório de auditoria Thesys" in pdf[0].get_text()
+    assert any("Relatório de auditoria Thesys" in item.text for item in Document(folder / "auditoria.docx").paragraphs)
     print(json.dumps({key: report[key] for key in ("model", "status", "metrics", "usage")}, ensure_ascii=False))
 
 
-def check(url, token, model, folder, chromium):
-    article, thesis = fixtures(folder)
+def check(url, token, model, folder, chromium, single_claim=False):
+    article, thesis = fixtures(folder, single_claim)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=chromium)
         page = browser.new_page(accept_downloads=True)
@@ -107,36 +116,41 @@ def check(url, token, model, folder, chromium):
         consent = page.get_by_role("checkbox", name="Autorizo o envio", exact=False)
         consent.click()
         expect(consent).to_be_checked()
-        page.get_by_role("button", name="Auditorias", exact=True).click()
-        page.locator('select[name="document"]').select_option(label=thesis.name)
-        page.get_by_label("Página inicial").fill("1")
-        page.get_by_label("Página final").fill("1")
-        page.get_by_role("button", name="Iniciar auditoria", exact=True).click()
+        headers = {"Authorization": "Bearer " + token}
+        projects = page.request.get(url + "/api/projects", headers=headers).json()
+        project_id = next(item["id"] for item in projects if item["name"] == project)
+        origin = url + f"/api/projects/{project_id}"
+        docs = page.request.get(origin + "/documents", headers=headers).json()
+        thesis_id = next(item["id"] for item in docs if item["name"] == thesis.name)
+
+        def open_standard_audit(previous=None):
+            response = page.request.post(origin + "/audits", headers=headers, data={"document": thesis_id, "first": 1, "last": 1})
+            assert response.status == 202
+            page.reload()
+            page.get_by_role("button", name="Auditorias", exact=True).click()
+            runs = page.locator(".run-row").filter(has_text=thesis.name)
+            expect(runs).to_have_count(2 if previous else 1)
+            runs.first.click()
+
+        open_standard_audit()
         expect(page.get_by_role("heading", name="Relatório de auditoria")).to_be_visible()
         terminal = page.get_by_text("Concluída", exact=True).or_(
             page.get_by_text("Pausada", exact=True)
         ).or_(page.get_by_text("Falhou", exact=True))
         expect(terminal).to_be_visible(timeout=540_000)
-        for format in ("json", "csv"):
+        for format in ("json", "csv", "pdf", "docx"):
             with page.expect_download() as transfer:
                 page.get_by_role("button", name=format.upper(), exact=True).click()
             transfer.value.save_as(folder / f"auditoria.{format}")
         assert terminal.text_content() == "Concluída", page.locator("main").inner_text()
-        assert_exports(folder, model)
+        assert_exports(folder, model, single_claim)
+        expect(page.get_by_text("Confiança estimada", exact=True)).to_have_count(1 if single_claim else 3)
         page.get_by_role("button", name=article.name + " · p. 2", exact=True).first.click()
         viewer = page.get_by_role("dialog", name="Visualizador de evidência")
         expect(viewer.get_by_label("Página 2 do PDF")).to_be_visible()
         page.keyboard.press("Escape")
         initial = json.loads((folder / "auditoria.json").read_text())
-        page.get_by_role("button", name="Visão geral", exact=True).click()
-        page.get_by_role("button", name="Nova auditoria", exact=True).click()
-        expect(page.get_by_role("heading", name="Nova auditoria", exact=True)).to_be_visible()
-        page.locator('select[name="document"]').select_option(label=thesis.name)
-        page.get_by_label("Página inicial").fill("1")
-        page.get_by_label("Página final").fill("1")
-        page.get_by_role("button", name="Prévia do escopo").click()
-        expect(page.get_by_text("3 trechos em 1", exact=False)).to_be_visible()
-        page.get_by_role("button", name="Iniciar auditoria", exact=True).click()
+        open_standard_audit(previous=initial)
         expect(page.get_by_role("heading", name="Relatório de auditoria")).to_be_visible()
         expect(page.get_by_text("Concluída", exact=True)).to_be_visible(timeout=30_000)
         with page.expect_download() as transfer:
@@ -157,12 +171,13 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--chromium")
+    parser.add_argument("--single-claim", action="store_true", help="Verifica uma afirmação para limitar as chamadas.")
     args = parser.parse_args()
     token = os.environ.get("THESYS_TEST_APP_TOKEN")
     if not token:
         parser.error("Set THESYS_TEST_APP_TOKEN to a token for the isolated test instance")
     args.artifacts.mkdir(parents=True)
-    check(args.url, token, args.model, args.artifacts, args.chromium)
+    check(args.url, token, args.model, args.artifacts, args.chromium, args.single_claim)
 
 
 if __name__ == "__main__":

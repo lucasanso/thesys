@@ -13,11 +13,14 @@ ALICE = {"Authorization": "Bearer " + "a" * 32}
 BOB = {"Authorization": "Bearer " + "b" * 32}
 ARTICLE = "O grupo treinado apresentou ganho de 12% no conjunto de avaliacao."
 CLAIM = "O grupo treinado apresentou ganho de 12% (Silva, 2023)."
+EXACT_PASSAGE = "O estudo manteve o mesmo protocolo durante todas as fases de coleta para reduzir os desvios de medição."
 
 
 def article_pdf():
     with pymupdf.open() as doc:
-        doc.new_page().insert_text((60, 80), ARTICLE)
+        page = doc.new_page()
+        page.insert_text((60, 80), ARTICLE)
+        page.insert_textbox((60, 100, 520, 180), EXACT_PASSAGE)
         doc.set_metadata({"title": "Desempenho do grupo treinado", "author": "Silva"})
         return doc.tobytes()
 
@@ -51,7 +54,8 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         payload = json.loads(messages[1]["content"])
         calls.append(payload)
         if "thesis_excerpt" in payload:
-            result = {"claims": [{"quote": CLAIM, "claim": "O grupo treinado apresentou ganho de 12%.",
+            anchor = next(item["id"] for item in payload["thesis_excerpt"] if CLAIM in item["text"])
+            result = {"claims": [{"first_span": anchor, "last_span": anchor, "claim": "O grupo treinado apresentou ganho de 12%.",
                                   "citation": "(Silva, 2023)"}]}
         elif "excerpts" in payload:
             result = {"text": "A fonte registra ganho de 12%.",
@@ -93,7 +97,7 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         assert client.patch(f"/documents/{article}/metadata", headers=ALICE, json={
             "title": "Desempenho do grupo treinado", "authors": "Silva", "year": 2023
         }).status_code == 200
-        text = CLAIM + "\n\nReferências\nSilva, T. Desempenho do grupo treinado. 2023."
+        text = CLAIM + " " + EXACT_PASSAGE + "\n\nReferências\nSilva, T. Desempenho do grupo treinado. 2023."
         thesis = client.post(path + "/text", headers=ALICE, json={"name": "Tese", "text": text}).json()["id"]
         assert process_once()
         scope = {"document": thesis}
@@ -125,13 +129,21 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         finding = report["results"][0]
         assert finding["evidence"][0]["quote"] == ARTICLE
         assert finding["evidence"][0]["page"] == 1
+        assert finding["confidence"]["score"] == 65
+        assert report["literal_check"]["checked_parts"] == 1
+        overlap, = report["literal_check"]["matches"]
+        assert not overlap["quoted"] and overlap["words"] == 15
+        assert overlap["source"]["document"] == article
+        assert text[overlap["location"]["start"]:overlap["location"]["end"]] == overlap["excerpt"]
         assert len(calls) == 3
         repeat = client.post(path + "/audits", headers=ALICE, json=scope).json()["id"]
         assert process_once()
         reused = client.get("/audits/" + repeat + "/results", headers=ALICE).json()
         assert reused["usage"]["calls"] == 0 and reused["results"] == report["results"]
         assert len(calls) == 3
-        assert client.get(run + "/export/csv", headers=ALICE).text.startswith("claim,citation,")
+        csv_report = client.get(run + "/export/csv", headers=ALICE).text
+        assert csv_report.startswith("claim,citation,") and "confidence_score" in csv_report
+        assert client.get(run + "/export/json", headers=ALICE).json()["literal_check"] == report["literal_check"]
         assert client.get(run + "/export/json", headers=BOB).status_code == 404
         assert client.put(run + "/results/" + finding["claim_id"] + "/review", headers=ALICE,
                           json={"note": "Página conferida", "verdict": "sustentada"}).status_code == 200
@@ -149,13 +161,18 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         json_chat = client.post(path + "/chat", headers={**ALICE, "Accept": "application/json"}, json=question)
         assert json_chat.is_success and json_chat.headers["Content-Type"].startswith("application/json")
         assert json_chat.json()["evidence"][0]["quote"] == ARTICLE
+        assert json_chat.json()["documents"][0]["document"] == article
         assert client.get(path + "/chat", headers=ALICE).json()[-1]["response"] == json_chat.json()
         assert len(calls) == 4
+        async_headers = {**ALICE, "Accept": "application/json", "Prefer": "respond-async", "Idempotency-Key": "analysis"}
+        prompt = {"question": "O grupo treinado apresentou ganho de 33%.", "mode": "analysis"}
+        blocked = client.post(path + "/chat", headers=async_headers, json=prompt)
+        assert blocked.status_code == 422 and "modo Análise" in blocked.json()["detail"]
         assert client.patch(path, headers=ALICE, json={"consent": False}).status_code == 200
         answer = client.post(path + "/chat", headers=ALICE, json=question).text
         assert re.search(r'"type":"answer"', answer) and article in answer
         assert len(calls) == 4
         assert client.get(path + "/chat", headers=BOB).status_code == 404
-        assert client.delete(path, headers=ALICE).status_code == 204
+        assert client.delete(path, headers={**ALICE, "X-Thesys-Confirm-Token": ALICE["Authorization"][7:]}).status_code == 204
         assert client.get(run, headers=ALICE).status_code == 404
         assert not (tmp_path / "documents" / project).exists()

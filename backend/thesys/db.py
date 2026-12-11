@@ -1,11 +1,15 @@
+import fcntl
 import json
 import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+
+from .language import identify_language
 from uuid import uuid4
 
 DATA = Path(os.environ.get("THESYS_DATA", "data")).resolve()
+CHAT_RETENTION = "-30 days"
 
 
 def identifier():
@@ -14,6 +18,41 @@ def identifier():
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def create_chat_session(conn, project):
+    session = identifier()
+    conn.execute("INSERT INTO chat_sessions(id,project) VALUES (?,?)", (session, project))
+    return session
+
+
+def purge_expired_chats():
+    with db() as conn:
+        conn.execute("PRAGMA secure_delete=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM chat_sessions WHERE archived_at <= datetime('now', ?) LIMIT 1",
+                            (CHAT_RETENTION,)).fetchone():
+            return 0
+        conn.execute("""INSERT OR IGNORE INTO expired_chat_sources(document,project,format)
+                        SELECT d.id,d.project,d.format FROM documents d JOIN chat_sessions s ON s.id=d.chat_session
+                        WHERE s.archived_at <= datetime('now', ?)""", (CHAT_RETENTION,))
+        conn.execute("""DELETE FROM lexical WHERE id IN (SELECT c.id FROM chunks c JOIN documents d ON d.id=c.document
+                        JOIN chat_sessions s ON s.id=d.chat_session WHERE s.archived_at <= datetime('now', ?))""",
+                     (CHAT_RETENTION,))
+        removed = conn.execute("DELETE FROM chat_sessions WHERE archived_at <= datetime('now', ?)",
+                               (CHAT_RETENTION,)).rowcount
+        if removed:
+            conn.commit()
+            conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return removed
+
+
+@contextmanager
+def chat_source_lock(*, blocking=True):
+    with (DATA / "chat-sources.lock").open("ab") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        yield
 
 
 @contextmanager
@@ -41,7 +80,9 @@ def initialize():
             id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
             kind TEXT NOT NULL, format TEXT NOT NULL, name TEXT NOT NULL, sha TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'queued', metadata TEXT NOT NULL DEFAULT '{}', error TEXT,
-            created TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(project, kind, sha)
+            created TEXT DEFAULT CURRENT_TIMESTAMP, chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE,
+            chat_consumed INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(project, kind, sha)
         );
         CREATE TABLE IF NOT EXISTS pages (
             document TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, number INTEGER NOT NULL,
@@ -50,6 +91,31 @@ def initialize():
         CREATE TABLE IF NOT EXISTS bibliographies (
             document TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE,
             text TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS citation_choices (
+            thesis TEXT REFERENCES documents ON DELETE CASCADE,
+            marker TEXT NOT NULL,
+            article TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,
+            PRIMARY KEY(thesis, marker)
+        );
+        CREATE TABLE IF NOT EXISTS provider_checks (
+            project TEXT REFERENCES projects ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL,
+            status TEXT NOT NULL, detail TEXT NOT NULL, checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(project, fingerprint)
+        );
+        CREATE TABLE IF NOT EXISTS thesis_sections (
+            document TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE,
+            sections TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS upload_batches (
+            project TEXT PRIMARY KEY REFERENCES projects ON DELETE CASCADE,
+            id TEXT NOT NULL UNIQUE, expected INTEGER NOT NULL, received INTEGER NOT NULL DEFAULT 0,
+            expires INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS upload_batch_parts (
+            batch TEXT NOT NULL REFERENCES upload_batches(id) ON DELETE CASCADE,
+            key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(batch,key)
         );
         CREATE TABLE IF NOT EXISTS chunks (
             id TEXT PRIMARY KEY, document TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,
@@ -65,7 +131,7 @@ def initialize():
             document TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, scope TEXT NOT NULL,
             corpus TEXT NOT NULL, bibliography TEXT NOT NULL, model TEXT NOT NULL, prompt TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'queued', next_part INTEGER NOT NULL DEFAULT 0,
-            total INTEGER NOT NULL DEFAULT 0, error TEXT,
+            total INTEGER NOT NULL DEFAULT 0, error TEXT, error_code TEXT,
             created TEXT DEFAULT CURRENT_TIMESTAMP, updated TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS results (
@@ -78,6 +144,14 @@ def initialize():
             part INTEGER NOT NULL, payload TEXT NOT NULL, drafts TEXT,
             PRIMARY KEY(audit, part)
         );
+        CREATE TABLE IF NOT EXISTS audit_feedback (
+            audit TEXT NOT NULL, claim_id TEXT NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY(audit, claim_id),
+            FOREIGN KEY(audit, claim_id) REFERENCES results(audit, claim_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS audit_pilot (
+            audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE, payload TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS audit_requests (
             project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
             key TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -88,20 +162,39 @@ def initialize():
             audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE,
             fingerprint TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+            id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+            created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, archived_at TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS chat_one_active ON chat_sessions(project) WHERE archived_at IS NULL;
+        CREATE INDEX IF NOT EXISTS chat_archive_expiry ON chat_sessions(archived_at, project);
+        CREATE TABLE IF NOT EXISTS expired_chat_sources (
+            document TEXT PRIMARY KEY, project TEXT NOT NULL, format TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS chat (
             id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
-            question TEXT NOT NULL, response TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP
+            question TEXT NOT NULL, response TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP,
+            session TEXT NOT NULL REFERENCES chat_sessions ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS chat_jobs (
+            id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+            session TEXT NOT NULL REFERENCES chat_sessions ON DELETE CASCADE,
+            request_key TEXT NOT NULL, payload TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued', error TEXT,
+            turn INTEGER REFERENCES chat ON DELETE CASCADE, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(session, request_key)
+        );
+        CREATE INDEX IF NOT EXISTS chat_jobs_queue ON chat_jobs(status, created);
         CREATE TABLE IF NOT EXISTS cache (
             key TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
-            payload TEXT NOT NULL
+            payload TEXT NOT NULL, chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS usage (
             id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
             run TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL,
             input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
             cost REAL NOT NULL DEFAULT 0, reserved REAL NOT NULL,
-            status TEXT NOT NULL, latency INTEGER, created TEXT DEFAULT CURRENT_TIMESTAMP
+            status TEXT NOT NULL, latency INTEGER, step TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS retired_spend (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), cost REAL NOT NULL
@@ -111,6 +204,47 @@ def initialize():
         CREATE INDEX IF NOT EXISTS audits_queue ON audits(status, created);
         CREATE INDEX IF NOT EXISTS usage_run ON usage(project, run);
         """)
+        conn.execute("BEGIN IMMEDIATE")
+        if "error_code" not in {row["name"] for row in conn.execute("PRAGMA table_info(audits)")}:
+            conn.execute("ALTER TABLE audits ADD COLUMN error_code TEXT")
+        if "step" not in {row["name"] for row in conn.execute("PRAGMA table_info(usage)")}:
+            conn.execute("ALTER TABLE usage ADD COLUMN step TEXT")
+        document_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
+        if "chat_session" not in document_columns:
+            conn.execute("ALTER TABLE documents ADD COLUMN chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE")
+        if "session" not in {row["name"] for row in conn.execute("PRAGMA table_info(chat)")}:
+            conn.execute("ALTER TABLE chat ADD COLUMN session TEXT REFERENCES chat_sessions ON DELETE CASCADE")
+        if "chat_consumed" not in document_columns:
+            conn.execute("ALTER TABLE documents ADD COLUMN chat_consumed INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""UPDATE documents AS d SET chat_consumed=1
+                WHERE d.chat_session IS NOT NULL AND d.format='txt' AND (
+                    EXISTS(SELECT 1 FROM chat_jobs j, json_each(j.payload,'$.documents') doc
+                           WHERE j.session=d.chat_session AND doc.value=d.id)
+                    OR EXISTS(SELECT 1 FROM chat c, json_each(c.response,'$.evidence') evidence
+                              WHERE c.session=d.chat_session AND json_extract(evidence.value,'$.document')=d.id)
+                )""")
+        if "chat_session" not in {row["name"] for row in conn.execute("PRAGMA table_info(cache)")}:
+            conn.execute("PRAGMA secure_delete=ON")
+            conn.execute("ALTER TABLE cache ADD COLUMN chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE")
+            # The legacy chat response shape is distinct from cached audit drafts and judgments.
+            conn.execute("""DELETE FROM cache WHERE json_type(payload,'$.text')='text'
+                            AND json_type(payload,'$.evidence')='array' AND json_type(payload,'$.verdict') IS NULL""")
+        conn.execute("""INSERT INTO chat_sessions(id,project,created)
+                        SELECT lower(hex(randomblob(16))),p.id,coalesce((SELECT min(created) FROM chat WHERE project=p.id),
+                                                                       CURRENT_TIMESTAMP)
+                        FROM projects p WHERE NOT EXISTS
+                        (SELECT 1 FROM chat_sessions s WHERE s.project=p.id AND s.archived_at IS NULL)""")
+        conn.execute("""UPDATE chat SET session=(SELECT id FROM chat_sessions
+                        WHERE project=chat.project AND archived_at IS NULL) WHERE session IS NULL""")
+        conn.execute("CREATE INDEX IF NOT EXISTS chat_session_messages ON chat(session,id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS cache_chat_session ON cache(chat_session) WHERE chat_session IS NOT NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS documents_chat_session ON documents(chat_session) WHERE chat_session IS NOT NULL")
+        legacy = conn.execute("""SELECT d.id, (SELECT substr(p.text,1,12000) FROM pages p WHERE p.document=d.id
+                               AND length(trim(p.text))>0 ORDER BY p.number LIMIT 1) sample FROM documents d
+                               WHERE d.status='ready' AND json_type(d.metadata,'$.language') IS NULL""").fetchall()
+        conn.executemany("UPDATE documents SET metadata=json_set(metadata,'$.language',?) WHERE id=?",
+                         [(identify_language(row["sample"] or ""), row["id"]) for row in legacy])
+    purge_expired_chats()
 
 
 def original(project, document, format):

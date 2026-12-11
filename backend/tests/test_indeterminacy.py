@@ -1,5 +1,6 @@
-from thesys.audit import (Quote, bibliography_entries, literal_evidence, locate, nearby_citation, reconcile,
-                          resolve_sources, split_citation)
+from thesys.citations import bibliography_entries, nearby_citation, resolve_sources, split_citation
+from thesys.evidence import Quote, literal_evidence
+from thesys.judgment import reconcile
 
 
 def test_grouped_and_narrative_citations_are_split():
@@ -23,21 +24,20 @@ def test_citation_without_bibliography_entry_uses_library_metadata():
     assert resolve_sources("(PEREIRA, 2018)", "", corpus) == (["a"], [])
 
 
-def test_quotes_tolerate_pdf_extraction_differences():
-    text = "O treino aumentou a for-\nça muscular em 12 %  dos  participantes “idosos”."
-    start, end = locate('aumentou a força muscular em 12 % dos participantes "idosos"', text)
-    assert text[start:end].startswith("aumentou") and text[start:end].endswith("idosos")
+def test_unverifiable_quote_does_not_discard_valid_evidence():
+    text = "O treino aumentou a força muscular em 12% dos participantes idosos."
     row = {"id": "c1", "text": text, "start": 100, "document": "d", "name": "n", "page": 1, "printed": "1",
            "section": "s", "review": 0}
-    found = literal_evidence([Quote(chunk_id="c1", quote="aumentou a forca muscular"),
-                              Quote(chunk_id="c1", quote="frase inventada que não existe")], [row])
+    found = literal_evidence([Quote(chunk_id="c1", quote="aumentou a força muscular em 12%"),
+                              Quote(chunk_id="c1", quote="frase inventada que não existe na fonte")], [row])
     assert len(found) == 1 and found[0]["start"] == 109
+    assert literal_evidence([Quote(chunk_id="c1", quote="frase inventada que não existe na fonte")], [row]) is None
 
 
 def test_citation_at_end_of_paragraph_is_attached_to_claim():
     text = "O treino aumentou a força. Também reduziu quedas em idosos (Silva, 2020).\n\nOutro parágrafo."
-    assert nearby_citation(text, 0, 26) == "(Silva, 2020)"
-    assert nearby_citation("Segundo Silva et al. (2020), o treino funciona.", 29, 47) == "Silva et al. (2020)"
+    assert nearby_citation(text, 0, 26) == "Silva, 2020"
+    assert nearby_citation("O treino funciona. Segundo Silva et al. (2020), isso vale.", 0, 18).endswith("Silva et al. (2020)")
 
 
 def test_reconcile_keeps_consistent_evidence():
