@@ -107,7 +107,7 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None):
         raise Paused("O contexto excede o limite da API. Aumente o limite ou reduza o escopo.")
     output_limit = MAX_OUTPUT if max_output is None else min(MAX_OUTPUT, max_output)
     reserve = (upper_input * price_in + output_limit * price_out) / 1_000_000
-    client = OpenAI(base_url=url, api_key=key, timeout=float(os.environ.get("LLM_TIMEOUT", "45")), max_retries=0)
+    client = None
     for attempt in range(3):
         usage_id = identifier()
         with db() as conn:
@@ -125,6 +125,8 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None):
             """).fetchone()[0]
             if spent + reserve > budget:
                 raise Paused("Orçamento da API esgotado para novas solicitações.")
+            if client is None:
+                client = OpenAI(base_url=url, api_key=key, timeout=float(os.environ.get("LLM_TIMEOUT", "45")), max_retries=0)
             conn.execute("INSERT INTO usage(id,project,run,model,provider,reserved,status) VALUES (?,?,?,?,?,?,'pending')",
                          (usage_id, project, run, model(), parsed.hostname, reserve))
 

@@ -194,13 +194,13 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(page.locator(".answer").last).to_contain_text("Evidência insuficiente")
         if verify_crossref:
             page.get_by_role("button", name="Biblioteca", exact=True).click()
-            page.get_by_role("button", name="Arquivos PDF", exact=True).click()
             upload(page, "article", [article], 3)
             page.get_by_role("combobox", name="Filtrar por tipo").select_option("article")
-            expect(page.get_by_text(before.name, exact=True)).to_have_count(0)
-            page.get_by_role("textbox", name="Pesquisar documentos").fill("publico")
+            expect(page.locator(".entry").get_by_text(before.name, exact=True)).to_have_count(0)
+            search = page.get_by_role("searchbox", name="Pesquisar por título ou nome do arquivo")
+            search.fill("publico")
             expect(page.get_by_text("Consultar DOI no Crossref", exact=True)).to_be_visible()
-            page.get_by_role("textbox", name="Pesquisar documentos").clear()
+            search.clear()
             page.get_by_text("Consultar DOI no Crossref", exact=True).click()
             assert page.get_by_text("Markus Aspelmeyer", exact=False).count() == 0
             page.get_by_role("button", name="Consultar registro", exact=True).click()
@@ -235,7 +235,7 @@ def check(url, token, folder, chromium, verify_crossref):
             expect(question_field).to_have_value(question)
             question_field.press("Enter")
             expect(page.get_by_role("alert")).to_have_text("O chat recebeu uma resposta incompleta ou em formato inesperado.")
-            assert sent_questions == [{"question": question, "mode": "question"}]
+            assert sent_questions == [{"question": question}]
             expect(question_field).to_have_value(question)
             page.unroute("**/api/projects/*/chat", incomplete_answer)
 

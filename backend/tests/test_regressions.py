@@ -367,6 +367,11 @@ def test_cancel_between_paid_calls_prevents_next_request(project, monkeypatch):
     assert worker.process_once()
     audit = client.post(path + "/audits", json={"document": thesis, "context": "Teste"}).json()["id"]
     assert client.post(f"/audits/{audit}/cancel").is_success
+
+    def unexpected_client(**_kwargs):
+        pytest.fail("A auditoria cancelada não deve inicializar o cliente da API.")
+
+    monkeypatch.setattr(llm, "OpenAI", unexpected_client)
     with pytest.raises(Paused, match="interrompida"):
         llm.call(path.rsplit("/", 1)[1], audit, "fixture", "teste", {}, llm.object_schema())
     assert client.get(f"/audits/{audit}/results").json()["usage"]["calls"] == 0

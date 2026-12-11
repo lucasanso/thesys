@@ -126,7 +126,7 @@ function transientFailure(error: unknown) {
 export type UploadResult = {id?: string; name: string; error?: string; duplicate?: boolean}
 
 export async function uploadFiles(project: string, path: string, token: string, fields: FormData,
-  progress?: (sent: number, total: number) => void, headers?: HeadersInit) {
+  progress?: (checked: number, total: number, results: readonly UploadResult[]) => void, headers?: HeadersInit) {
   const files = fields.getAll('files').filter((file): file is File => file instanceof File)
   if (!files.length) throw new Error('Selecione pelo menos um arquivo.')
   const batchPath = '/projects/' + project + '/upload-batches'
@@ -159,7 +159,7 @@ export async function uploadFiles(project: string, path: string, token: string, 
         return
       }
     }
-    progress?.(results.length, files.length)
+    progress?.(results.length, files.length, results)
   }
   if (files.length <= 1) {
     await send(files)
