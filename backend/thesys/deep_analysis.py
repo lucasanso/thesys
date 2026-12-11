@@ -1,5 +1,6 @@
 """Verify extracted claims against the project's article library."""
-from .audit import fit, indeterminate, normalize, resolve
+from .audit import fit, indeterminate, normalize
+from .citations import resolve_sources
 from .comparison import CAUSAL_CLAIM, compare_batch, find_documented_limit
 from .confidence import estimate_confidence
 from .evidence import OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
@@ -63,13 +64,20 @@ def analyze_claim(run, claim):
         finding = indeterminate({**claim, "citation_status": "sem citação"}, "O modo de auditoria de citações pulou este trecho sem referência.")
         return {**finding, "needs_review": False, "recommendation": "", "assessment": "fora do filtro"}
     citation = claim["citation"]
-    cited = resolve(citation, run["bibliography"] or citation, corpus, choices=run.get("scope", {}).get("citation_choices")) if citation else []
-    citation_status = ("localizada" if len(cited) == 1 else "ambígua" if cited else "não localizada") if citation else "sem citação"
+    # A grouped citation such as (SILVA, 2020; COSTA, 2019) resolves to several articles: all of them are compared.
+    cited, pending = resolve_sources(citation, run["bibliography"] or citation, corpus,
+                                     choices=run.get("scope", {}).get("citation_choices")) if citation else ([], [])
+    if citation and not cited:
+        cited = sorted({item for _, state, found in pending if state == "ambígua" for item in found})
+        located = False
+    else:
+        located = bool(cited)
+    citation_status = ("localizada" if located else "ambígua" if cited else "não localizada") if citation else "sem citação"
     claim = {**claim, "citation_status": citation_status}
     all_ids = [doc["id"] for doc in corpus]
     query = claim["claim"]
     search_query = query if query == claim["quote"] else f"{query}\n{claim['quote']}"
-    if citation and len(cited) != 1:
+    if citation and not located:
         related = retrieve(run["project"], search_query, all_ids, 20, 6, allow_lexical_fallback=True, passage_size=1400) if all_ids else []
         reason = "Há mais de um artigo possível para esta citação." if cited else "O artigo citado não está identificado na biblioteca."
         action = "Escolha o artigo na conferência de referências." if cited else "Importe o artigo citado na Biblioteca."
@@ -84,7 +92,7 @@ def analyze_claim(run, claim):
 
     def evidence_rows(candidate_limit, limit):
         search = search_query
-        if causal and len(cited) == 1 and ids == cited:
+        if causal and cited and ids == cited:
             search += " causalidade desenho observacional causal inference observational design"
         rows = retrieve(run["project"], search, ids, candidate_limit, limit, allow_lexical_fallback=True, passage_size=1400)
         usable = [row for row in rows if not row["review"]]
@@ -101,11 +109,11 @@ def analyze_claim(run, claim):
         result = compare_batch(context, query, evidence, purpose="deep_analysis", second_reading=second_reading,
                                target_excerpt=None if original_excerpt else claim["quote"],
                                **({"tiebreak": True} if tiebreak else {}))
-        uses_citation = len(cited) == 1 and any(item["document"] == cited[0] for item in result["evidence"])
+        uses_citation = located and any(item["document"] in cited for item in result["evidence"])
         return weigh_evidence(result, uses_citation)
 
     verified_limit = {}
-    if not original_excerpt and causal and len(cited) == 1 and ids == cited:
+    if not original_excerpt and causal and cited and ids == cited:
         for row in rows:
             limit = find_documented_limit(query, claim["quote"], row)
             if limit.get("explicit_limitation"):
@@ -153,7 +161,7 @@ def analyze_claim(run, claim):
 
     verdict = judgment["verdict"]
     used = {evidence["document"] for evidence in judgment["evidence"]}
-    used_citation = len(cited) == 1 and cited[0] in used
+    used_citation = located and bool(set(cited) & set(used))
     requires_review = bool(judgment["needs_review"] or judgment["missing_information"] or (citation and not used_citation))
     complementary = {row["document"]: {key: row[key] for key in ("document", "name", "page", "format")}
                      for row in rows if row["document"] not in used}

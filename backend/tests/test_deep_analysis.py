@@ -589,3 +589,43 @@ def test_sections_cover_disjoint_ranges_in_a_200_page_thesis(tmp_path, monkeypat
         assert {row["page"] for row in report["style"]["results"]} == {1, 2, 199, 200}
         assert report["scope"]["material_kind"] == "thesis" and report["scope"]["section"]["title"] == "Introdução"
         assert client.get(f"/projects/{project}/audits").json()[0]["scope"]["section"]["title"] == "Introdução"
+
+
+def test_grouped_citation_compares_all_cited_articles(monkeypatch):
+    searched = []
+    row = {"id": "p1", "document": "a", "name": "Artigo", "format": "pdf", "page": 1, "start": 0,
+           "end": len(EVIDENCE), "text": EVIDENCE, "review": False}
+
+    def retrieve(project, query, ids, *args, **kwargs):
+        searched.append(sorted(ids))
+        return [row]
+
+    monkeypatch.setattr(deep_analysis, "retrieve", retrieve)
+    monkeypatch.setattr(deep_analysis, "compare_batch", lambda *args, **kwargs: {
+        "verdict": "sustentada", "scope_match": "direto", "evidence": [{"document": "a", "quote": EVIDENCE}],
+        "rationale": "Base.", "needs_review": False, "missing_information": []})
+    corpus = [{"id": "a", "metadata": {"title": "Estudo do sono", "authors": "Silva, J.", "year": "2020"}},
+              {"id": "b", "metadata": {"title": "Outro", "authors": "Costa, A.", "year": "2019"}},
+              {"id": "c", "metadata": {"title": "Terceiro", "authors": "Souza, M.", "year": "2018"}}]
+    run = {"project": "p", "corpus": corpus, "bibliography": "SILVA, J. Estudo do sono. 2020.\nCOSTA, A. Outro. 2019."}
+    result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": "(SILVA, 2020; COSTA, 2019)"})
+    assert result["citation_status"] == "localizada" and result["verdict"] == "sustentada"
+    assert searched[0] == ["a", "b"]
+
+
+def test_uncited_deep_claim_uses_the_three_closest_articles(monkeypatch):
+    searched = []
+    rows = [{"id": f"p{d}", "document": d, "name": d, "format": "pdf", "page": 1, "start": 0,
+             "end": len(EVIDENCE), "text": EVIDENCE, "review": False} for d in "dcbae"]
+
+    def retrieve(project, query, ids, *args, **kwargs):
+        searched.append(sorted(ids))
+        return [row for row in rows if row["document"] in ids]
+
+    monkeypatch.setattr(deep_analysis, "retrieve", retrieve)
+    monkeypatch.setattr(deep_analysis, "compare_batch", lambda *args, **kwargs: {
+        "verdict": "sustentada", "scope_match": "direto", "evidence": [{"document": "d", "quote": EVIDENCE}],
+        "rationale": "Base.", "needs_review": False, "missing_information": []})
+    run = {"project": "p", "corpus": [{"id": d} for d in "abcde"], "bibliography": ""}
+    deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": ""})
+    assert searched[1] == ["b", "c", "d"]

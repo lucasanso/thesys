@@ -81,7 +81,8 @@ def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
                        if row["id"] in hints else {})}
                    for index, row in enumerate(rows, 1)
                ], "expanded": expanded, **({"tiebreak": True} if tiebreak else {}),
-               **({"whole_source": True} if whole else {})}
+               **({"whole_source": True} if whole else {}),
+               **({"uncited": True} if claim.get("citation_status") == "sem citação" else {})}
     examples = researcher_examples(run["project"])
     if examples:
         payload["researcher_examples"] = examples
@@ -118,8 +119,12 @@ def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
     if examples:
         instruction += (" researcher_examples são classificações corrigidas pelo pesquisador deste projeto: siga o "
                         "mesmo critério em casos semelhantes.")
+    if claim.get("citation_status") == "sem citação":
+        instruction += (" A afirmação não tem citação: cited_evidence traz trechos dos artigos da biblioteca mais "
+                        "próximos dela, não de uma fonte citada. Classifique pelo que esses artigos dizem; use fora do "
+                        "escopo da fonte quando nenhum deles trata do assunto.")
     if whole:
-        instruction += (" cited_evidence contém o artigo inteiro: se nenhum trecho sustenta a afirmação, não use "
+        instruction += (" cited_evidence contém o(s) artigo(s) inteiro(s): se nenhum trecho sustenta a afirmação, não use "
                         "indeterminada por falta de busca.")
     if tiebreak:
         instruction += (" Duas leituras anteriores divergiram sobre um alerta crítico: leia todos os trechos com "

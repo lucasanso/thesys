@@ -83,11 +83,23 @@ def focused_passages(rows, terms, size, rerank):
     return candidates
 
 
+def references_page(pages):
+    """The page where the reference list starts: the last references heading, if it is in the second half.
+
+    A "Referências" line in a table of contents or a running header on an early page must not end indexing."""
+    found = [index for index, page in enumerate(pages) if REFERENCES.search(page["text"])]
+    if found and (len(pages) <= 2 or found[-1] >= len(pages) / 2):
+        return found[-1]
+    return None
+
+
 def chunks(pages):
     section = "Corpo do documento"
-    for page in pages:
+    pages = list(pages)
+    ending = references_page(pages)
+    for position, page in enumerate(pages):
         text = page["text"]
-        references = REFERENCES.search(text)
+        references = REFERENCES.search(text) if position == ending else None
         end = references.start() if references else len(text)
         breaks = [(0, section)]
         breaks.extend((heading.start(), heading.group().strip()) for heading in HEADINGS.finditer(text[:end]))
