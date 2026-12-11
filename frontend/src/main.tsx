@@ -7,7 +7,7 @@ import {
 import {
   ask, chatSessionHeader, classes, json, maxLibraryPdfs, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
   type ChatAction, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
-  type ProviderStatus, type Run, type Source, type Verdict,
+  type ProviderStatus, type Run, type Source, type UploadResult, type Verdict,
 } from './client'
 import './style.css'
 import { StyleResults } from './StyleAnalysis'
@@ -38,6 +38,23 @@ type Tab = PrimaryTab | 'settings' | 'revisions'
 const defaultTabOrder = primaryTabs.map(({key}) => key)
 const primaryTabByKey = Object.fromEntries(primaryTabs.map((item) => [item.key, item])) as Record<PrimaryTab, typeof primaryTabs[number]>
 type ThesisLocation = Pick<Finding, 'quote' | 'location'>
+type PdfUpload = {
+  progress?: {checked: number; total: number}
+  message?: string
+  error?: string
+}
+
+function pdfUploadSummary(result: readonly UploadResult[]) {
+  const failures = result.filter((doc) => doc.error)
+  const duplicates = result.filter((doc) => doc.duplicate).length
+  const accepted = result.length - failures.length - duplicates
+  if (duplicates > 0 && duplicates === result.length) {
+    return duplicates === 1 ? 'Este PDF já está na biblioteca.' : `Os ${duplicates} PDFs selecionados já estão na biblioteca.`
+  }
+  const counts = `${accepted} ${accepted === 1 ? 'importado' : 'importados'} · ${duplicates} ${duplicates === 1 ? 'duplicado' : 'duplicados'} · `
+    + `${failures.length} ${failures.length === 1 ? 'recusado' : 'recusados'}`
+  return [counts, ...failures.map((doc) => doc.name + ' · ' + doc.error)].join('\n')
+}
 
 function Mark() { return <img className="mark" src="/thesys-logo.webp" width={44} height={44} alt=""/> }
 function readTabOrder(): PrimaryTab[] {
@@ -86,6 +103,28 @@ function Panel({children, title, description, action}: {children: ReactNode; tit
   return <section className="panel"><div className="panel-head"><div><h2>{title}</h2>{description && <p>{description}</p>}</div>{action}</div>{children}</section>
 }
 
+function useProjectRefresh(project: string, token: string, refresh: () => Promise<void>, delay: number) {
+  const [failure, setFailure] = useState<{project: string; message: string}>()
+  useEffect(() => {
+    if (!project || !token) return
+    let active = true
+    let timer: number | undefined
+    async function poll() {
+      try {
+        await refresh()
+        if (active) setFailure(undefined)
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : 'Não foi possível atualizar os dados.'
+        if (active) setFailure({project, message})
+      }
+      if (active) timer = window.setTimeout(poll, delay)
+    }
+    void poll()
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [project, token, refresh, delay])
+  return failure?.project === project ? failure.message : undefined
+}
+
 function App() {
   const [token, setToken] = useState(sessionStorage.getItem('thesys-token') ?? '')
   const [projects, setProjects] = useState<Project[]>([])
@@ -94,6 +133,7 @@ function App() {
   const [tabOrder, setTabOrder] = useState(readTabOrder)
   const [documents, setDocuments] = useState<Document[]>([])
   const [runs, setRuns] = useState<Run[]>([])
+  const [pdfUploads, setPdfUploads] = useState<Record<string, PdfUpload>>({})
   const [runId, setRunId] = useState('')
   const [report, setReport] = useState<Report>()
   const [source, setSource] = useState<Source>()
@@ -101,29 +141,40 @@ function App() {
   const [newProject, setNewProject] = useState(false)
   const [creatingProject, setCreatingProject] = useState(false)
   const [loading, setLoading] = useState(Boolean(token))
-  const current = useRef({project: '', run: '', documentsRequest: 0, reportRequest: 0})
+  const current = useRef({project: '', run: '', session: 0, documentsRequest: 0, runsRequest: 0, reportRequest: 0})
   const project = projects.find((item) => item.id === projectId)
   const [documentSource, setDocumentSource] = useState<{name: string; text: string; page: number; chat?: boolean}>()
   const reportNeedsPolling = !report || ['queued', 'running'].includes(report.status)
-  const projectHasWork = documents.some((doc) => activeDocumentStates.includes(doc.status)) ||
-    runs.some((run) => run.status === 'queued' || run.status === 'running')
+  const documentWork = documents.some((doc) => activeDocumentStates.includes(doc.status))
+  const auditWork = runs.some((run) => run.status === 'queued' || run.status === 'running')
 
   const fail = useCallback((failure: unknown) => {
     setError(failure instanceof Error ? failure.message : 'Não foi possível concluir a operação.')
   }, [])
 
-  const reload = useCallback(async () => {
+  const reloadDocuments = useCallback(async () => {
     if (!projectId || !token || current.current.project !== projectId) return
     const sequence = ++current.current.documentsRequest
-    const [docs, audits] = await Promise.all([
-      json<Document[]>('/projects/' + projectId + '/documents', token),
-      json<Run[]>('/projects/' + projectId + '/audits', token),
-    ])
+    const docs = await json<Document[]>('/projects/' + projectId + '/documents', token)
     if (current.current.project === projectId && current.current.documentsRequest === sequence) {
       setDocuments(docs)
+    }
+  }, [projectId, token])
+
+  const reloadRuns = useCallback(async () => {
+    if (!projectId || !token || current.current.project !== projectId) return
+    const sequence = ++current.current.runsRequest
+    const audits = await json<Run[]>('/projects/' + projectId + '/audits', token)
+    if (current.current.project === projectId && current.current.runsRequest === sequence) {
       setRuns(audits)
     }
   }, [projectId, token])
+
+  const reload = useCallback(async () => {
+    await Promise.all([reloadDocuments(), reloadRuns()])
+  }, [reloadDocuments, reloadRuns])
+  const documentsRefreshError = useProjectRefresh(projectId, token, reloadDocuments, tab === 'library' ? 1500 : documentWork ? 3300 : 12000)
+  const runsRefreshError = useProjectRefresh(projectId, token, reloadRuns, auditWork ? 3300 : 12000)
 
   const reloadReport = useCallback(async () => {
     if (!runId || !token || current.current.run !== runId) return
@@ -151,15 +202,6 @@ function App() {
   }, [token, fail])
 
   useEffect(() => {
-    if (!projectId || !token) return
-    let active = true
-    const refresh = () => { if (active) void reload().catch((reason) => { if (active) fail(reason) }) }
-    refresh()
-    const interval = window.setInterval(refresh, projectHasWork ? 3300 : 12000)
-    return () => { active = false; window.clearInterval(interval) }
-  }, [reload, projectId, token, projectHasWork, fail])
-
-  useEffect(() => {
     if (!runId || tab !== 'audit') return
     let active = true
     const refresh = () => { if (active) void reloadReport().catch((reason) => { if (active) fail(reason) }) }
@@ -173,6 +215,34 @@ function App() {
     current.current.run = ''
     setSource(undefined); setDocumentSource(undefined)
     setProjectId(id); setRunId(''); setReport(undefined); setDocuments([]); setRuns([]); setError(''); setTab('overview')
+  }
+
+  async function importPdfs(fields: FormData) {
+    const session = current.current.session
+    const total = fields.getAll('files').length
+    let confirmed: readonly UploadResult[] = []
+    const updateUpload = (upload: PdfUpload) => {
+      if (current.current.session === session) setPdfUploads((uploads) => ({...uploads, [projectId]: upload}))
+    }
+    updateUpload({progress: {checked: 0, total}})
+    try {
+      const result = await uploadFiles(projectId, '/projects/' + projectId + '/documents', token, fields,
+        (checked, total, received) => {
+          confirmed = received
+          updateUpload({progress: {checked, total}})
+        })
+      if (current.current.session === session) await reloadDocuments().catch(() => undefined)
+      updateUpload({message: pdfUploadSummary(result)})
+      return true
+    } catch (reason) {
+      const error = reason instanceof Error ? reason.message : 'Não foi possível importar os PDFs.'
+      if (confirmed.length) {
+        updateUpload({error: `Envio interrompido · ${confirmed.length} de ${total} arquivos verificados. ${error}`,
+          message: pdfUploadSummary(confirmed)})
+      } else updateUpload({error})
+      if (current.current.session === session) void reloadDocuments().catch(() => undefined)
+      return false
+    }
   }
 
   async function makeProject(event: FormEvent<HTMLFormElement>) {
@@ -237,6 +307,8 @@ function App() {
   </div></main>
 
   const chatOpen = Boolean(project && tab === 'chat')
+  const refreshError = ['overview', 'library', 'audit', 'deep', 'revisions'].includes(tab) ? documentsRefreshError : undefined
+  const auditRefreshError = tab === 'overview' || tab === 'audit' ? runsRefreshError : undefined
   const articleCount = documents.filter((item) => item.kind === 'article' && item.status === 'ready').length
   function navigate(target: Tab) {
     if (target === 'audit' || tab === 'audit') closeRun()
@@ -273,13 +345,16 @@ function App() {
         <button className={tab === 'settings' ? 'nav-active' : ''} aria-current={tab === 'settings' ? 'page' : undefined}
           onClick={() => navigate('settings')}><Settings2 size={17}/> Configurações</button>
         <button disabled={creatingProject} onClick={() => {
-          sessionStorage.removeItem('thesys-token'); setToken(''); setNewProject(false); chooseProject(''); setProjects([])
+          current.current.session++
+          sessionStorage.removeItem('thesys-token'); setToken(''); setNewProject(false); chooseProject(''); setProjects([]); setPdfUploads({})
         }}><LogOut size={17}/> Sair</button>
       </div>
     </aside>
     <main className="main" id="conteudo-principal" tabIndex={-1}>
       <div className={chatOpen ? 'content content-chat' : 'content'}>
         {error && <div className="notice error" role="alert">{error}<button className="icon" onClick={() => setError('')} aria-label="Fechar aviso"><X size={16}/></button></div>}
+        {refreshError && <p className="notice error" role="alert">{refreshError}</p>}
+        {auditRefreshError && auditRefreshError !== refreshError && <p className="notice error" role="alert">{auditRefreshError}</p>}
         {newProject && <Panel title="Novo projeto" action={<button className="icon" onClick={() => setNewProject(false)} disabled={creatingProject} aria-label="Fechar"><X size={18}/></button>}>
           <form className="inline-form" onSubmit={makeProject}>
             <label>Nome do projeto<input name="name" maxLength={100} required readOnly={creatingProject} autoFocus/></label>
@@ -295,7 +370,8 @@ function App() {
           }}/>
         : !project ? <section className="empty large"><Mark/><h1>Seu espaço de pesquisa</h1><p>Crie um projeto para organizar suas fontes e auditar a tese.</p><button className="primary" onClick={() => setNewProject(true)}><Plus size={17}/> Criar projeto</button></section>
         : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={navigate} openRun={openRun}/>
-        : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reload} fail={fail} open={setSource}
+        : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reloadDocuments} fail={fail} open={setSource}
+          upload={pdfUploads[projectId]} importPdfs={importPdfs}
           compare={() => navigate('revisions')}/>
         : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}/>
         : tab === 'deep' ? null
@@ -342,6 +418,15 @@ function Overview({project, documents, runs, go, openRun}: {
 }
 
 type Fail = (reason: unknown) => void
+const pdfStatusLabels: {state: string; label: string; singular?: string; alwaysShow?: boolean}[] = [
+  {state: 'ready', label: 'processados', singular: 'processado', alwaysShow: true},
+  {state: 'queued', label: 'na fila', alwaysShow: true},
+  {state: 'running', label: 'em processamento', alwaysShow: true},
+  {state: 'cancelling', label: 'cancelando'},
+  {state: 'cancelled', label: 'cancelados', singular: 'cancelado'},
+  {state: 'failed', label: 'com falha'},
+  {state: 'paused', label: 'pausados', singular: 'pausado'},
+]
 const searchForm = (value: string) => value.toLocaleLowerCase('pt-BR').normalize('NFD')
   .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
@@ -350,9 +435,9 @@ function libraryTitle(doc: Document) {
   return title && !['untitled', 'sem titulo'].includes(searchForm(title)) ? title : doc.name
 }
 
-function Library({project, documents, token, refresh, fail, open, compare}: {
+function Library({project, documents, token, refresh, fail, open, compare, upload, importPdfs}: {
   project: Project; documents: Document[]; token: string; refresh: () => Promise<void>; fail: Fail; open: (source: Source) => void
-  compare: () => void
+  compare: () => void; upload?: PdfUpload; importPdfs: (fields: FormData) => Promise<boolean>
 }) {
   const [filter, setFilter] = useState('')
   const [kind, setKind] = useState('article')
@@ -361,12 +446,18 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [shownKind, setShownKind] = useState<'all' | 'article' | 'thesis'>('all')
   const [shownLanguage, setShownLanguage] = useState('')
   const [shownStatus, setShownStatus] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [savingText, setSavingText] = useState(false)
   const [fileCount, setFileCount] = useState(0)
   const [editing, setEditing] = useState<string>()
   const [changingDocuments, setChangingDocuments] = useState<string[]>([])
   const searchInput = useRef<HTMLInputElement>(null)
-  const pendingPdfs = documents.filter((doc) => doc.format === 'pdf' && activeDocumentStates.includes(doc.status)).length
+  const pdfCounts = new Map<string, number>()
+  for (const doc of documents) {
+    if (doc.format === 'pdf') pdfCounts.set(doc.status, (pdfCounts.get(doc.status) ?? 0) + 1)
+  }
+  const pendingPdfs = activeDocumentStates.reduce((count, state) => count + (pdfCounts.get(state) ?? 0), 0)
+  const uploadProgress = upload?.progress
+  const busy = savingText || Boolean(uploadProgress)
   const tooManyFiles = fileCount > maxLibraryPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
   const filtersActive = Boolean(query.length || shownKind !== 'all' || shownLanguage || shownStatus)
@@ -381,25 +472,10 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
     event.preventDefault()
     if (busy || pendingPdfs || tooManyFiles) return
     const form = event.currentTarget
-    const data = new FormData(form)
-    setBusy(true); setMessage('')
-    try {
-      const result = await uploadFiles(project.id, '/projects/' + project.id + '/documents', token, data,
-        (sent, total) => setMessage(`${sent}/${total} arquivos enviados.`))
-      const failures = result.filter((doc) => doc.error)
-      const duplicates = result.filter((doc) => doc.duplicate).length
-      const accepted = result.length - failures.length - duplicates
-      const allDuplicates = duplicates > 0 && duplicates === result.length
-      const summary = allDuplicates
-        ? (duplicates === 1 ? 'Este PDF já está na biblioteca.' : `Os ${duplicates} PDFs selecionados já estão na biblioteca.`)
-        : `${accepted} na fila · ${duplicates} ${duplicates === 1 ? 'duplicado' : 'duplicados'} · `
-          + `${failures.length} ${failures.length === 1 ? 'recusado' : 'recusados'}`
-      setMessage([summary, ...failures.map((doc) => doc.name + ' · ' + doc.error)].join('\n'))
+    if (await importPdfs(new FormData(form))) {
       form.reset()
       setFileCount(0)
-      await refresh()
-    } catch (reason) { fail(reason); await refresh().catch(() => undefined) }
-    finally { setBusy(false) }
+    }
   }
 
   async function changeProcessing(document: string, action: 'cancel' | 'reprocess') {
@@ -424,6 +500,15 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
         <button className="secondary" onClick={compare}><GitCompareArrows size={17}/> Comparar versões</button>}
     </div>
     <Panel title="Adicionar documentos">
+      <div className="pdf-status" role="status" aria-atomic="true">
+        <strong>PDFs do projeto</strong>
+        <ul>
+          {pdfStatusLabels.map(({state, label, singular, alwaysShow}) => {
+            const count = pdfCounts.get(state) ?? 0
+            return (alwaysShow || count > 0) && <li key={state}><strong>{count}</strong> {count === 1 ? singular ?? label : label}</li>
+          })}
+        </ul>
+      </div>
       <div className="mode-select" role="group" aria-label="Forma de importação">
         <button className="secondary" aria-pressed={entryMode === 'pdf'} disabled={busy} onClick={() => setEntryMode('pdf')}>Arquivos PDF</button>
         <button className="secondary" aria-pressed={entryMode === 'text'} disabled={busy} onClick={() => { setEntryMode('text'); setFileCount(0) }}>Colar texto da tese</button>
@@ -436,31 +521,36 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
             onChange={(event) => setFileCount(event.currentTarget.files?.length ?? 0)}/></label>
           <small id="upload-limit">Até {maxLibraryPdfs} PDFs por lote.</small>
           {tooManyFiles && <p className="notice error" role="alert">Selecione até {maxLibraryPdfs} PDFs. Você selecionou {fileCount}.</p>}
-          {pendingPdfs > 0 && <p className="notice" role="status">
+          {uploadProgress ? <div className="pdf-upload-progress">
+            <span role="status">Envio em andamento · {uploadProgress.checked} de {uploadProgress.total} verificados</span>
+            <progress aria-label="Arquivos verificados no envio" value={uploadProgress.checked} max={uploadProgress.total}/>
+          </div> : pendingPdfs > 0 && <p className="notice" role="status">
             {pendingPdfs} {pendingPdfs === 1 ? 'PDF pendente' : 'PDFs pendentes'}. Aguarde o processamento para enviar outro lote.
           </p>}
           <button className="primary" disabled={busy || pendingPdfs > 0 || tooManyFiles}>
-            <Upload size={16}/>{busy ? 'Enviando…' : 'Importar PDFs'}
+            <Upload size={16}/>{uploadProgress ? 'Enviando…' : 'Importar PDFs'}
           </button>
         </form>
       :
         <form className="stack" onSubmit={async (e) => {
           e.preventDefault(); const form = e.currentTarget; const data = new FormData(form)
-          setBusy(true); setMessage('')
+          setSavingText(true); setMessage('')
           try {
             const saved = await json<Document & {duplicate?: boolean}>('/projects/' + project.id + '/text', token, 'POST', Object.fromEntries(data))
             setMessage(saved.duplicate ? 'Este trecho já está na biblioteca.' : 'Trecho adicionado à fila.')
             form.reset(); await refresh()
           }
           catch (reason) { fail(reason) }
-          finally { setBusy(false) }
+          finally { setSavingText(false) }
         }}>
           <label>Título<input name="name" maxLength={180} required/></label>
           <label>Texto<textarea name="text" rows={3} maxLength={300000} required/></label>
           <button className="secondary" disabled={busy}><Plus size={16}/> Adicionar à biblioteca</button>
         </form>
       }
-      {message && <p className="notice upload-message" role="status">{message}</p>}
+      {entryMode === 'pdf' && upload?.error && <p className="notice error upload-message" role="alert">{upload.error}</p>}
+      {entryMode === 'pdf' && upload?.message && <p className="notice upload-message" role="status">{upload.message}</p>}
+      {entryMode === 'text' && message && <p className="notice upload-message" role="status">{message}</p>}
     </Panel>
     <Panel title="Documentos">
       <div className="section-flow">

@@ -109,6 +109,15 @@ h3 { font-size: 16px; font-weight: 680; }
 .notice svg { flex: none; }
 .notice.error { background: var(--danger-bg); border-color: var(--danger-line); color: var(--danger-ink); justify-content: space-between; }
 .upload-message { margin-top: 14px; white-space: pre-line; overflow-wrap: anywhere; }
+.pdf-status {
+  display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; margin-bottom: 14px;
+  padding: 8px 11px; border-radius: 8px; background: var(--subtle); color: var(--muted); font-size: 13px;
+}
+.pdf-status ul { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.pdf-status strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.pdf-status li { white-space: nowrap; }
+.pdf-upload-progress { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
+.pdf-upload-progress progress { display: block; height: 6px; max-width: 260px; }
 input, textarea, select { border: 1px solid var(--input-line); border-radius: 7px; padding: 9px 10px; font: inherit; color: var(--ink); background: var(--input); min-width: 0; max-width: 100%; }
 select { text-overflow: ellipsis; }
 input[type="file"] { max-width: 100%; }
