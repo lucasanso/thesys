@@ -71,14 +71,16 @@ def analyze_claim(run, claim):
     if not rows:
         return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.")
 
+    original_excerpt = claim.get("extraction_status") == "trecho_original"
+
     def compare(evidence, *, second_reading=False):
         result = compare_batch(run, query, evidence, purpose="deep_analysis", second_reading=second_reading,
-                               target_excerpt=claim["quote"])
+                               target_excerpt=None if original_excerpt else claim["quote"])
         uses_citation = len(cited) == 1 and any(item["document"] == cited[0] for item in result["evidence"])
         return weigh_evidence(result, uses_citation)
 
     verified_limit = {}
-    if causal and len(cited) == 1 and ids == cited:
+    if not original_excerpt and causal and len(cited) == 1 and ids == cited:
         for row in rows:
             limit = find_documented_limit(query, claim["quote"], row)
             if limit.get("explicit_limitation"):

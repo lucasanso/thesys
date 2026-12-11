@@ -377,6 +377,11 @@ def draft_claims(run, part):
         if len(claims) > len(best):
             best = claims
     location = {"document": run["document"], "page": part["page"], "start": part["start"], "end": part["end"]}
+    if not best and run["scope"].get("mode") == "deep" and not part["review"]:
+        # The local PDF coordinates remain usable even when the model cannot anchor its drafts.
+        return [{"claim_id": digest([location, "original-excerpt"]), "claim": text, "quote": text,
+                 "citation": grounded_citation(text, ""), "location": location, "extraction_review": False,
+                 "extraction_status": "trecho_original"}]
     pending = indeterminate({"claim_id": digest([location, "unlocated"]), "claim": "Conferir afirmações neste trecho",
                              "quote": text, "citation": "", "location": location,
                              "extraction_status": "localizacao_nao_confirmada"},

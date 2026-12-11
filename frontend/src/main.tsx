@@ -634,7 +634,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       {!visibleFindings.length && <div className="empty"><h3>{comparison ? 'Nenhum trecho neste filtro' : 'Nenhuma afirmação neste filtro'}</h3></div>}
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
         <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
-        <h3>{row.claim}</h3><p><strong>Justificativa</strong> {row.rationale}</p>
+        <h3>{row.extraction_status === 'trecho_original' ? 'Análise direta do trecho original' : row.claim}</h3>
+        <p><strong>Justificativa</strong> {row.rationale}</p>
         {deep && row.scope_match && row.evidence.length > 0 && <p><strong>Escopo da evidência</strong> {scopeLabels[row.scope_match]}</p>}
         {deep && row.citation_status && <p><strong>Referência no material</strong> {row.citation} · {row.citation_status} na biblioteca</p>}
         {row.confidence && <ConfidenceNote confidence={row.confidence}/>}

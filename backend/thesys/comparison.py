@@ -198,9 +198,15 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
     aliases = {str(index): row for index, row in enumerate(rows, 1)}
     payload = {"material": target, "sources": [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]}
     deep = purpose == "deep_analysis"
+    original_excerpt = deep and target_excerpt is None
+    revision = VERSION
     if deep:
-        payload["target_excerpt"] = target_excerpt or target
-    revision = f"{run['prompt']}:evidence-scope-6" if deep else VERSION
+        if original_excerpt:
+            payload["original_excerpt"] = True
+            revision = f"{run['prompt']}:original-excerpt-1"
+        else:
+            payload["target_excerpt"] = target_excerpt
+            revision = f"{run['prompt']}:evidence-scope-6"
     key, cached = cached_response(run["project"], purpose, revision, [payload, rows, second_reading])
     if cached is not None:
         return cached
@@ -223,8 +229,16 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
                    "indeterminada. Se uma fonte for muito curta, copie-a inteira. Em rationale, explique em português a relação com o material, incluindo os valores "
                    "relevantes. Seja breve. Não estime percentuais de confiança.")
     if deep:
+        target_instruction = "Confira se material está expresso em target_excerpt. "
+        if original_excerpt:
+            target_instruction = (
+                "Material é um trecho literal, possivelmente com várias afirmações. Avalie somente as afirmações "
+                "factuais que estão explícitas. Se o trecho não contiver nenhuma, use indeterminada e diga isso. "
+                "Use sustentada se a evidência cobrir todas as afirmações factuais e parcial se cobrir apenas parte. "
+                "Para uma contradição, identifique em rationale a afirmação específica e o que a fonte diz sobre ela. "
+            )
         instruction = (
-            "Confira se material está expresso em target_excerpt. Encontre a passagem mais pertinente em sources e copie "
+            target_instruction + "Encontre a passagem mais pertinente em sources e copie "
             "a frase literal com chunk_id em evidence, preservando o idioma. Em scope_checks, julgue separadamente population "
             "(quem foi estudado), measure (o que foi medido e em qual unidade) e conditions (o ensaio e suas condições). "
             "Nesses três campos, use direto se forem comparáveis, parcial se só uma parte for comparável, incompatível se "
@@ -260,7 +274,7 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
             result = {**judgment.model_dump(), "evidence": evidence}
             if deep:
                 result["scope_match"] = scope_match
-                if len(evidence) == 1:
+                if len(evidence) == 1 and not original_excerpt:
                     original = payload["target_excerpt"]
                     quote = evidence[0]["quote"]
                     original_scope, source_scope = trial_scope(original), trial_scope(quote)

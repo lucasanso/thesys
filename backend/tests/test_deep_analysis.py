@@ -148,10 +148,13 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         assert result["status"] == "completed" and result["pages_processed"] == 3
         assert len(attempts) == 5
         pending = [row for row in result["results"] if row.get("extraction_status") == "localizacao_nao_confirmada"]
-        assert {row["location"]["page"] for row in pending} == {1, 2}
+        assert {row["location"]["page"] for row in pending} == {2}
         assert all(row["verdict"] == "indeterminada" and not row["evidence"] and row["needs_review"] for row in pending)
         grounded, = [row for row in result["results"] if row["location"]["page"] == 2 and row not in pending]
         assert grounded["quote"] == valid and grounded["location"]["page"] == 2 and grounded["citation"] == ""
+        recovered, = [row for row in result["results"] if row["location"]["page"] == 1]
+        assert recovered["extraction_status"] == "trecho_original" and "10%" in recovered["quote"]
+        assert "A busca não encontrou trechos" in recovered["rationale"]
         assert invalid_claim not in client.get(report + "/export/json").text
         reused, = [row for row in result["results"] if row["location"]["page"] == 3]
         reviewed = client.put(report + f"/results/{reused['claim_id']}/review",
@@ -163,12 +166,12 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         assert worker.process_once()
         fixed = client.get(f"/audits/{created.json()['id']}/results").json()
         assert fixed["status"] == "completed" and fixed["pages_processed"] == 3
-        assert len(attempts) == 7
-        assert all("extraction_status" not in row for row in fixed["results"])
+        assert len(attempts) == 6
+        assert [row["extraction_status"] for row in fixed["results"] if row.get("extraction_status")] == ["trecho_original"]
         copied, = [row for row in fixed["results"] if row["location"]["page"] == 3]
         assert copied["review"] == reviewed
         assert [row["extraction_status"] for row in client.get(report + "/results").json()["results"]
-                if row.get("extraction_status")] == ["localizacao_nao_confirmada"] * 2
+                if row.get("extraction_status") == "localizacao_nao_confirmada"] == ["localizacao_nao_confirmada"]
 
 
 def test_six_numbered_excerpts_reach_rag_without_copying_the_target_verbatim(tmp_path, monkeypatch):
@@ -237,6 +240,86 @@ def test_six_numbered_excerpts_reach_rag_without_copying_the_target_verbatim(tmp
         assert [row["target_excerpt"] for row in exported] == excerpts
         assert all(row["scope_match"] == "direto" for row in exported)
         assert client.get(report + "/export/json").is_success
+
+
+def test_eight_unlocated_pdf_passages_reach_rag_when_reprocessed(tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch)
+    for key, value in {"LLM_MODEL": "fixture", "LLM_BASE_URL": "https://example.test/v1", "LLM_API_KEY": "local-fixture",
+                       "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
+        monkeypatch.setenv(key, value)
+    source_text = "No ensaio Marfim, a acurácia dos adultos aumentou 15% em relação ao valor inicial."
+    targets = {
+        f"Na análise {index} do ensaio Marfim, a acurácia dos adultos subiu {rate}% ante o valor inicial.":
+            "sustentada" if rate == 15 else "contraditória"
+        for index, rate in enumerate([15, 30, 15, 30, 15, 30, 15], 1)
+    }
+    targets["No ensaio Marfim, a memória dos adultos melhorou em relação ao valor inicial."] = "indeterminada"
+    compared = set()
+
+    def complete(**request):
+        payload = json.loads(request["messages"][1]["content"])
+        if "thesis_excerpt" in payload:
+            text = payload["thesis_excerpt"][0]["text"]
+            # Exercise an unusable response from the provider and invalid coordinates in valid JSON.
+            result = None if targets[text] == "sustentada" else {
+                "claims": [{"claim": "A taxa foi de 99%.", "first_span": "0", "last_span": "0", "citation": ""}]
+            }
+        else:
+            assert payload["original_excerpt"] is True and "target_excerpt" not in payload
+            text = payload["material"]
+            compared.add(text)
+            row = next(item for item in payload["sources"] if source_text in item["text"])
+            scope = {**DIRECT_SCOPE, "measure": "incompatível"} if targets[text] == "indeterminada" else DIRECT_SCOPE
+            result = {"verdict": targets[text], "rationale": "O artigo informa um aumento de 15% na acurácia.",
+                      "recommendation": "", "needs_review": False, "issue_types": [], "missing_information": [],
+                      "evidence": [{"chunk_id": row["chunk_id"], "quote": source_text}],
+                      "scope_checks": {**scope, "result_form": "outro" if targets[text] == "indeterminada" else "percentuais pontuais"}}
+        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=80, completion_tokens=20),
+                               choices=[SimpleNamespace(message=SimpleNamespace(
+                                   content=json.dumps(result) if result is not None else None))])
+
+    def old_extraction(run, part):
+        return audit.draft_claims({**run, "scope": {**run["scope"], "mode": "audit"}}, part)
+
+    monkeypatch.setattr(llm, "OpenAI", lambda **_: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=complete))))
+
+    with TestClient(api.app, headers=AUTH) as client:
+        project = client.post("/projects", json={"name": "Recuperação do documento"}).json()["id"]
+        path = f"/projects/{project}"
+        client.patch(path, json={"consent": True}).raise_for_status()
+        with pymupdf.open() as article:
+            article.new_page().insert_text((24, 40), source_text)
+            response = client.post(path + "/documents", files={"files": ("marfim.pdf", article.tobytes(), "application/pdf")})
+            article_id = response.raise_for_status().json()["documents"][0]["id"]
+        assert worker.process_once()
+        with pymupdf.open() as thesis:
+            for original in targets:
+                thesis.new_page().insert_text((24, 40), original)
+            response = client.post(path + "/analysis/documents", files={"files": ("tese.pdf", thesis.tobytes(), "application/pdf")})
+            document = response.raise_for_status().json()["documents"][0]["id"]
+        assert worker.process_once()
+        queued = client.post(path + "/analysis", json={"document": document, "material_kind": "thesis"}).raise_for_status().json()
+        original_report = f"/audits/{queued['id']}"
+        with monkeypatch.context() as historical:
+            historical.setattr(worker, "draft_claims", old_extraction)
+            assert worker.process_once()
+        previous = client.get(original_report + "/results").json()
+        assert previous["metrics"]["counts"]["indeterminada"] == 8 and not compared
+        rerun = client.post(original_report + "/retry-locations").raise_for_status().json()
+        assert worker.process_once()
+        report = client.get(f"/audits/{rerun['id']}/export/json").raise_for_status().json()
+        assert report["pages_processed"] == 8 and report["corpus_size"] == 1
+        assert report["metrics"]["coverage"] == 87.5 and compared == set(targets)
+        with db.db() as conn:
+            pages = {row["number"]: row["text"] for row in conn.execute("SELECT * FROM pages WHERE document=?", (document,))}
+        for row in report["results"]:
+            location = row["location"]
+            assert row["extraction_status"] == "trecho_original"
+            assert row["quote"] == pages[location["page"]][location["start"]:location["end"]]
+            assert row["verdict"] == targets[row["quote"]]
+            assert (row["confidence"]["score"] is None) == (row["verdict"] == "indeterminada")
+            assert row["evidence"][0]["document"] == article_id and row["evidence"][0]["quote"] == source_text
 
 
 def test_point_percentages_compare_decimal_formats_without_treating_qualified_numbers_as_exact():
