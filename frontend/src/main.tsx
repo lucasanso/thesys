@@ -62,7 +62,7 @@ function SourceLink({source, open}: {source: Source; open: (source: Source) => v
 function ConfidenceNote({confidence}: {confidence: Confidence}) {
   return <div className="analysis-confidence">
     <strong>Confiança estimada</strong>
-    <span>{confidence.score === null ? 'Não estimável' : `${confidence.score}/100 · ${confidence.level} · índice heurístico`}</span>
+    <span>{confidence.score === null ? 'Não estimável' : `${confidence.score}/100 · ${confidence.level} · ${confidence.method?.startsWith('calibrada') ? 'índice calibrado' : 'índice heurístico'}`}</span>
     <ul>{confidence.factors.map((factor) => <li key={factor}>{factor}</li>)}</ul>
   </div>
 }
@@ -99,6 +99,7 @@ function App() {
   const [source, setSource] = useState<Source>()
   const [error, setError] = useState('')
   const [newProject, setNewProject] = useState(false)
+  const [creatingProject, setCreatingProject] = useState(false)
   const [loading, setLoading] = useState(Boolean(token))
   const current = useRef({project: '', run: '', documentsRequest: 0, reportRequest: 0})
   const project = projects.find((item) => item.id === projectId)
@@ -176,13 +177,17 @@ function App() {
 
   async function makeProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const name = new FormData(event.currentTarget).get('name')
+    if (creatingProject) return
+    const name = String(new FormData(event.currentTarget).get('name') ?? '').trim()
+    if (!name) return
+    setCreatingProject(true)
     try {
       const created = await json<Project>('/projects', token, 'POST', {name})
       setProjects((old) => [...old, created])
       chooseProject(created.id)
       setNewProject(false)
     } catch (reason) { fail(reason) }
+    finally { setCreatingProject(false) }
   }
 
   function openRun(id: string) {
@@ -236,6 +241,7 @@ function App() {
   function navigate(target: Tab) {
     if (target === 'audit' || tab === 'audit') closeRun()
     setTab(target); setError('')
+    window.scrollTo(0, 0)
   }
   function reorderTabs(order: PrimaryTab[]) {
     setTabOrder(order)
@@ -243,6 +249,7 @@ function App() {
     catch { /* The order stays active for the current page. */ }
   }
   return <div className={chatOpen ? 'workspace workspace-chat' : 'workspace'}>
+    <a className="primary skip-link" href="#conteudo-principal">Pular para o conteúdo</a>
     <aside className="sidebar">
       <div className="brand"><Mark/><strong>Thesys</strong></div>
       <div className="project-select">
@@ -265,14 +272,19 @@ function App() {
       <div className="sidebar-bottom">
         <button className={tab === 'settings' ? 'nav-active' : ''} aria-current={tab === 'settings' ? 'page' : undefined}
           onClick={() => navigate('settings')}><Settings2 size={17}/> Configurações</button>
-        <button onClick={() => { sessionStorage.removeItem('thesys-token'); setToken(''); chooseProject(''); setProjects([]) }}><LogOut size={17}/> Sair</button>
+        <button disabled={creatingProject} onClick={() => {
+          sessionStorage.removeItem('thesys-token'); setToken(''); setNewProject(false); chooseProject(''); setProjects([])
+        }}><LogOut size={17}/> Sair</button>
       </div>
     </aside>
-    <main className="main">
+    <main className="main" id="conteudo-principal" tabIndex={-1}>
       <div className={chatOpen ? 'content content-chat' : 'content'}>
         {error && <div className="notice error" role="alert">{error}<button className="icon" onClick={() => setError('')} aria-label="Fechar aviso"><X size={16}/></button></div>}
-        {newProject && <Panel title="Novo projeto" action={<button className="icon" onClick={() => setNewProject(false)} aria-label="Fechar"><X size={18}/></button>}>
-          <form className="inline-form" onSubmit={makeProject}><label>Nome do projeto<input name="name" maxLength={100} required autoFocus/></label><button className="primary">Criar projeto</button></form>
+        {newProject && <Panel title="Novo projeto" action={<button className="icon" onClick={() => setNewProject(false)} disabled={creatingProject} aria-label="Fechar"><X size={18}/></button>}>
+          <form className="inline-form" onSubmit={makeProject}>
+            <label>Nome do projeto<input name="name" maxLength={100} required readOnly={creatingProject} autoFocus/></label>
+            <button className="primary" disabled={creatingProject}>{creatingProject ? 'Criando…' : 'Criar projeto'}</button>
+          </form>
         </Panel>}
         {tab === 'tutorial' ? <Tutorial/>
         : tab === 'settings' ? <Settings key={projectId} project={project} token={token} fail={fail} tabOrder={tabOrder} reorderTabs={reorderTabs}
@@ -353,9 +365,11 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [fileCount, setFileCount] = useState(0)
   const [editing, setEditing] = useState<string>()
   const [changingDocuments, setChangingDocuments] = useState<string[]>([])
+  const searchInput = useRef<HTMLInputElement>(null)
   const pendingPdfs = documents.filter((doc) => doc.format === 'pdf' && activeDocumentStates.includes(doc.status)).length
   const tooManyFiles = fileCount > maxLibraryPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
+  const filtersActive = Boolean(query.length || shownKind !== 'all' || shownLanguage || shownStatus)
   const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
     (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) && (!shownStatus || doc.status === shownStatus) &&
     [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, String(doc.metadata.year ?? '')].some((field) => {
@@ -397,6 +411,11 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
       fail(reason)
       await refresh().catch(() => undefined)
     } finally { setChangingDocuments((current) => current.filter((id) => id !== document)) }
+  }
+
+  function clearFilters() {
+    setFilter(''); setShownKind('all'); setShownLanguage(''); setShownStatus('')
+    searchInput.current?.focus()
   }
 
   return <>
@@ -443,8 +462,10 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
       }
       {message && <p className="notice upload-message" role="status">{message}</p>}
     </Panel>
-    <Panel title="Documentos" action={<div className="library-filters" role="group" aria-label="Filtros da biblioteca">
-      <input type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
+    <Panel title="Documentos">
+      <div className="section-flow">
+      <div className="library-filters" role="group" aria-label="Filtros da biblioteca">
+      <input ref={searchInput} type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
         value={filter} onChange={(e) => setFilter(e.target.value)}/>
       <select aria-label="Filtrar por tipo" value={shownKind}
         onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
@@ -460,8 +481,12 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
         <option value="cancelling">Cancelando</option><option value="cancelled">Cancelados</option>
         <option value="failed">Falharam</option><option value="paused">Pausados</option>
       </select>
-    </div>}>
-      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{query.length || shownKind !== 'all' || shownLanguage || shownStatus ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
+      </div>
+      {filtersActive && <div className="filter-summary">
+        <small role="status">{options.length} de {documents.length} documentos</small>
+        <button type="button" className="text-button" onClick={clearFilters}>Limpar filtros</button>
+      </div>}
+      {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{filtersActive ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
         : <div className="list">{options.map((doc) => <div className="entry" key={doc.id}>
           <div className="entry-row"><FileText size={19}/><div className="entry-content"><strong>{libraryTitle(doc)}</strong>
             {libraryTitle(doc) !== doc.name && <small>{doc.name}</small>}
@@ -498,6 +523,7 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
             <button className="secondary">Salvar metadados</button>
           </form>}
         </div>)}</div>}
+      </div>
     </Panel>
   </>
 }
@@ -664,6 +690,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     </Panel>}
     <Panel title={comparison ? 'Trechos analisados' : 'Afirmações'} action={<select aria-label="Filtrar por classe" value={filter} onChange={(e) => setFilter(e.target.value as Verdict | '')}>
       <option value="">Todas as classes</option>{classes.map((value) => <option key={value}>{value}</option>)}</select>}>
+      <div className="finding-controls">
       <div className="distribution">{classes.map((value) => <button data-analysis={value} aria-pressed={filter === value} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
         {value} <strong>{report.metrics.counts[value] ?? 0}</strong></button>)}</div>
       {(chapters.length > 1 || problemCounts.length > 0) && <div className="button-row">
@@ -674,8 +701,11 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           <option value="">Todos os problemas</option>{problemCounts.map(([name, count]) => <option key={name} value={name}>{name} ({count})</option>)}
         </select>}
       </div>}
-      <label className="toggle"><input type="checkbox" checked={hideTechnical} onChange={(event) => setHideTechnical(event.target.checked)}/> Esconder pendências técnicas</label>
-      <label className="toggle"><input type="checkbox" checked={pendingOnly} onChange={(event) => setPendingOnly(event.target.checked)}/> Somente pendências de revisão</label>
+      <div className="button-row">
+        <label className="toggle"><input type="checkbox" checked={hideTechnical} onChange={(event) => setHideTechnical(event.target.checked)}/> Esconder pendências técnicas</label>
+        <label className="toggle"><input type="checkbox" checked={pendingOnly} onChange={(event) => setPendingOnly(event.target.checked)}/> Somente pendências de revisão</label>
+      </div>
+      </div>
       {!visibleFindings.length && <div className="empty"><h3>{comparison ? 'Nenhum trecho neste filtro' : 'Nenhuma afirmação neste filtro'}</h3></div>}
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
         <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
@@ -713,20 +743,23 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
         {row.issue_types.length > 0 && <p><strong>Ocorrências</strong> {row.issue_types.join(', ')}</p>}
         {!!row.numbers_to_review?.length && <p><strong>Números a conferir</strong> {row.numbers_to_review.join(', ')}</p>}
         {row.complementary.length > 0 && <div className="support"><strong>Leituras complementares</strong>{row.complementary.map((item) => <SourceLink key={item.document} source={item} open={open}/>)}</div>}
-        {report.status === 'completed' && <form className="button-row" onSubmit={(event) => {
+        {report.status === 'completed' && <form className="verdict-feedback" onSubmit={(event) => {
           event.preventDefault()
           const form = event.currentTarget
           const button = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
-          void vote(row, button?.value === 'agree', String(new FormData(form).get('source') ?? ''))
+          if (button?.value !== 'agree' && button?.value !== 'disagree') return
+          void vote(row, button.value === 'agree', String(new FormData(form).get('source') ?? ''))
         }}>
           <label>Fonte verificada na biblioteca<select name="source" defaultValue={
             row.feedback?.source_present === true ? 'yes' : row.feedback?.source_present === false ? 'no' : ''}>
             <option value="">Não avaliada</option><option value="yes">Presente</option><option value="no">Ausente</option>
           </select></label>
-          <button className="secondary" value="agree" aria-pressed={row.feedback?.agree === true}>Concordo</button>
-          <button className="secondary" value="disagree" aria-pressed={row.feedback?.agree === false}>Discordo</button>
+          <div className="button-row">
+            <button className="secondary" value="agree" aria-pressed={row.feedback?.agree === true}>Concordo</button>
+            <button className="secondary" value="disagree" aria-pressed={row.feedback?.agree === false}>Discordo</button>
+          </div>
         </form>}
-        <details><summary>{row.review ? <>Revisado · <VerdictBadge verdict={row.review.verdict}/></> : 'Registrar revisão humana'}</summary>
+        <details className="details-card"><summary>{row.review ? <>Revisado · <VerdictBadge verdict={row.review.verdict}/></> : 'Registrar revisão humana'}</summary>
           <form className="stack" onSubmit={async (event) => {
             event.preventDefault(); const data = new FormData(event.currentTarget)
             const document = data.get('document')
@@ -890,6 +923,8 @@ function Chat({project, token, fail, open}: {
   const [action, setAction] = useState<ChatAction>('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [loadingHistory, setLoadingHistory] = useState(true)
+  const [historyError, setHistoryError] = useState('')
+  const [historyAttempt, setHistoryAttempt] = useState(0)
   const [sendError, setSendError] = useState('')
   const [archiving, setArchiving] = useState(false)
   const [showSources, setShowSources] = useState(false)
@@ -905,7 +940,7 @@ function Chat({project, token, fail, open}: {
   const answerRequest = useRef<AbortController>(null)
   const busy = Boolean(pendingQuestion)
   const pendingSources = sources.some((source) => source.status === 'queued' || source.status === 'running')
-  const canSend = !busy && !loadingHistory && !archiving && !importing && !pendingSources && Boolean(question.trim())
+  const canSend = Boolean(session && question.trim()) && !busy && !loadingHistory && !archiving && !importing && !pendingSources
   const path = '/projects/' + project.id + '/chat'
   useEffect(() => () => { answerRequest.current?.abort() }, [])
   const readConversation = useCallback(async () => {
@@ -913,10 +948,13 @@ function Chat({project, token, fail, open}: {
     return {session: response.headers.get(chatSessionHeader) ?? '', items: await response.json() as Conversation[]}
   }, [path, token])
   useEffect(() => { let active = true; void readConversation().then((conversation) => {
-    if (active) { setItems(conversation.items); setSession(conversation.session) }
-  }).catch((reason) => { if (active) fail(reason) }).finally(() => {
+    if (!conversation.session) throw new Error('A sessão da conversa não foi recebida.')
+    if (active) { setItems(conversation.items); setSession(conversation.session); setHistoryError('') }
+  }).catch((reason) => {
+    if (active) setHistoryError(reason instanceof Error ? reason.message : 'Não foi possível abrir a conversa.')
+  }).finally(() => {
     if (active) setLoadingHistory(false)
-  }); return () => { active = false } }, [readConversation, fail])
+  }); return () => { active = false } }, [readConversation, historyAttempt])
   const readSources = useCallback(async () => {
     const response = await request(path + '/sources', token, {headers: {[chatSessionHeader]: session}})
     return await response.json() as Document[]
@@ -1015,6 +1053,12 @@ function Chat({project, token, fail, open}: {
       followLatest.current = scrollHeight - scrollTop - clientHeight < 64
     }}>
       {loadingHistory ? <p className="chat-empty" role="status">Carregando conversa…</p>
+        : historyError ? <div className="chat-empty">
+          <p role="alert">{historyError}</p>
+          <button type="button" className="secondary" onClick={() => {
+            setLoadingHistory(true); setHistoryAttempt((attempt) => attempt + 1)
+          }}>Tentar carregar a conversa</button>
+        </div>
         : !items.length && !busy && <div className="chat-empty">
           <Mark/><h2>Como posso ajudar?</h2><p>Faça perguntas, peça sugestões ou trabalhe em um texto.</p>
         </div>}
@@ -1042,9 +1086,10 @@ function Chat({project, token, fail, open}: {
             <button ref={sourceButton} className="secondary composer-sources" type="button" onClick={(event) => {
               const pointer = event.nativeEvent instanceof PointerEvent ? event.nativeEvent.pointerType : ''
               setShowSources((visible) => pointer === 'mouse' || !visible)
-            }} aria-expanded={showSources} aria-controls="chat-sources"><Paperclip size={16}/> Fontes</button>
+            }} aria-expanded={showSources} aria-controls={showSources ? 'chat-sources' : undefined}><Paperclip size={16}/> Fontes</button>
             {showSources && <ChatSources key={session} project={project.id} path={path} token={token} session={session} sources={sources}
               text={sourceText} setText={setSourceText} disabled={!session || archiving} busy={importing} setBusy={setImporting}
+              close={() => { setShowSources(false); sourceButton.current?.focus() }}
               changed={async (close) => {
                 if (close) {
                   setShowSources(false)

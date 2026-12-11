@@ -59,6 +59,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
       - name: Definir imagens da revisão
         run: |
           repository="${GITHUB_REPOSITORY,,}"
@@ -77,6 +80,14 @@ jobs:
           docker build --label "org.opencontainers.image.source=$source_url" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag "$THESYS_WEB_IMAGE:$THESYS_IMAGE_TAG" frontend
+      - name: Instalar ferramentas de teste de interface
+        run: |
+          python -m venv "$RUNNER_TEMP/thesys-ui"
+          browser_python="$RUNNER_TEMP/thesys-ui/bin/python"
+          "$browser_python" -m pip install playwright==1.66.0 PyMuPDF==2.2
+          "$browser_python" -m playwright install --with-deps chromium firefox
+          npm pack --silent --pack-destination "$RUNNER_TEMP" axe-core@4.10.3
+          tar -xOf "$RUNNER_TEMP/axe-core-4.10.3.tgz" package/axe.min.js > "$RUNNER_TEMP/axe.min.js"
       - name: Verificar frontend, API e worker em execução
         run: |
           umask 077
@@ -87,6 +98,13 @@ jobs:
           docker compose -p thesys-ci -f compose.yaml -f deploy/compose.registry.yaml \
             up --detach --no-build --pull missing --wait --wait-timeout 90
           python3 deploy/check_release.py
+          THESYS_TEST_APP_TOKEN="$THESYS_SMOKE_TOKEN" "$RUNNER_TEMP/thesys-ui/bin/python" -u \
+            backend/tests/check_research_workflow.py --url http://127.0.0.1:8080/ --artifacts "$RUNNER_TEMP/thesys-research"
+      - name: Verificar layout e acessibilidade nos navegadores
+        run: |
+          browser_python="$RUNNER_TEMP/thesys-ui/bin/python"
+          "$browser_python" -u backend/tests/check_ui_layout.py --url http://127.0.0.1:8080/ --axe "$RUNNER_TEMP/axe.min.js"
+          "$browser_python" -u backend/tests/check_ui_layout.py --url http://127.0.0.1:8080/ --firefox
       - name: Coletar logs em caso de falha
         if: failure()
         run: docker compose -p thesys-ci -f compose.yaml -f deploy/compose.registry.yaml logs --tail 100

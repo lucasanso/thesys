@@ -1,5 +1,5 @@
 import {useState, type FormEvent} from 'react'
-import {FileText, Upload} from 'lucide-react'
+import {FileText, Upload, X} from 'lucide-react'
 import {chatSessionHeader, request, uploadFiles, type Document, type Source, type UploadResult} from './client'
 
 export const chatTextLimit = 3000
@@ -16,9 +16,9 @@ export function ChatSourceList({sources, open}: {sources: Document[]; open: (sou
   </li>)}</ul>
 }
 
-export function ChatSources({project, path, token, session, sources, text, setText, disabled, busy, setBusy, changed, open}: {
+export function ChatSources({project, path, token, session, sources, text, setText, disabled, busy, setBusy, changed, open, close}: {
   project: string; path: string; token: string; session: string; sources: Document[]; text: string; setText: (text: string) => void;
-  disabled: boolean; busy: boolean; setBusy: (busy: boolean) => void; changed: (close: boolean) => Promise<void>; open: (source: Source) => void;
+  disabled: boolean; busy: boolean; setBusy: (busy: boolean) => void; changed: (close: boolean) => Promise<void>; open: (source: Source) => void; close: () => void
 }) {
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
@@ -53,6 +53,10 @@ export function ChatSources({project, path, token, session, sources, text, setTe
   }
 
   return <section className="chat-sources" id="chat-sources" aria-label="Fontes desta conversa">
+    <div className="panel-head">
+      <h2>Fontes</h2>
+      <button type="button" className="icon" aria-label="Fechar fontes" onClick={close}><X size={17}/></button>
+    </div>
     <p>O texto colado vale para a próxima mensagem. PDFs e DOCX ficam nesta conversa.</p>
     <form className="chat-source-import" onSubmit={(event) => void submit(event, 'files')}>
       <label>Arquivos PDF ou DOCX<input name="files" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple required disabled={disabled || busy}/></label>

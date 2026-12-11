@@ -40,7 +40,7 @@ Em **Configurações**, escolha o tema **Claro**, **Escuro** ou **Sistema**. Em 
 
 ## Imagens publicadas no GitHub
 
-O GitHub Actions testa o backend com Qdrant, constrói os contêineres de produção e verifica a comunicação entre frontend, API e worker. Cada atualização validada da `main` publica `ghcr.io/lucasanso/thesys-backend` e `ghcr.io/lucasanso/thesys-web` com a tag `sha-<commit>` e promove a revisão atual para a tag `main`.
+O GitHub Actions testa o backend com Qdrant, constrói os contêineres de produção e verifica os fluxos de pesquisa, o layout e a acessibilidade no navegador. Cada atualização validada da `main` publica `ghcr.io/lucasanso/thesys-backend` e `ghcr.io/lucasanso/thesys-web` com a tag `sha-<commit>` e promove a revisão atual para a tag `main`.
 
 Com o `.env` já configurado para Docker, use as imagens publicadas na mesma pasta da instalação. Caso o registro exija autenticação, entre no GHCR com uma conta que tenha acesso aos pacotes.
 
@@ -137,6 +137,23 @@ cd frontend
 npm ci
 npm run dev
 npm run build
+```
+
+### Testar a interface
+
+Com uma instância de teste rodando na porta 8080, os comandos abaixo exercitam os temas claro e escuro em oito tamanhos de tela. O teste intercepta as chamadas à API e usa documentos sintéticos.
+
+```sh
+pip install playwright==1.66.0 PyMuPDF==2.2
+python -m playwright install chromium firefox
+python backend/tests/check_ui_layout.py --url http://127.0.0.1:8080/
+python backend/tests/check_ui_layout.py --url http://127.0.0.1:8080/ --firefox
+```
+
+Para testar o fluxo completo com API e worker, exporte `THESYS_TEST_APP_TOKEN` com o token de um usuário de teste. O roteiro cria e exclui um projeto sintético desse usuário.
+
+```sh
+python backend/tests/check_research_workflow.py --url http://127.0.0.1:8080/ --artifacts /tmp/thesys-workflow
 ```
 
 ## Operação e privacidade

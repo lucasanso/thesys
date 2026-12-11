@@ -89,7 +89,7 @@ export function RevisionComparison({projectId, token, documents, open}: {
     <div className="page-heading"><div><h1>Comparar versões</h1><p>Veja o que mudou entre dois documentos da tese.</p></div></div>
     <section className="panel">
       {versions.length < 2 ? <p className="notice">Importe duas versões da tese na Biblioteca para começar.</p> :
-        <form className="stack" onSubmit={submit} onChange={() => setComparison(undefined)}>
+        <form className="stack revision-form" onSubmit={submit} onChange={() => { setComparison(undefined); setError('') }}>
           <fieldset disabled={busy} className="columns revision-inputs">
             <VersionFields side="before" title="Versão original" documents={versions}/>
             <VersionFields side="after" title="Versão revisada" documents={versions}/>

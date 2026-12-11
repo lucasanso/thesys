@@ -54,7 +54,12 @@ export function ThesisSections({project, documents, articles, token, preview, op
   }, [documentId, sectionPath, token])
 
   function chooseDocument(id: string) {
+    if (id === documentId) return
     setDocumentId(id); setTotal(0); setDrafts([]); setSelected(''); setError(''); setFeedback(''); setPrepared(undefined)
+  }
+  function chooseSection(id: string) {
+    if (id === selected) return
+    setSelected(id); setPrepared(undefined)
   }
   function showPage(page: number) {
     if (document) preview({document: document.id, name: document.name, page, format: 'pdf'})
@@ -63,7 +68,13 @@ export function ThesisSections({project, documents, articles, token, preview, op
     const id = crypto.randomUUID()
     const title = ['Introdução', 'Desenvolvimento', 'Conclusão', 'Referências'].find((item) =>
       !drafts.some((draft) => draft.title === item)) ?? ''
-    setDrafts((current) => [...current, {id, title, pages: ''}]); setSelected(id); setFeedback('')
+    setDrafts((current) => [...current, {id, title, pages: ''}]); chooseSection(id); setFeedback('')
+  }
+  function removeSection(id: string) {
+    const remaining = drafts.filter((item) => item.id !== id)
+    setDrafts(remaining)
+    if (selected === id) setSelected(remaining[0]?.id ?? '')
+    setPrepared(undefined); setFeedback('')
   }
   function updateSection(id: string, key: 'title' | 'pages', value: string) {
     setDrafts((current) => current.map((draft) => draft.id === id ? {...draft, [key]: value} : draft))
@@ -137,13 +148,13 @@ export function ThesisSections({project, documents, articles, token, preview, op
     for (let page = range.first; page <= range.last; page++) allocated.add(page)
     return {id: draft.id, title: draft.title, ...range}
   }))
-  return <section className="panel stack" aria-label="Editor de seções da tese">
+  return <section className="panel section-flow" aria-label="Editor de seções da tese">
     <h2>Seções da tese</h2>
     <label>PDF da tese<select value={documentId} disabled={Boolean(progress)} onChange={(event) => chooseDocument(event.target.value)}>
       <option value="">Selecione um PDF da biblioteca</option>
       {documents.filter((item) => item.format === 'pdf' && item.status === 'ready').map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
     </select></label>
-    <details><summary>Enviar PDF da tese</summary>
+    <details className="details-card"><summary>Enviar PDF da tese</summary>
       <form className="stack" onSubmit={(event) => void upload(event)}>
         <label>Arquivo PDF<input type="file" name="files" accept=".pdf,application/pdf" required disabled={Boolean(progress)}/></label>
         <button className="secondary" disabled={Boolean(progress)}><Upload size={16}/> Importar PDF</button>
@@ -155,25 +166,25 @@ export function ThesisSections({project, documents, articles, token, preview, op
           <button className="text-button" onClick={() => showPage(1)}><Eye size={16}/> Abrir PDF</button>
         </div>
         <div className="thesis-map-track" aria-label="Mapa de páginas do PDF">{bands.map((band, index) =>
-          <button key={`${band.id}-${index}`} type="button" aria-pressed={selected === band.id}
+          <button key={`${band.id}-${index}`} type="button" aria-pressed={selected === band.id} disabled={Boolean(progress)}
             aria-label={`${band.title || 'Seção'} · páginas ${band.first} a ${band.last}`}
             title={`${band.title || 'Seção'} · páginas ${band.first} a ${band.last}`}
             style={{left: `${100 * (band.first - 1) / total}%`, width: `${100 * (band.last - band.first + 1) / total}%`}}
-            onClick={() => setSelected(band.id)}/>)}</div>
+            onClick={() => chooseSection(band.id)}/>)}</div>
         <div className="thesis-map-scale"><small>Página 1</small><small>Página {total}</small></div>
       </div>
       <p>Use intervalos como 1–12 ou 15–18, 21–23. Os nomes sugeridos seguem a estrutura geral da USP e podem ser editados. <a className="text-button" href={guide} target="_blank" rel="noreferrer">Diretrizes da USP <ArrowRight size={13}/></a></p>
       <datalist id="thesis-section-titles">{suggestions.map((name) => <option key={name} value={name}/>)}</datalist>
       <div className="thesis-section-list">{drafts.map((draft, index) => {
         const first = rangesFor(draft.pages, total)[0]?.first
-        return <article className="thesis-card" key={draft.id} data-selected={selected === draft.id} onFocus={() => setSelected(draft.id)}>
+        return <article className="thesis-card" key={draft.id} data-selected={selected === draft.id}>
           <label>Nome da seção<input value={draft.title} list="thesis-section-titles" maxLength={120} disabled={Boolean(progress)} onChange={(event) => updateSection(draft.id, 'title', event.target.value)}/></label>
           <label>Páginas<input value={draft.pages} placeholder="1–12" maxLength={800} disabled={Boolean(progress)} onChange={(event) => updateSection(draft.id, 'pages', event.target.value)}/></label>
           <div className="button-row">
-            <label className="toggle"><input type="radio" name="selected-thesis-section" checked={selected === draft.id}
-              onChange={() => setSelected(draft.id)}/> Selecionar</label>
+            <label className="toggle"><input type="radio" name="selected-thesis-section" checked={selected === draft.id} disabled={Boolean(progress)}
+              onChange={() => chooseSection(draft.id)}/> Selecionar</label>
             <button className="text-button" disabled={!first} onClick={() => showPage(first ?? 1)}>Ver página</button>
-            <button className="icon" type="button" aria-label={`Remover seção ${index + 1}`} disabled={Boolean(progress)} onClick={() => { setDrafts((items) => items.filter((item) => item.id !== draft.id)); setFeedback('') }}><X size={16}/></button>
+            <button className="icon" type="button" aria-label={`Remover seção ${index + 1}`} disabled={Boolean(progress)} onClick={() => removeSection(draft.id)}><X size={16}/></button>
           </div>
         </article>
       })}</div>

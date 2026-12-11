@@ -40,7 +40,7 @@ export function PilotPanel({pilot, audit, token, saved}: {pilot: Pilot; audit: s
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Falha ao registrar o piloto.') }
     finally { setBusy(false) }
   }
-  return <details>
+  return <details className="details-card">
     <summary>Medições do piloto</summary>
     <div className="stack">
       <p>{pilot.sample} respostas de revisão · {pilot.conclusive_reviewed} vereditos conclusivos avaliados · {pilot.ece_sample} no cálculo de calibração</p>
