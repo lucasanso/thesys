@@ -112,9 +112,22 @@ CLAIM = {"claim": "O treino reduz quedas.", "quote": "O treino reduz quedas (Sil
          "citation": "(Silva, 2020)", "location": {"page": 1}, "extraction_review": False}
 
 
-def test_uncited_claim_gets_its_own_class(run):
+def test_uncited_claim_without_library_support_gets_its_own_class(run, monkeypatch):
+    monkeypatch.setattr(judgment, "judge", lambda *args, **kwargs: (None, "sem evidência"))
     result = judgment.audit_claim(run, {**CLAIM, "citation": ""})
     assert result["verdict"] == "sem referência" and result["complementary"]
+
+
+def test_uncited_claim_is_classified_against_the_library(run, monkeypatch):
+    monkeypatch.setattr(judgment, "judge", lambda run, claim, rows, expanded, **kwargs: (
+        answer("sustentada", rows[0]["document"]), None))
+    result = judgment.audit_claim(run, {**CLAIM, "citation": ""})
+    assert result["verdict"] == "sustentada" and result["citation_status"] == "sem citação"
+    assert "sem referência" in result["issue_types"] and result["needs_review"]
+    assert result["recommendation"].startswith("Cite a fonte") and "Estudo A" in result["recommendation"]
+    report = metrics([result, {"verdict": "sustentada"}])
+    assert report["iff"] == 100 and report["verified"] == 1 and report["uncited_evaluated"] == 1
+    assert report["integrity"] == 50
 
 
 def test_ambiguous_reference_is_resolved_by_content(run, monkeypatch):
@@ -271,3 +284,20 @@ def test_inference_hints_reach_the_judge_and_check_the_evidence(run, monkeypatch
     assert sent["payload"]["cited_evidence"][0]["inference_hint"]["entails"]["probability"] == .95
     assert "inference_hint" in sent["instruction"] and result["verdict"] == "sustentada"
     assert nli.evidence_agreement("x", ["trecho contrário"]) == (0.01, 0.97)
+
+
+def test_reranker_scores_are_cached_and_only_the_head_is_reranked(monkeypatch):
+    from thesys import retrieval
+    scored = []
+
+    class Fake:
+        def rerank(self, query, texts, batch_size):
+            scored.extend(texts)
+            return (float(len(text)) for text in texts)
+
+    monkeypatch.setattr(retrieval, "reranker", lambda: Fake())
+    monkeypatch.setattr(retrieval, "_SCORES", retrieval.OrderedDict())
+    rows = [{"text": "x" * (index + 1)} for index in range(15)]
+    assert retrieval.rerank_scores("q", rows[:12]) == [float(index + 1) for index in range(12)]
+    retrieval.rerank_scores("q", rows)
+    assert len(scored) == 15 and retrieval.take_stats()["rerank"]["n"] == 15

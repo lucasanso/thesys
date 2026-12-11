@@ -732,7 +732,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       </div>
     </Panel> : <div className="cards">
       <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.verified} afirmações no denominador</small></div>
-      {report.metrics.integrity !== undefined && <div className="metric"><span>Integridade das citações</span><strong>{percent(report.metrics.integrity)}</strong><small>Inclui fontes fora do escopo e afirmações sem referência ({report.metrics.assessed ?? 0})</small></div>}
+      {report.metrics.integrity !== undefined && <div className="metric"><span>Integridade das citações</span><strong>{percent(report.metrics.integrity)}</strong><small>Inclui fontes fora do escopo e afirmações sem referência ({report.metrics.assessed ?? 0}){report.metrics.uncited_evaluated ? `; ${report.metrics.uncited_evaluated} sem citação avaliadas na biblioteca` : ''}</small></div>}
       <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified} de {report.metrics.total} afirmações</small></div>
       <div className="metric"><span>Páginas processadas</span><strong>{report.pages_processed}/{report.pages_in_scope}</strong><small>{report.pending_review} pendências de revisão</small></div>
     </div>}
