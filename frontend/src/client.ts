@@ -25,6 +25,7 @@ export type Finding = {
   location: {page: number; document: string; start?: number; end?: number}
   issue_types: string[]; recommendation: string; evidence: Source[]; citation: string; complementary: Source[]
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]; citation_status?: string
+  hallucination_risk?: 'alta' | 'moderada' | null; hallucination_signals?: {code: string; label: string}[]
   extraction_status?: 'localizacao_nao_confirmada' | 'sem_afirmacao' | 'sem_citacao' | 'trecho_original'
   extraction_detail?: string; extraction_issue?: string; part?: number; chapter?: string
   readings?: {verdict: Verdict; rationale: string; scope_match: string}[]
@@ -36,7 +37,7 @@ export type Finding = {
   review?: {verdict: Verdict; note: string; evidence?: Source | null; false_positive?: boolean}; missing_information: string[]
 }
 export type Report = Run & {
-  metrics: {iff: number | null; coverage: number | null; integrity?: number | null; assessed?: number; uncited_evaluated?: number; counts: Record<Verdict, number>; verified: number; total: number;
+  metrics: {iff: number | null; coverage: number | null; integrity?: number | null; assessed?: number; uncited_evaluated?: number; hallucination_risk?: {alta: number; moderada: number}; counts: Record<Verdict, number>; verified: number; total: number;
     indeterminate_reasons?: {code: string; label: string; count: number}[]}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
   usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}

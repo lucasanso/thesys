@@ -36,5 +36,7 @@ def metrics(results):
             "integrity": 100 * score / assessed if assessed else None, "assessed": assessed,
             "coverage": 100 * checked / total if total else None, "verified": verified, "total": total,
             "uncited_evaluated": len(uncited),
+            "hallucination_risk": {level: sum(result.get("hallucination_risk") == level for result in results)
+                                   for level in ("alta", "moderada")},
             "indeterminate_reasons": [{"code": code, "label": REASONS[code], "count": count}
                                       for code, count in sorted(reasons.items(), key=lambda item: -item[1])]}

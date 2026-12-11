@@ -13,3 +13,7 @@ A fidelidade às referências cobre afirmações localizadas nas fontes. A coer�
 A validação científica requer pelo menos 100 afirmações anotadas por especialistas. As metas iniciais são Recall@20 de 95%, macro-F1 de 0,85 e precisão de 95% nos alertas de contradição. A equipe deve também validar isolamento entre projetos, restauração de backup e desempenho na máquina de implantação. O resultado serve à revisão assistida por um orientador humano.
 
 A [especificação v1.2](requisitos_orientador_academico_v1_2.docx) detalha os requisitos, a arquitetura e os critérios de liberação.
+
+## Indicador de possível alucinação
+
+Cada resultado recebe `hallucination_risk` (`alta`, `moderada` ou vazio) e os sinais que o justificam: citação sem entrada nas referências da tese, fonte citada que não trata do assunto, fonte (ou biblioteca) que contradiz a afirmação, nenhum trecho que a sustente, valor numérico divergente ou ausente na fonte. Um sinal forte (referência inexistente, fonte fora do assunto, contradição da fonte citada, número divergente) ou dois sinais quaisquer tornam o risco alto. O indicador aponta conteúdo sem lastro verificável; não afirma se o texto foi escrito por pessoa ou gerado por IA.

@@ -174,7 +174,6 @@ class Scope(BaseModel):
     chapter: TRIMMED = Field(default="", max_length=120)
     bibliography: str = Field(default="", max_length=280_000)
     context: str = Field(default="", max_length=800)
-    citation_only: bool = False
 
     @model_validator(mode="after")
     def ordered(self):
@@ -197,7 +196,6 @@ class ComparisonRequest(BaseModel):
     material_kind: Literal["thesis", "article", "other"] | None = None
     language: Literal["pt", "en"] | None = None
     section_id: str | None = Field(default=None, min_length=1, max_length=100)
-    citation_only: bool = False
 
     @model_validator(mode="after")
     def distinct(self):
@@ -1047,7 +1045,7 @@ def queue_comparison(project: str, selection: ComparisonRequest, user: User,
         if selection.sources is None:
             material_kind = target["kind"] if target["kind"] in {"thesis", "article"} else "other"
             sample = "\n".join(page["text"][:3000] for page in pages[:4])
-            scope.update(mode="deep", profile_confirmed=selection.profile_confirmed, citation_only=selection.citation_only,
+            scope.update(mode="deep", profile_confirmed=selection.profile_confirmed,
                          citation_choices=citation_choices(conn, selection.document),
                          estimate=estimate_run(conn, project, len(parts)) if auto_corpus else {"parts": len(parts), "sample": 0, "cost_usd": 0, "seconds": None},
                          material_kind="thesis" if section else selection.material_kind or material_kind,

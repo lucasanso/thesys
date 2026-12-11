@@ -46,6 +46,14 @@ def prioritize_sources(rows):
     return selected + remaining
 
 
+def closest_articles(project, query, documents, limit=3):
+    found = []
+    for row in retrieve(project, query, documents, 30, 12, allow_lexical_fallback=True) if documents else []:
+        if row["document"] not in found:
+            found.append(row["document"])
+    return found[:limit]
+
+
 @query_embedding_scope
 def analyze_claim(run, claim):
     corpus = run["corpus"]
@@ -68,8 +76,9 @@ def analyze_claim(run, claim):
         finding = indeterminate(claim, reason, "referencia_ambigua" if cited else "outro")
         return {**finding, "verdict": "indeterminada" if cited else SOURCE_UNAVAILABLE, "recommendation": action,
                 "complementary": [{key: row[key] for key in ("document", "name", "page", "format") if key in row} for row in related]}
-    ids = cited or all_ids
-    if not ids:
+    # With a citation, compare against the cited article only; without one, against the three closest articles.
+    ids = cited or closest_articles(run["project"], search_query, all_ids)
+    if not all_ids:
         return indeterminate(claim, "A biblioteca do projeto não tem artigos disponíveis para verificar a afirmação.", "biblioteca_vazia")
     causal = bool(CAUSAL_CLAIM.search(normalize(claim["quote"])))
 
@@ -81,7 +90,7 @@ def analyze_claim(run, claim):
         usable = [row for row in rows if not row["review"]]
         return fit(prioritize_sources(usable) if len(ids) > 1 else usable, budget=6800, query=search)
 
-    rows = evidence_rows(20, 8)
+    rows = evidence_rows(20, 8) if ids else []
     if not rows:
         return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.", "sem_trechos_recuperados")
 

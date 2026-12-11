@@ -381,3 +381,8 @@ dialog blockquote, .text-preview { padding: 12px 16px; white-space: pre-wrap; ov
 }
 
 .indeterminate-reasons { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 0; padding: 0; list-style: none; font-size: .9em; color: var(--muted); }
+
+.risk-badge { margin-left: auto; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+.risk-alta { background: #fde2e1; color: #9b1c1c; }
+.risk-moderada { background: #fff1d6; color: #8a5300; }
+.risk-signals { margin: 4px 0 8px; padding-left: 18px; font-size: 13px; color: #6b3a00; }

@@ -10,6 +10,7 @@ from .confidence import estimate_confidence
 from .evidence import JUDGE_CLASSES, NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, Judgment, Quote, literal_evidence
 from .llm import BOOLEAN, STRING, InvalidJSON, Refused, Truncated, array, cached_response, call, object_schema, save_response
 from . import nli
+from .risk import flag as flag_risk
 from .db import db, dump
 from .language import identify_language
 from .numbers import compare as compare_numbers
@@ -394,7 +395,7 @@ def timed(function):
         take_stats()
         started = time.perf_counter()
         try:
-            return function(run, claim)
+            return flag_risk(function(run, claim), run.get("bibliography") or "")
         finally:
             LOG.info("Claim timing %s", dump({"run_id": run.get("id"), "claim_id": claim.get("claim_id"),
                                               "total_s": round(time.perf_counter() - started, 2), **take_stats()}))
