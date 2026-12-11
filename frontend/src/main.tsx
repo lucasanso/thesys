@@ -105,6 +105,7 @@ function App() {
   const reportNeedsPolling = !report || ['queued', 'running'].includes(report.status)
   const projectHasWork = documents.some((doc) => activeDocumentStates.includes(doc.status)) ||
     runs.some((run) => run.status === 'queued' || run.status === 'running')
+  const projectRefreshInterval = tab === 'library' ? 1500 : projectHasWork ? 3300 : 12000
 
   const fail = useCallback((failure: unknown) => {
     setError(failure instanceof Error ? failure.message : 'Não foi possível concluir a operação.')
@@ -151,11 +152,15 @@ function App() {
   useEffect(() => {
     if (!projectId || !token) return
     let active = true
-    const refresh = () => { if (active) void reload().catch((reason) => { if (active) fail(reason) }) }
-    refresh()
-    const interval = window.setInterval(refresh, projectHasWork ? 3300 : 12000)
-    return () => { active = false; window.clearInterval(interval) }
-  }, [reload, projectId, token, projectHasWork, fail])
+    let timer: number | undefined
+    const refresh = async () => {
+      try { await reload() }
+      catch (reason) { if (active) fail(reason) }
+      if (active) timer = window.setTimeout(refresh, projectRefreshInterval)
+    }
+    void refresh()
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [reload, projectId, token, projectRefreshInterval, fail])
 
   useEffect(() => {
     if (!runId || tab !== 'audit') return
@@ -330,6 +335,15 @@ function Overview({project, documents, runs, go, openRun}: {
 
 type Fail = (reason: unknown) => void
 const maxBatchPdfs = 100
+const pdfStatusLabels: {state: string; label: string; singular?: string; alwaysShow?: boolean}[] = [
+  {state: 'ready', label: 'processados', singular: 'processado', alwaysShow: true},
+  {state: 'queued', label: 'na fila', alwaysShow: true},
+  {state: 'running', label: 'em processamento', alwaysShow: true},
+  {state: 'cancelling', label: 'cancelando'},
+  {state: 'cancelled', label: 'cancelados', singular: 'cancelado'},
+  {state: 'failed', label: 'com falha'},
+  {state: 'paused', label: 'pausados', singular: 'pausado'},
+]
 const searchForm = (value: string) => value.toLocaleLowerCase('pt-BR').normalize('NFD')
   .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
@@ -351,9 +365,14 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [shownStatus, setShownStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [fileCount, setFileCount] = useState(0)
+  const [uploadProgress, setUploadProgress] = useState<{checked: number; total: number}>()
   const [editing, setEditing] = useState<string>()
   const [changingDocuments, setChangingDocuments] = useState<string[]>([])
-  const pendingPdfs = documents.filter((doc) => doc.format === 'pdf' && activeDocumentStates.includes(doc.status)).length
+  const pdfCounts = new Map<string, number>()
+  for (const doc of documents) {
+    if (doc.format === 'pdf') pdfCounts.set(doc.status, (pdfCounts.get(doc.status) ?? 0) + 1)
+  }
+  const pendingPdfs = activeDocumentStates.reduce((count, state) => count + (pdfCounts.get(state) ?? 0), 0)
   const tooManyFiles = fileCount > maxBatchPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
   const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
@@ -369,23 +388,24 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
     const form = event.currentTarget
     const data = new FormData(form)
     setBusy(true); setMessage('')
+    setUploadProgress({checked: 0, total: data.getAll('files').length})
     try {
       const result = await uploadFiles(project.id, '/projects/' + project.id + '/documents', token, data,
-        (sent, total) => setMessage(`${sent}/${total} arquivos enviados.`))
+        (checked, total) => setUploadProgress({checked, total}))
       const failures = result.filter((doc) => doc.error)
       const duplicates = result.filter((doc) => doc.duplicate).length
       const accepted = result.length - failures.length - duplicates
       const allDuplicates = duplicates > 0 && duplicates === result.length
       const summary = allDuplicates
         ? (duplicates === 1 ? 'Este PDF já está na biblioteca.' : `Os ${duplicates} PDFs selecionados já estão na biblioteca.`)
-        : `${accepted} na fila · ${duplicates} ${duplicates === 1 ? 'duplicado' : 'duplicados'} · `
+        : `${accepted} ${accepted === 1 ? 'importado' : 'importados'} · ${duplicates} ${duplicates === 1 ? 'duplicado' : 'duplicados'} · `
           + `${failures.length} ${failures.length === 1 ? 'recusado' : 'recusados'}`
       setMessage([summary, ...failures.map((doc) => doc.name + ' · ' + doc.error)].join('\n'))
       form.reset()
       setFileCount(0)
       await refresh()
     } catch (reason) { fail(reason); await refresh().catch(() => undefined) }
-    finally { setBusy(false) }
+    finally { setUploadProgress(undefined); setBusy(false) }
   }
 
   async function changeProcessing(document: string, action: 'cancel' | 'reprocess') {
@@ -405,6 +425,15 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
         <button className="secondary" onClick={compare}><GitCompareArrows size={17}/> Comparar versões</button>}
     </div>
     <Panel title="Adicionar documentos">
+      <div className="pdf-status" role="status" aria-atomic="true">
+        <strong>PDFs do projeto</strong>
+        <ul>
+          {pdfStatusLabels.map(({state, label, singular, alwaysShow}) => {
+            const count = pdfCounts.get(state) ?? 0
+            return (alwaysShow || count > 0) && <li key={state}><strong>{count}</strong> {count === 1 ? singular ?? label : label}</li>
+          })}
+        </ul>
+      </div>
       <div className="mode-select" role="group" aria-label="Forma de importação">
         <button className="secondary" aria-pressed={entryMode === 'pdf'} disabled={busy} onClick={() => setEntryMode('pdf')}>Arquivos PDF</button>
         <button className="secondary" aria-pressed={entryMode === 'text'} disabled={busy} onClick={() => { setEntryMode('text'); setFileCount(0) }}>Colar texto da tese</button>
@@ -417,9 +446,10 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
             onChange={(event) => setFileCount(event.currentTarget.files?.length ?? 0)}/></label>
           <small id="upload-limit">Até {maxBatchPdfs} PDFs por lote.</small>
           {tooManyFiles && <p className="notice error" role="alert">Selecione até {maxBatchPdfs} PDFs. Você selecionou {fileCount}.</p>}
-          {pendingPdfs > 0 && <p className="notice" role="status">
-            {pendingPdfs} {pendingPdfs === 1 ? 'PDF pendente' : 'PDFs pendentes'}. Aguarde o processamento para enviar outro lote.
-          </p>}
+          {uploadProgress ? <div className="pdf-upload-progress">
+            <span role="status">Envio em andamento · {uploadProgress.checked} de {uploadProgress.total} verificados</span>
+            <progress aria-label="Arquivos verificados no envio" value={uploadProgress.checked} max={uploadProgress.total}/>
+          </div> : pendingPdfs > 0 && <small>Aguarde o processamento para enviar outro lote.</small>}
           <button className="primary" disabled={busy || pendingPdfs > 0 || tooManyFiles}>
             <Upload size={16}/>{busy ? 'Enviando…' : 'Importar PDFs'}
           </button>
