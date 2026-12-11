@@ -5,7 +5,7 @@ import {
   FolderOpen, GitCompareArrows, GripVertical, LibraryBig, LogOut, MessageSquare, Monitor, Moon, Paperclip, Plus, ScanText, Send, Settings2, Sun, Upload, X,
 } from 'lucide-react'
 import {
-  ask, chatSessionHeader, classes, json, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
+  ask, chatSessionHeader, classes, json, maxLibraryPdfs, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
   type ChatAction, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
   type ProviderStatus, type Run, type Source, type Verdict,
 } from './client'
@@ -330,7 +330,6 @@ function Overview({project, documents, runs, go, openRun}: {
 }
 
 type Fail = (reason: unknown) => void
-const maxBatchPdfs = 100
 const searchForm = (value: string) => value.toLocaleLowerCase('pt-BR').normalize('NFD')
   .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
@@ -355,7 +354,7 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
   const [editing, setEditing] = useState<string>()
   const [changingDocuments, setChangingDocuments] = useState<string[]>([])
   const pendingPdfs = documents.filter((doc) => doc.format === 'pdf' && activeDocumentStates.includes(doc.status)).length
-  const tooManyFiles = fileCount > maxBatchPdfs
+  const tooManyFiles = fileCount > maxLibraryPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
   const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
     (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) && (!shownStatus || doc.status === shownStatus) &&
@@ -416,8 +415,8 @@ function Library({project, documents, token, refresh, fail, open, compare}: {
           <label>Arquivos PDF<input type="file" name="files" accept=".pdf,application/pdf" multiple required
             disabled={busy || pendingPdfs > 0} aria-invalid={tooManyFiles} aria-describedby="upload-limit"
             onChange={(event) => setFileCount(event.currentTarget.files?.length ?? 0)}/></label>
-          <small id="upload-limit">Até {maxBatchPdfs} PDFs por lote.</small>
-          {tooManyFiles && <p className="notice error" role="alert">Selecione até {maxBatchPdfs} PDFs. Você selecionou {fileCount}.</p>}
+          <small id="upload-limit">Até {maxLibraryPdfs} PDFs por lote.</small>
+          {tooManyFiles && <p className="notice error" role="alert">Selecione até {maxLibraryPdfs} PDFs. Você selecionou {fileCount}.</p>}
           {pendingPdfs > 0 && <p className="notice" role="status">
             {pendingPdfs} {pendingPdfs === 1 ? 'PDF pendente' : 'PDFs pendentes'}. Aguarde o processamento para enviar outro lote.
           </p>}

@@ -67,6 +67,7 @@ export type ChatAction = '' | 'passages' | 'references' | 'synthesis' | 'compare
 export type ArchivedConversation = {id: string; title: string | null; archived_at: string; expires_at: string}
 export type ArchiveDetails = ArchivedConversation & {messages: Conversation[]; sources: Document[]}
 export const chatSessionHeader = 'X-Thesys-Chat-Session'
+export const maxLibraryPdfs = 200
 
 export function credentials(token: string) {
   return {Authorization: 'Bearer ' + token}
