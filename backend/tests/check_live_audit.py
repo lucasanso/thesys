@@ -108,9 +108,9 @@ def check(url, token, model, folder, chromium, single_claim=False):
             page.get_by_label("Tipo de documento").select_option(kind)
             page.get_by_label("Arquivos PDF").set_input_files(path)
             page.get_by_role("button", name="Importar PDFs", exact=True).click()
-            expect(page.get_by_role("button", name="Abrir PDF", exact=False)).to_have_count(
-                1 if kind == "article" else 2, timeout=60_000
-            )
+            # The status counts every PDF of the project; the list shows only the reference articles.
+            expect(page.locator(".pdf-status")).to_contain_text(
+                "1 processado" if kind == "article" else "2 processados", timeout=60_000)
 
         page.get_by_role("button", name="Configurações", exact=True).click()
         consent = page.get_by_role("checkbox", name="Autorizo o envio", exact=False)
