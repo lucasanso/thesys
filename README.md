@@ -181,3 +181,7 @@ pip install -r backend/requirements-semantic.txt
 THESYS_TEST_QDRANT_URL=http://127.0.0.1:6333 PYTHONPATH=backend \
   pytest -q backend/tests/test_vector_pipeline.py
 ```
+
+### Diagnóstico do índice
+
+`python -m thesys.index_check [--project ID] [--audit ID]` confere, artigo por artigo, páginas, trechos, índice lexical e vetores no Qdrant, e testa a busca vetorial pelo próprio texto de alguns trechos. Com `--audit`, resume os resultados sem evidência da análise. Se apontar artigos indexados só até as primeiras páginas, pare o worker e rode `python -m thesys.reindex --rechunk`.

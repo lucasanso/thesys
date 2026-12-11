@@ -338,3 +338,14 @@ def test_uncited_judge_is_told_the_sources_are_the_closest_articles(run, monkeyp
         judgment.judge(run, claim, [{"id": "k", "document": "d", "name": "D", "page": 1, "section": "", "text": "t",
                                      "review": False}], False)
     assert prompts and "não tem citação" in prompts[0]
+
+
+def test_references_line_in_table_of_contents_does_not_stop_indexing():
+    from thesys.retrieval import chunks
+    body = "Resultados do estudo com adultos. " * 60
+    pages = [{"number": 1, "text": "Sumário\nIntrodução\nReferências\n"},
+             *[{"number": n, "text": body} for n in range(2, 7)],
+             {"number": 7, "text": body + "\nReferências\nSILVA, J. Estudo. 2020."}]
+    indexed = {row[0] for row in chunks(pages)}
+    assert indexed == set(range(1, 8))
+    assert not any("SILVA, J." in row[-1] for row in chunks(pages))
