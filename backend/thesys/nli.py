@@ -11,6 +11,7 @@ int8 export read "increased" against "reduced" as entailment.
 import json
 import logging
 import os
+import time
 from functools import lru_cache
 
 from .segmentation import sentence_ends
@@ -56,6 +57,9 @@ def classify(pairs):
 
     if not pairs:
         return []
+    from .retrieval import record
+
+    started = time.perf_counter()
     session, tokenizer, inputs, (entail, neutral, contradict) = model()
     output = []
     for start in range(0, len(pairs), BATCH):
@@ -68,6 +72,7 @@ def classify(pairs):
         logits = np.exp(logits - logits.max(axis=1, keepdims=True))
         probabilities = logits / logits.sum(axis=1, keepdims=True)
         output.extend((float(row[entail]), float(row[neutral]), float(row[contradict])) for row in probabilities)
+    record("nli", time.perf_counter() - started, len(pairs))
     return output
 
 

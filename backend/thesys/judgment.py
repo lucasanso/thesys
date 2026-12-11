@@ -1,4 +1,7 @@
 import json
+import logging
+import time
+from functools import wraps
 
 from pydantic import ValidationError
 
@@ -10,6 +13,7 @@ from . import nli
 from .db import db, dump
 from .language import identify_language
 from .numbers import compare as compare_numbers
+from .retrieval import take_stats
 from .retrieval import document_chunks, passage_windows, query_embedding_scope, retrieve, search_terms
 
 CRITICAL = {"contraditória", "não sustentada"}
@@ -338,10 +342,22 @@ def note(result, *messages):
     return {**result, "needs_review": True, "missing_information": [*result["missing_information"], *messages]}
 
 
+def library_candidates(run, query, limit=3):
+    """The library articles most related to a claim, by hybrid search with reranking of the top passages."""
+    documents = [item["id"] for item in run["corpus"]]
+    if not documents:
+        return []
+    found = []
+    for row in retrieve(run["project"], query, documents, 30, 12, allow_lexical_fallback=True):
+        if row["document"] not in found:
+            found.append(row["document"])
+    return found[:limit]
+
+
 def no_reference(claim, run, query):
     """A factual claim without a citation is a problem of the thesis, not a failed verification."""
     related = retrieve(run["project"], query, [item["id"] for item in run["corpus"]], 20, 6,
-                       allow_lexical_fallback=True) if run["corpus"] else []
+                       allow_lexical_fallback=True, rerank=False) if run["corpus"] else []
     reason = "A afirmação não tem citação no trecho da tese."
     return {**claim, "citation_status": "sem citação", "verdict": NO_REFERENCE, "issue_types": ["sem referência"],
             "rationale": reason, "evidence": [], "needs_review": True, "missing_information": [reason],
@@ -368,22 +384,56 @@ def disambiguate(run, claim, query, candidates):
     return None
 
 
+LOG = logging.getLogger(__name__)
+
+
+def timed(function):
+    """Log how long each claim took and how much of it went to reranking and NLI."""
+    @wraps(function)
+    def wrapper(run, claim):
+        take_stats()
+        started = time.perf_counter()
+        try:
+            return function(run, claim)
+        finally:
+            LOG.info("Claim timing %s", dump({"run_id": run.get("id"), "claim_id": claim.get("claim_id"),
+                                              "total_s": round(time.perf_counter() - started, 2), **take_stats()}))
+    return wrapper
+
+
+@timed
 @query_embedding_scope
 def audit_claim(run, claim):
     citation = claim["citation"]
     query = claim["claim"] if claim["claim"] == claim["quote"] else claim["claim"] + "\n" + claim["quote"]
-    if not citation:
-        return no_reference(claim, run, query)
-    ids, unresolved = resolve_sources(citation, run["bibliography"], run["corpus"],
-                                      choices=run["scope"].get("citation_choices"))
-    states = {state for _, state, _ in unresolved}
-    claim = {**claim, "citation_status": "localizada" if ids else "ambígua" if "ambígua" in states else "não localizada"}
     first = None
-    if ids:
+    if not citation:
+        # An uncited claim is still verified: against the library articles most related to it.
+        ids = library_candidates(run, query)
+        claim = {**claim, "citation_status": "sem citação"}
+        result, first, _ = evaluate(run, claim, query, ids) if ids else (None, None, None)
+        if result is None or result["verdict"] == OUTSIDE_SCOPE:
+            return no_reference(claim, run, query)
+        unresolved = []
+        names = [item["metadata"].get("title") or item.get("name") or item["id"]
+                 for item in run["corpus"] if item["id"] in {e["document"] for e in result["evidence"]}]
+        result = note({**result, "issue_types": [*result["issue_types"], "sem referência"]},
+                      "A afirmação não tem citação: a classificação compara com os artigos da biblioteca.")
+        if result["verdict"] in {"sustentada", "parcial"} and names:
+            result["recommendation"] = "Cite a fonte que sustenta a afirmação: " + "; ".join(names[:3]) + "."
+        elif result["verdict"] in CRITICAL:
+            result["recommendation"] = ("A biblioteca não sustenta a afirmação. Revise-a ou cite uma fonte que a "
+                                        "sustente.")
+    else:
+        ids, unresolved = resolve_sources(citation, run["bibliography"], run["corpus"],
+                                          choices=run["scope"].get("citation_choices"))
+        states = {state for _, state, _ in unresolved}
+        claim = {**claim, "citation_status": "localizada" if ids else "ambígua" if "ambígua" in states else "não localizada"}
+    if citation and ids:
         result, first, failure = evaluate(run, claim, query, ids)
         if result is None:
             return indeterminate(claim, *failure)
-    else:
+    elif citation:
         candidates = list(dict.fromkeys(item for _, state, found in unresolved if state == "ambígua" for item in found))
         chosen = disambiguate(run, claim, query, candidates) if candidates else None
         if chosen:
@@ -398,7 +448,8 @@ def audit_claim(run, claim):
         else:
             detail = "; ".join(f"{marker}: referência {state}" for marker, state, _ in unresolved[:5])
             result = indeterminate(claim, (detail + ".") if detail else "Referência não localizada na biblioteca.")
-            related = retrieve(run["project"], query, [item["id"] for item in run["corpus"]], 20, 6, allow_lexical_fallback=True)
+            related = retrieve(run["project"], query, [item["id"] for item in run["corpus"]], 20, 6,
+                               allow_lexical_fallback=True, rerank=False)
             result.update(verdict=SOURCE_UNAVAILABLE, recommendation="Importe o artigo citado na Biblioteca.",
                           complementary=[{key: row[key] for key in ("document", "name", "page")} for row in related])
             result.pop("reason_code")
@@ -414,7 +465,8 @@ def audit_claim(run, claim):
     repeated = bool(result.pop("second_reading", False)) and first is not None and first["verdict"] == result["verdict"]
     other_ids = [item["id"] for item in run["corpus"] if item["id"] not in ids]
     complementary = {}
-    for row in retrieve(run["project"], query, other_ids, 20, 6):
+    # Related sources are only suggestions: hybrid search is enough, without the expensive reranking.
+    for row in retrieve(run["project"], query, other_ids, 20, 6, rerank=False):
         complementary[row["document"]] = {"document": row["document"], "name": row["name"], "page": row["page"]}
     missing_numbers, conflicts = [], []
     if result["verdict"] not in {OUTSIDE_SCOPE, "indeterminada"} and result["evidence"]:
@@ -443,7 +495,9 @@ def audit_claim(run, claim):
             result = note(result, "O modelo de inferência local lê a evidência como confirmação; confira a classificação.")
         independent = (result["verdict"] == "sustentada" and entails >= nli.STRONG) or (
             result["verdict"] == "contraditória" and contradicts >= nli.STRONG)
-    high = result["verdict"] in CRITICAL
+    # Without a citation, "não sustentada" only means that the library does not cover the claim.
+    high = result["verdict"] in CRITICAL and not (claim.get("citation_status") == "sem citação"
+                                                  and result["verdict"] == "não sustentada")
     pending = bool(result["missing_information"]) or (bool(missing_numbers) and not high)
     confidence = estimate_confidence(result["verdict"], result["evidence"], cited=True,
                                      repeated=repeated, pending=pending, independent=independent)
