@@ -27,6 +27,10 @@ def upload(page, kind, paths, expected_pdf_buttons):
     page.get_by_label("Tipo de documento").select_option(kind)
     page.get_by_label("Arquivos PDF", exact=True).set_input_files(paths)
     page.get_by_role("button", name="Importar PDFs", exact=True).click()
+    if kind == "thesis":
+        # Thesis versions stay out of the knowledge base list; they are reached through "Comparar versões".
+        expect(page.get_by_role("button", name="Comparar versões")).to_be_visible(timeout=90_000)
+        return
     expect(page.get_by_role("button", name="Abrir PDF", exact=False)).to_have_count(expected_pdf_buttons, timeout=90_000)
 
 
@@ -267,8 +271,7 @@ def check(url, token, folder, chromium, verify_crossref):
         if verify_crossref:
             page.get_by_role("button", name="Biblioteca", exact=True).click()
             page.get_by_role("group", name="Forma de importação").get_by_role("button", name="Arquivos PDF", exact=True).click()
-            upload(page, "article", [article], 3)
-            page.get_by_role("combobox", name="Filtrar por tipo").select_option("article")
+            upload(page, "article", [article], 1)
             expect(page.locator(".entry").get_by_text(before.name, exact=True)).to_have_count(0)
             search = page.get_by_role("searchbox", name="Pesquisar por título ou nome do arquivo")
             search.fill("publico")

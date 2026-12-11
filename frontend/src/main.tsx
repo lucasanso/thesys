@@ -443,7 +443,6 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const [kind, setKind] = useState('article')
   const [message, setMessage] = useState('')
   const [entryMode, setEntryMode] = useState<'pdf' | 'text'>('pdf')
-  const [shownKind, setShownKind] = useState<'all' | 'article' | 'thesis'>('all')
   const [shownLanguage, setShownLanguage] = useState('')
   const [shownStatus, setShownStatus] = useState('')
   const [savingText, setSavingText] = useState(false)
@@ -451,6 +450,9 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const [editing, setEditing] = useState<string>()
   const [changingDocuments, setChangingDocuments] = useState<string[]>([])
   const searchInput = useRef<HTMLInputElement>(null)
+  // The document list is the knowledge base: only reference articles. Material sent for analysis and thesis
+  // versions stay out of it (thesis versions are reached through "Comparar versões").
+  const library = documents.filter((doc) => doc.kind === 'article')
   const pdfCounts = new Map<string, number>()
   for (const doc of documents) {
     if (doc.format === 'pdf') pdfCounts.set(doc.status, (pdfCounts.get(doc.status) ?? 0) + 1)
@@ -460,8 +462,8 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const busy = savingText || Boolean(uploadProgress)
   const tooManyFiles = fileCount > maxLibraryPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
-  const filtersActive = Boolean(query.length || shownKind !== 'all' || shownLanguage || shownStatus)
-  const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
+  const filtersActive = Boolean(query.length || shownLanguage || shownStatus)
+  const options = library.filter((doc) =>
     (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) && (!shownStatus || doc.status === shownStatus) &&
     [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, String(doc.metadata.year ?? '')].some((field) => {
       const normalized = searchForm(field ?? '')
@@ -490,7 +492,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   }
 
   function clearFilters() {
-    setFilter(''); setShownKind('all'); setShownLanguage(''); setShownStatus('')
+    setFilter(''); setShownLanguage(''); setShownStatus('')
     searchInput.current?.focus()
   }
 
@@ -552,15 +554,11 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
       {entryMode === 'pdf' && upload?.message && <p className="notice upload-message" role="status">{upload.message}</p>}
       {entryMode === 'text' && message && <p className="notice upload-message" role="status">{message}</p>}
     </Panel>
-    <Panel title="Documentos">
+    <Panel title="Base de conhecimento · artigos de referência">
       <div className="section-flow">
       <div className="library-filters" role="group" aria-label="Filtros da biblioteca">
-      <input ref={searchInput} type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
+      <input ref={searchInput} type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo"
         value={filter} onChange={(e) => setFilter(e.target.value)}/>
-      <select aria-label="Filtrar por tipo" value={shownKind}
-        onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
-        <option value="all">Todos</option><option value="article">Artigos</option><option value="thesis">Teses</option>
-      </select>
       <select aria-label="Filtrar por idioma" value={shownLanguage} onChange={(e) => setShownLanguage(e.target.value)}>
         <option value="">Todos os idiomas</option><option value="pt">Português</option>
         <option value="en">Inglês</option><option value="und">Não identificado</option>
@@ -573,7 +571,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
       </select>
       </div>
       {filtersActive && <div className="filter-summary">
-        <small role="status">{options.length} de {documents.length} documentos</small>
+        <small role="status">{options.length} de {library.length} artigos</small>
         <button type="button" className="text-button" onClick={clearFilters}>Limpar filtros</button>
       </div>}
       {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{filtersActive ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
