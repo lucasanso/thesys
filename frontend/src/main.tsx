@@ -584,7 +584,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
               {doc.metadata.language === 'pt' ? ' · Português' : doc.metadata.language === 'en' ? ' · Inglês' : ''}
               {doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
             {Boolean(doc.metadata.review_pages?.length) && <p>Revisar extração nas páginas {doc.metadata.review_pages?.join(', ')}.</p>}
-            {Boolean(doc.metadata.ocr_pages?.length) && <p>Texto reconhecido por OCR nas páginas {doc.metadata.ocr_pages?.join(', ')}.</p>}
+            {Boolean(doc.metadata.ocr_pages?.length) && <p>Texto reconhecido por {doc.metadata.ocr_engine === 'rocm' ? 'OCR AMD' : 'OCR'} nas páginas {doc.metadata.ocr_pages?.join(', ')}.</p>}
             {doc.error && <p role="status">{doc.error}</p>}</div>
             {status(doc.status)}
           </div>

@@ -18,6 +18,7 @@ from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
 from .language import identify_language
 from .llm import PROMPT_VERSION, Paused, digest, inference_identity, legacy_inference_identity, model
 from .literal_overlap import document_matches
+from .ocr_contract import ROCM_OCR_FAILED
 from .retrieval import chunks, clear_vectors, index_vectors
 from .structure import enrich
 
@@ -25,6 +26,10 @@ LOG = logging.getLogger(__name__)
 
 
 class DocumentCancelled(Exception):
+    pass
+
+
+class RocmPdfFailure(Exception):
     pass
 
 
@@ -45,17 +50,22 @@ def ensure_document_running(conn, document):
 
 
 def extract_pdf(source, checkpoint):
-    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED") if key in os.environ}
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED", "OCR_ROCM_URL")
+           if key in os.environ}
+    rocm = bool(env.get("OCR_ROCM_URL", "").strip())
+    timeout = 3600 if rocm else 150
     command = [sys.executable, "-m", "thesys.pdf", str(source)]
     with subprocess.Popen(command, env=env, cwd=Path(__file__).resolve().parents[1],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-        deadline = time.monotonic() + 150
+        deadline = time.monotonic() + timeout
         try:
             while True:
                 checkpoint()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, 150)
+                    if rocm:
+                        raise RocmPdfFailure("O PDF excedeu o tempo de processamento no perfil AMD. Divida o PDF e tente novamente.")
+                    raise subprocess.TimeoutExpired(command, timeout)
                 try:
                     stdout, stderr = process.communicate(timeout=min(1, remaining))
                     break
@@ -65,6 +75,8 @@ def extract_pdf(source, checkpoint):
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+        if rocm and process.returncode == ROCM_OCR_FAILED:
+            raise RocmPdfFailure("OCR AMD indisponível. Verifique se o serviço ROCm reconhece a GPU e reprocesse o PDF.")
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command, stdout, stderr)
     return json.loads(stdout)
@@ -287,6 +299,10 @@ def process_once():
                 handler(record)
         except DocumentCancelled:
             pass
+        except RocmPdfFailure as failure:
+            with db() as conn:
+                conn.execute("UPDATE documents SET status='failed',error=? WHERE id=? AND status='running'",
+                             (str(failure), record["id"]))
         except Paused as reason:
             with db() as conn:
                 if table == "audits":

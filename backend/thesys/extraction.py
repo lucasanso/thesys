@@ -7,7 +7,7 @@ from typing import NotRequired, TypedDict
 from .citations import grounded_citation, link_citation
 from .db import dump
 from .judgment import indeterminate
-from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, object_schema, save_response
+from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, enabled, object_schema, save_response
 from .messages import EXTRACTION_MESSAGES
 from .retrieval import HEADINGS
 from .segmentation import excerpt_spans
@@ -66,6 +66,7 @@ def make_claim(run, part, first, last, text, citation="", **data):
 
 def draft_claims(run, part, *, complete):
     text = part["text"]
+    allow_rewrite = enabled("LLM_REWRITE_CLAIMS", True)
     spans = excerpt_spans(text)
     active = [label for label, (first, last) in spans.items() if candidate(text[first:last])]
     if not active or (run["scope"].get("citation_only") and not any(
@@ -130,7 +131,9 @@ def draft_claims(run, part, *, complete):
             first, last = sorted((first, last), key=int)
             citation = item.get("citation")
             claim = item.get("claim")
-            if "claim" in item and (not isinstance(claim, str) or not claim.strip()):
+            if not allow_rewrite:
+                claim = text[spans[first][0]:spans[last][1]]
+            elif "claim" in item and (not isinstance(claim, str) or not claim.strip()):
                 rejected[first] = "claim_vazio"
                 continue
             selected.append({"first": first, "last": last, "citation": citation if isinstance(citation, str) else "",
