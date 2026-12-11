@@ -142,7 +142,7 @@ def check(url, chromium, artifacts=None, axe=None, firefox=False):
                 switch('Biblioteca')
                 search = page.get_by_role('searchbox')
                 search.fill('referencial teorico')
-                expect(page.get_by_text('1 de 4 documentos')).to_be_visible()
+                expect(page.get_by_text('1 de 2 artigos')).to_be_visible()
                 switch('Limpar filtros')
                 expect(search).to_have_value('')
                 expect(search).to_be_focused()
