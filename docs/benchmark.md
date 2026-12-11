@@ -39,6 +39,31 @@ A saída inclui acurácia observada e tamanho da amostra por faixa de confiança
 
 O relatório traz Recall@8 e Recall@20 de páginas anotadas, macro-F1 das classes representadas e precisão de alertas de contradição, com suporte e intervalo de 95% por bootstrap de grupos. A relevância semântica de cada trecho, segurança, disponibilidade e desempenho operacional exigem verificações distintas.
 
+## Metas por mudança
+
+Acompanhe três números a cada mudança na auditoria:
+
+- **macro-F1** (`macro_f1`): o acerto médio por classe;
+- **precisão de sustentada** (`supported_precision`): a fração dos «sustentada» previstos que estão corretos. Falsos «sustentada» são o erro mais grave;
+- **taxa de indeterminadas** (`indeterminate_rate`), com `indeterminate_reasons` mostrando os motivos.
+
+Use os limites para que o comando falhe quando uma mudança piorar o resultado:
+
+```sh
+PYTHONPATH=backend THESYS_DATA=/caminho/dos/dados python -m thesys.benchmark ID_DO_PROJETO anotacoes.json \
+  --min-macro-f1 0.75 --min-supported-precision 0.90 --max-indeterminate-rate 0.10
+```
+
+## Benchmark de citações (sem modelo)
+
+A resolução de citações, o vínculo entre afirmação e citação e a divisão em frases não usam o modelo de linguagem. O conjunto `backend/tests/fixtures/citation_benchmark.json` cobre formatos ABNT, APA, narrativos, `et al.`, `apud`, coautores, iniciais, instituições, sufixos de ano, citações agrupadas e referências ausentes. Ele roda nos testes do backend e também pode ser executado separadamente:
+
+```sh
+PYTHONPATH=backend python -m thesys.citation_benchmark backend/tests/fixtures/citation_benchmark.json --min-resolution 0.97 --max-wrong-link 0
+```
+
+`wrong_link_rate` conta afirmações ligadas à citação errada, o que produz falsos «fora do escopo» ou «não sustentada». Acrescente ao arquivo cada caso real que falhar.
+
 ## Piloto com o pesquisador
 
 1. Separe dois capítulos com as fontes disponíveis na biblioteca. Registre o tempo manual em um trecho equivalente.
@@ -51,4 +76,13 @@ Para ajustar o índice, use o comando a seguir com a mesma configuração de mod
 
 ```sh
 PYTHONPATH=backend THESYS_DATA=/caminho/dos/dados python -m thesys.benchmark ID_DO_PROJETO anotacoes.json --calibrate > calibracao.json
+```
+
+### Calibração com as revisões do pesquisador
+
+Cada «Concordo» ou «Discordo» registrado no relatório indica se o veredito previsto estava correto. Para ajustar o índice de confiança diretamente com essas revisões, indique uma ou mais auditorias concluídas. O ajuste exige pelo menos 150 vereditos revisados e falha se o ECE do conjunto separado exceder 0,10:
+
+```sh
+PYTHONPATH=backend THESYS_DATA=/caminho/dos/dados python -m thesys.benchmark ID_DO_PROJETO \
+  --calibrate-from-reviews ID_AUDITORIA_1 ID_AUDITORIA_2 > calibracao.json
 ```

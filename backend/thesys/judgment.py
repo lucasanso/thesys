@@ -4,10 +4,10 @@ from pydantic import ValidationError
 
 from .citations import resolve_sources
 from .confidence import estimate_confidence
-from .db import db, dump
 from .evidence import JUDGE_CLASSES, NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, Judgment, Quote, literal_evidence
 from .llm import BOOLEAN, STRING, InvalidJSON, Refused, Truncated, array, cached_response, call, object_schema, save_response
-from .retrieval import passage_windows, query_embedding_scope, retrieve, search_terms
+from .language import identify_language
+from .retrieval import document_chunks, passage_windows, query_embedding_scope, retrieve, search_terms
 
 NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
 
@@ -36,13 +36,14 @@ def indeterminate(claim, reason, code="outro"):
             "confidence": estimate_confidence("indeterminada", [], extraction_issue=claim.get("extraction_issue"))}
 
 
-def judge(run, claim, rows, expanded):
+def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
     references = {str(index): row["id"] for index, row in enumerate(rows, 1)}
     payload = {"claim": claim["claim"], "thesis_sentence": claim["quote"], "citation": claim["citation"],
                "cited_evidence": [
                    {"chunk_id": str(index), "source": row["name"], "section": row["section"], "text": row["text"]}
                    for index, row in enumerate(rows, 1)
-               ], "expanded": expanded}
+               ], "expanded": expanded, **({"tiebreak": True} if tiebreak else {}),
+               **({"whole_source": True} if whole else {})}
     cache_key, cached = cached_response(run["project"], "judgment", run["prompt"],
                                        [claim["citation"], run["corpus"], references, payload, "v3"])
     if cached is not None:
@@ -70,6 +71,12 @@ def judge(run, claim, rows, expanded):
         "os acentos, e use o chunk_id desse trecho. Toda classificação diferente de indeterminada exige ao menos uma "
         "evidência. Justifique e sugira uma revisão em uma frase curta para cada campo."
     )
+    if whole:
+        instruction += (" cited_evidence contém o artigo inteiro: se nenhum trecho sustenta a afirmação, não use "
+                        "indeterminada por falta de busca.")
+    if tiebreak:
+        instruction += (" Duas leituras anteriores divergiram sobre um alerta crítico: leia todos os trechos com "
+                        "atenção a população, medida e condições antes de decidir.")
     for attempt in range(3):
         try:
             raw = call(run["project"], run["id"], "judgment",
@@ -161,12 +168,78 @@ def fit(rows, budget=16500, *, query=""):
     return selected
 
 
+def merge(*groups):
+    """Interleave ranked result lists without duplicates."""
+    seen, merged = set(), []
+    for rank in range(max(map(len, groups), default=0)):
+        for group in groups:
+            if rank < len(group) and group[rank]["id"] not in seen:
+                seen.add(group[rank]["id"])
+                merged.append(group[rank])
+    return merged
+
+
+def with_neighbors(rows, chunks, hits):
+    """Follow each of the first hits with the chunks around it: results and numbers often sit a paragraph away."""
+    position = {row["id"]: index for index, row in enumerate(chunks)}
+    output, seen = [], set()
+    for rank, row in enumerate(rows):
+        group = [row]
+        index = position.get(row["id"])
+        if rank < hits and index is not None:
+            group = [chunks[i] for i in (index - 1, index, index + 1)
+                     if 0 <= i < len(chunks) and chunks[i]["document"] == row["document"]]
+            group = [row if item["id"] == row["id"] else item for item in group]
+        for item in group:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                output.append(item)
+    return output
+
+
+def english_query(run, claim):
+    """Translate the claim for lexical search in English sources; the embeddings are already multilingual."""
+    payload = {"claim": claim["claim"]}
+    key, cached = cached_response(run["project"], "query-en", "v1", payload)
+    if cached is not None:
+        return cached.get("query", "")
+    try:
+        raw = call(run["project"], run["id"], "query_translation",
+                   "Traduza a afirmação para o inglês técnico usado em artigos científicos, preservando números, "
+                   "unidades, populações e termos técnicos. Devolva só a tradução em query.",
+                   payload, object_schema(query=STRING), page=claim["location"]["page"])
+    except (InvalidJSON, Refused, Truncated):
+        return ""
+    query = raw.get("query", "") if isinstance(raw, dict) else ""
+    if isinstance(query, str) and query.strip():
+        save_response(run["project"], key, {"query": query.strip()})
+        return query.strip()
+    return ""
+
+
+def queries(run, claim, query, ids):
+    found = [query]
+    languages = {item["metadata"].get("language") for item in run["corpus"] if item["id"] in ids}
+    if "en" in languages and identify_language(claim["claim"] + " " + claim["quote"]) != "en":
+        translated = english_query(run, claim)
+        if translated:
+            found.append(translated)
+    return found
+
+
 def evaluate(run, claim, query, ids):
     """Judge a claim against the given sources; return (result, first judgment, failure reason and code)."""
-    candidates = retrieve(run["project"], query, ids, 20, 7)
-    initial = fit(candidates[:6], query=query)
+    chunks = document_chunks(run["project"], ids)
+    whole = bool(chunks) and len(fit(chunks)) == len(chunks)
+    searches = queries(run, claim, query, ids)
+    if whole:
+        # The article fits in one request: the model reads all of it and retrieval cannot miss the passage.
+        initial = chunks
+    else:
+        ranked = merge(*(retrieve(run["project"], item, ids, 20, 7) for item in searches))
+        initial = fit(with_neighbors(ranked[:6], chunks, 3), query=query)
     if initial:
-        first, reason = judge(run, claim, initial, False)
+        first, reason = judge(run, claim, initial, False, whole=whole)
     else:
         first, reason = None, "A busca não encontrou trechos no artigo citado."
     code = "avaliacao_invalida" if initial else "sem_trechos_recuperados"
@@ -174,27 +247,33 @@ def evaluate(run, claim, query, ids):
                  or any(e["review_required"] for e in first["evidence"]))
     if not ambiguous:
         return first, first, None
-    expanded = fit(retrieve(run["project"], query, ids, 40, 15), query=query)
-    second, second_reason = judge(run, claim, expanded, True) if expanded else (None, reason)
+    if whole:
+        expanded = chunks
+    else:
+        ranked = merge(*(retrieve(run["project"], item, ids, 40, 15) for item in searches))
+        expanded = fit(with_neighbors(ranked, chunks, 6), query=query)
+    second, second_reason = judge(run, claim, expanded, True, whole=whole) if expanded else (None, reason)
     if expanded:
         code = "avaliacao_invalida" if second is None else code
     result = reconcile(first, second)
+    if result is not None and result.get("disagreement"):
+        # A third reading settles a critical alert; only an unresolved split stays indeterminate.
+        third, _ = judge(run, claim, expanded, True, tiebreak=True, whole=whole)
+        verdicts = {first["verdict"], second["verdict"]}
+        if third and third["verdict"] in verdicts and third["verdict"] != "indeterminada":
+            result = note({**third, "tiebreak": True}, "Classificação decidida por uma terceira leitura após divergência.")
+        else:
+            return None, first, ("Alerta crítico aguarda confirmação independente: as leituras divergiram.",
+                                 "divergencia_critica")
     if result is not None:
         result = {**result, "second_reading": True}
     if result is None:
         return None, first, (second_reason or reason or "Evidência insuficiente nos trechos recuperados.", code)
-    if result.pop("disagreement", False):
-        return None, first, ("Alerta crítico aguarda confirmação independente: as duas leituras divergiram.",
-                             "divergencia_critica")
     if result["verdict"] == "indeterminada":
         return None, first, (result["rationale"] or "Os trechos recuperados não tratam da afirmação.",
                              "evidencia_insuficiente")
-    if result["verdict"] == "não sustentada":
-        with db() as conn:
-            count = conn.execute("SELECT count(*) FROM chunks WHERE document IN (SELECT value FROM json_each(?))",
-                                 (dump(ids),)).fetchone()[0]
-        if len(expanded) < count:
-            result = note(result, "A recuperação ampliada não cobriu todo o artigo; confira o restante da fonte.")
+    if result["verdict"] == "não sustentada" and len(expanded) < len(chunks):
+        result = note(result, "A recuperação ampliada não cobriu todo o artigo; confira o restante da fonte.")
     return result, first, None
 
 
@@ -269,6 +348,8 @@ def audit_claim(run, claim):
             return result
     if unresolved:
         result = note(result, *(f"{marker}: referência {state}" for marker, state, _ in unresolved))
+    if claim.get("citation_link") == "fim do parágrafo" and result["verdict"] in CRITICAL | {OUTSIDE_SCOPE}:
+        result = note(result, "A citação foi associada pelo fim do parágrafo; confirme se ela sustenta esta frase.")
     if claim["extraction_review"]:
         result = note(result, "O texto da tese veio de uma página marcada para revisão de extração; confira o original.")
     if any(e["review_required"] for e in result["evidence"]):

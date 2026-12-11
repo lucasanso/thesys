@@ -24,7 +24,11 @@ def metrics(results):
         if result["verdict"] == "indeterminada":
             code = result.get("reason_code") if result.get("reason_code") in REASONS else "outro"
             reasons[code] = reasons.get(code, 0) + 1
+    # Citations that point to the wrong subject and factual claims without a source count against integrity,
+    # so a thesis cannot raise its score by leaving claims uncited or citing unrelated work.
+    assessed = verified + counts[OUTSIDE_SCOPE] + counts[NO_REFERENCE]
     return {"counts": counts, "iff": 100 * score / verified if verified else None,
+            "integrity": 100 * score / assessed if assessed else None, "assessed": assessed,
             "coverage": 100 * verified / total if total else None, "verified": verified, "total": total,
             "indeterminate_reasons": [{"code": code, "label": REASONS[code], "count": count}
                                       for code, count in sorted(reasons.items(), key=lambda item: -item[1])]}

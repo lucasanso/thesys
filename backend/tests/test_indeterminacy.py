@@ -37,7 +37,8 @@ def test_unverifiable_quote_does_not_discard_valid_evidence():
 def test_citation_at_end_of_paragraph_is_attached_to_claim():
     text = "O treino aumentou a força. Também reduziu quedas em idosos (Silva, 2020).\n\nOutro parágrafo."
     assert nearby_citation(text, 0, 26) == "Silva, 2020"
-    assert nearby_citation("O treino funciona. Segundo Silva et al. (2020), isso vale.", 0, 18).endswith("Silva et al. (2020)")
+    # A citation inside the next sentence belongs to that sentence, not to the claim before it.
+    assert nearby_citation("O treino funciona. Segundo Silva et al. (2020), isso vale.", 0, 18) == ""
 
 
 def test_reconcile_keeps_consistent_evidence():
@@ -95,6 +96,7 @@ def run(monkeypatch):
     monkeypatch.setattr(judgment, "retrieve", lambda project, query, ids, *args, **kwargs: [
         rows[item] for item in ids if item in rows])
     monkeypatch.setattr(judgment, "fit", lambda found, **kwargs: found)
+    monkeypatch.setattr(judgment, "document_chunks", lambda project, ids: [])
     return {"project": "p", "bibliography": "", "scope": {}, "corpus": [
         {"id": "a", "metadata": {"authors": "Silva", "year": 2020, "title": "Estudo A"}},
         {"id": "b", "metadata": {"authors": "Silva", "year": 2020, "title": "Estudo B"}}]}
@@ -116,14 +118,14 @@ def test_uncited_claim_gets_its_own_class(run):
 
 
 def test_ambiguous_reference_is_resolved_by_content(run, monkeypatch):
-    monkeypatch.setattr(judgment, "judge", lambda run, claim, rows, expanded: (
+    monkeypatch.setattr(judgment, "judge", lambda run, claim, rows, expanded, **kwargs: (
         answer("sustentada") if rows[0]["document"] == "a" else answer("fora do escopo da fonte", "b"), None))
     result = judgment.audit_claim(run, CLAIM)
     assert result["verdict"] == "sustentada" and result["citation_status"] == "desambiguada" and result["needs_review"]
 
 
 def test_conflicting_candidates_stay_ambiguous(run, monkeypatch):
-    monkeypatch.setattr(judgment, "judge", lambda run, claim, rows, expanded: (
+    monkeypatch.setattr(judgment, "judge", lambda run, claim, rows, expanded, **kwargs: (
         answer("sustentada") if rows[0]["document"] == "a" else answer("contraditória", "b"), None))
     result = judgment.audit_claim(run, CLAIM)
     assert result["verdict"] == "indeterminada" and result["reason_code"] == "referencia_ambigua"
@@ -133,7 +135,7 @@ def test_conflicting_candidates_stay_ambiguous(run, monkeypatch):
 def test_extraction_flags_no_longer_discard_the_judgment(run, monkeypatch):
     run["corpus"] = run["corpus"][:1]
     flagged = {**answer("sustentada"), "evidence": [{"document": "a", "quote": "Trecho.", "review_required": True}]}
-    monkeypatch.setattr(judgment, "judge", lambda *args: (flagged, None))
+    monkeypatch.setattr(judgment, "judge", lambda *args, **kwargs: (flagged, None))
     result = judgment.audit_claim(run, {**CLAIM, "extraction_review": True})
     assert result["verdict"] == "sustentada" and result["needs_review"]
     assert any("revisão de extração" in item for item in result["missing_information"])
@@ -141,7 +143,72 @@ def test_extraction_flags_no_longer_discard_the_judgment(run, monkeypatch):
 
 def test_outside_scope_is_a_verdict_and_failures_have_codes(run, monkeypatch):
     run["corpus"] = run["corpus"][:1]
-    monkeypatch.setattr(judgment, "judge", lambda *args: (answer("fora do escopo da fonte"), None))
+    monkeypatch.setattr(judgment, "judge", lambda *args, **kwargs: (answer("fora do escopo da fonte"), None))
     assert judgment.audit_claim(run, CLAIM)["verdict"] == "fora do escopo da fonte"
-    monkeypatch.setattr(judgment, "judge", lambda *args: (None, "sem evidência"))
+    monkeypatch.setattr(judgment, "judge", lambda *args, **kwargs: (None, "sem evidência"))
     assert judgment.audit_claim(run, CLAIM)["reason_code"] == "avaliacao_invalida"
+
+
+# --- Citation benchmark, integrity index, tiebreak and whole-source reading ------------------------------
+
+import json
+from pathlib import Path
+
+from thesys.citation_benchmark import evaluate as citation_benchmark
+from thesys.citations import link_citation
+
+
+def test_citation_benchmark_thresholds():
+    result = citation_benchmark(json.loads((Path(__file__).parent / "fixtures" / "citation_benchmark.json").read_text()))
+    assert result["resolution_cases"] >= 90
+    assert result["resolution_accuracy"] >= .97, result["failures"]
+    assert result["wrong_link_rate"] == 0, result["failures"]
+    assert result["segmentation_accuracy"] == 1, result["failures"]
+
+
+def test_paragraph_citation_is_marked():
+    text = "O treino aumentou a força. Também reduziu quedas (Silva, 2020).\n\nNovo."
+    assert link_citation(text, 0, 26) == ("Silva, 2020", "fim do parágrafo")
+    assert link_citation("Reduziu quedas (SILVA; COSTA, 2020) em idosos.", 0, 14) == ("SILVA; COSTA, 2020", "mesma frase")
+
+
+def test_integrity_counts_uncited_and_out_of_scope_claims():
+    report = metrics([{"verdict": "sustentada"}, {"verdict": "sem referência"}, {"verdict": "fora do escopo da fonte"},
+                      {"verdict": "indeterminada"}])
+    assert report["iff"] == 100 and round(report["integrity"], 1) == 33.3 and report["assessed"] == 3
+
+
+def test_third_reading_settles_a_critical_split(run, monkeypatch):
+    run["corpus"] = run["corpus"][:1]
+    readings = iter([answer("contraditória"), answer("não sustentada"), answer("não sustentada")])
+    monkeypatch.setattr(judgment, "judge", lambda *args, **kwargs: (next(readings), None))
+    result = judgment.audit_claim(run, CLAIM)
+    assert result["verdict"] == "não sustentada" and result["needs_review"] and result["tiebreak"]
+    readings = iter([answer("contraditória"), answer("não sustentada"), answer("parcial")])
+    monkeypatch.setattr(judgment, "judge", lambda *args, **kwargs: (next(readings), None))
+    assert judgment.audit_claim(run, CLAIM)["reason_code"] == "divergencia_critica"
+
+
+def test_short_source_is_read_whole(run, monkeypatch):
+    run["corpus"] = run["corpus"][:1]
+    chunks = [{"id": f"c{i}", "document": "a", "name": "A", "page": i, "text": f"Parte {i} do artigo."} for i in range(4)]
+    monkeypatch.setattr(judgment, "document_chunks", lambda project, ids: chunks)
+    monkeypatch.setattr(judgment, "retrieve", lambda *args, **kwargs: pytest.fail("a busca não deveria ser usada"))
+    seen = []
+    monkeypatch.setattr(judgment, "judge", lambda run, claim, rows, expanded, **kwargs: (
+        seen.append((rows, kwargs)) or answer("sustentada"), None))
+    monkeypatch.setattr(judgment, "estimate_confidence", lambda *args, **kwargs: {})
+    judgment.evaluate(run, CLAIM, "q", ["a"])
+    assert seen[0][0] == chunks and seen[0][1]["whole"]
+
+
+def test_neighbors_follow_the_first_hits():
+    chunks = [{"id": f"c{i}", "document": "a"} for i in range(5)]
+    assert [row["id"] for row in judgment.with_neighbors([chunks[2], chunks[4]], chunks, 1)] == ["c1", "c2", "c3", "c4"]
+
+
+def test_english_sources_get_a_translated_query(run, monkeypatch):
+    run["corpus"] = [{"id": "a", "metadata": {"language": "en"}}]
+    monkeypatch.setattr(judgment, "english_query", lambda run, claim: "training reduces falls")
+    claim = {**CLAIM, "claim": "O treino reduz quedas em idosos que vivem na comunidade.", "quote": "O treino reduz quedas em idosos que vivem na comunidade."}
+    assert judgment.queries(run, claim, "q", ["a"]) == ["q", "training reduces falls"]
