@@ -285,9 +285,13 @@ def test_duplicate_pdf_is_identified_by_contents_across_document_types(project):
     assert duplicate["id"] == first["id"]
     with db.db() as conn:
         conn.execute("UPDATE documents SET status='ready' WHERE id=?", (first["id"],))
-    retry = client.post(endpoint, files=batch[:1], data={"kind": "article"}).json()["documents"][0]
-    assert retry["duplicate"] and retry["id"] == first["id"] and retry["kind"] == "thesis"
-    assert len(client.get(endpoint).json()) == 1
+    # A reference article is a different role: it is stored apart and the thesis never answers for it.
+    article = client.post(endpoint, files=batch[:1], data={"kind": "article"}).json()["documents"][0]
+    assert not article.get("duplicate") and article["id"] != first["id"] and article["kind"] == "article"
+    with db.db() as conn:
+        conn.execute("UPDATE documents SET status='ready' WHERE id=?", (article["id"],))
+    analysis = client.post(path + "/analysis/documents", files=batch[:1]).json()["documents"][0]
+    assert analysis["duplicate"] and analysis["id"] == first["id"] and analysis["kind"] == "thesis"
 
 
 def test_legacy_copies_of_the_thesis_do_not_enter_its_evidence_corpus(project):

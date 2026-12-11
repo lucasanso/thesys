@@ -368,8 +368,12 @@ def save(conn, project, kind, format, name, content, *, session=None):
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind='chat' AND sha=?",
                                 (project, sha)).fetchone()
     elif format == "pdf":
+        # Reference articles and materials under analysis are separate: a thesis sent for analysis never turns
+        # into (or is answered with) a library article, and only articles form the knowledge base.
+        kinds = ["article"] if kind == "article" else ["thesis", "analysis"]
         existing = conn.execute("""SELECT * FROM documents WHERE project=? AND chat_session IS NULL AND format='pdf' AND sha=?
-                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, kind)).fetchone()
+                                   AND kind IN (SELECT value FROM json_each(?))
+                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, dump(kinds), kind)).fetchone()
     else:
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
                                 (project, kind, sha)).fetchone()
@@ -1052,6 +1056,8 @@ def queue_comparison(project: str, selection: ComparisonRequest, user: User,
             checked = only_section_pages(doc_pages, section if doc == selection.document else None)
             if any(page["review"] for page in checked) or not any(page["text"].strip() for page in checked):
                 raise HTTPException(422, f"{document['name']} tem páginas que exigem revisão. Envie uma versão com texto extraível ou cole a transcrição.")
+            if doc != selection.document and document["kind"] != "article":
+                raise HTTPException(422, "Compare apenas com artigos de referência da biblioteca.")
             corpus.append({key: document[key] for key in ("id", "name", "kind", "format", "sha")} | {"pages": len(doc_pages)})
         target, *sources = corpus
         pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (target["id"],)).fetchall()
