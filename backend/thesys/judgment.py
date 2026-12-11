@@ -1,4 +1,4 @@
-import re
+import json
 
 from pydantic import ValidationError
 
@@ -6,11 +6,11 @@ from .citations import resolve_sources
 from .confidence import estimate_confidence
 from .evidence import JUDGE_CLASSES, NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, Judgment, Quote, literal_evidence
 from .llm import BOOLEAN, STRING, InvalidJSON, Refused, Truncated, array, cached_response, call, object_schema, save_response
+from . import nli
+from .db import db, dump
 from .language import identify_language
+from .numbers import compare as compare_numbers
 from .retrieval import document_chunks, passage_windows, query_embedding_scope, retrieve, search_terms
-
-NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
-
 
 CRITICAL = {"contraditória", "não sustentada"}
 CONCLUSIVE = {"sustentada", "parcial", *CRITICAL}
@@ -36,16 +36,52 @@ def indeterminate(claim, reason, code="outro"):
             "confidence": estimate_confidence("indeterminada", [], extraction_issue=claim.get("extraction_issue"))}
 
 
+def researcher_examples(project, limit=4):
+    """The researcher's own corrections, used as examples so the judgment follows their criteria."""
+    try:
+        with db() as conn:
+            rows = conn.execute("""
+                SELECT r.payload, r.review FROM results r JOIN audits a ON a.id=r.audit
+                WHERE a.project=? AND r.review IS NOT NULL ORDER BY a.rowid DESC, r.rowid DESC LIMIT 200
+            """, (project,)).fetchall()
+    except Exception:
+        return []
+    return select_examples(rows, limit)
+
+
+def select_examples(rows, limit=4):
+    corrected, confirmed = [], []
+    for payload, review in rows:
+        prediction, review = json.loads(payload), json.loads(review)
+        quote = next((item.get("quote") for item in [review.get("evidence") or {}, *prediction.get("evidence", [])]
+                      if item.get("quote")), "")
+        if not quote or review.get("verdict") not in JUDGE_CLASSES:
+            continue
+        example = {"claim": prediction.get("claim", ""), "evidence": quote[:400], "verdict": review["verdict"],
+                   "researcher_note": (review.get("note") or "")[:300]}
+        (corrected if review["verdict"] != prediction.get("verdict") else confirmed).append(example)
+    # Corrections teach the most; one confirmed case keeps the examples balanced.
+    chosen = corrected[:limit - 1] + confirmed[:1] if confirmed else corrected[:limit]
+    return chosen[:limit]
+
+
 def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
     references = {str(index): row["id"] for index, row in enumerate(rows, 1)}
+    hints = nli.read(claim["claim"], rows)
     payload = {"claim": claim["claim"], "thesis_sentence": claim["quote"], "citation": claim["citation"],
                "cited_evidence": [
-                   {"chunk_id": str(index), "source": row["name"], "section": row["section"], "text": row["text"]}
+                   {"chunk_id": str(index), "source": row["name"], "section": row["section"], "text": row["text"],
+                    **({"inference_hint": {key: {"sentence": value["sentence"], "probability": value["score"]}
+                                           for key, value in hints[row["id"]].items() if value}}
+                       if row["id"] in hints else {})}
                    for index, row in enumerate(rows, 1)
                ], "expanded": expanded, **({"tiebreak": True} if tiebreak else {}),
                **({"whole_source": True} if whole else {})}
+    examples = researcher_examples(run["project"])
+    if examples:
+        payload["researcher_examples"] = examples
     cache_key, cached = cached_response(run["project"], "judgment", run["prompt"],
-                                       [claim["citation"], run["corpus"], references, payload, "v3"])
+                                       [claim["citation"], run["corpus"], references, payload, "v4"])
     if cached is not None:
         return cached, None
 
@@ -71,6 +107,12 @@ def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
         "os acentos, e use o chunk_id desse trecho. Toda classificação diferente de indeterminada exige ao menos uma "
         "evidência. Justifique e sugira uma revisão em uma frase curta para cada campo."
     )
+    if hints:
+        instruction += (" inference_hint traz frases que um modelo local de inferência marcou como confirmando "
+                        "(entails) ou contradizendo (contradicts) a afirmação: confira-as, mas decida pelo texto.")
+    if examples:
+        instruction += (" researcher_examples são classificações corrigidas pelo pesquisador deste projeto: siga o "
+                        "mesmo critério em casos semelhantes.")
     if whole:
         instruction += (" cited_evidence contém o artigo inteiro: se nenhum trecho sustenta a afirmação, não use "
                         "indeterminada por falta de busca.")
@@ -277,6 +319,21 @@ def evaluate(run, claim, query, ids):
     return result, first, None
 
 
+def chunk_text_pairs(ids):
+    if not ids:
+        return []
+    try:
+        with db() as conn:
+            return [tuple(row) for row in conn.execute(
+                "SELECT id, text FROM chunks WHERE id IN (SELECT value FROM json_each(?))", (dump(list(dict.fromkeys(ids))),))]
+    except Exception:
+        return []
+
+
+def chunk_texts(ids):
+    return [text for _, text in chunk_text_pairs(ids)]
+
+
 def note(result, *messages):
     return {**result, "needs_review": True, "missing_information": [*result["missing_information"], *messages]}
 
@@ -359,17 +416,39 @@ def audit_claim(run, claim):
     complementary = {}
     for row in retrieve(run["project"], query, other_ids, 20, 6):
         complementary[row["document"]] = {"document": row["document"], "name": row["name"], "page": row["page"]}
-    source_numbers = set(NUMBERS.findall(" ".join(e["quote"] for e in result["evidence"])))
-    claim_numbers = {v.strip() for v in NUMBERS.findall(claim["quote"].replace(citation, ""))}
-    missing_numbers = sorted(claim_numbers - {v.strip() for v in source_numbers})
-    if result["verdict"] == OUTSIDE_SCOPE:
-        missing_numbers = []
+    missing_numbers, conflicts = [], []
+    if result["verdict"] not in {OUTSIDE_SCOPE, "indeterminada"} and result["evidence"]:
+        quotes = " ".join(e["quote"] for e in result["evidence"])
+        context = quotes + " " + " ".join(chunk_texts([e["chunk_id"] for e in result["evidence"] if e.get("chunk_id")]))
+        missing_numbers, _ = compare_numbers(claim["quote"], context, citation=citation)
+        _, conflicts = compare_numbers(claim["quote"], quotes, citation=citation)
+        conflicts = [item for item in conflicts if item["thesis"] in missing_numbers]
+    if conflicts and result["verdict"] == "sustentada":
+        # A different value for the same unit cannot fully support the claim.
+        result = note({**result, "verdict": "parcial", "model_verdict": result.get("model_verdict", "sustentada")},
+                      *(f"Valor divergente: a tese informa {item['thesis']} e a fonte {', '.join(item['source'])}."
+                        for item in conflicts))
+    agreement = None
+    if result["evidence"] and nli.enabled():
+        texts = dict(chunk_text_pairs([e["chunk_id"] for e in result["evidence"] if e.get("chunk_id")]))
+        agreement = nli.evidence_agreement(claim["claim"], [
+            nli.premise_for(e["quote"], texts.get(e.get("chunk_id"), "")) for e in result["evidence"]])
+    independent = False
+    if agreement:
+        entails, contradicts = agreement
+        result = {**result, "inference": {"entailment": round(entails, 3), "contradiction": round(contradicts, 3)}}
+        if result["verdict"] == "sustentada" and contradicts >= nli.STRONG:
+            result = note(result, "O modelo de inferência local lê a evidência como contradição; confira a classificação.")
+        elif result["verdict"] in CRITICAL and entails >= nli.STRONG:
+            result = note(result, "O modelo de inferência local lê a evidência como confirmação; confira a classificação.")
+        independent = (result["verdict"] == "sustentada" and entails >= nli.STRONG) or (
+            result["verdict"] == "contraditória" and contradicts >= nli.STRONG)
     high = result["verdict"] in CRITICAL
     pending = bool(result["missing_information"]) or (bool(missing_numbers) and not high)
     confidence = estimate_confidence(result["verdict"], result["evidence"], cited=True,
-                                     repeated=repeated,
-                                     pending=pending)
+                                     repeated=repeated, pending=pending, independent=independent)
     return {**claim, **result, "complementary": list(complementary.values()), "numbers_to_review": missing_numbers,
+            "numeric_conflicts": conflicts,
             "needs_review": result["needs_review"] or high or bool(missing_numbers) or result["verdict"] == OUTSIDE_SCOPE,
             "severity": "alta" if high else "revisão" if result["verdict"] != "sustentada" or missing_numbers else "baixa",
             "assessment": "suspeita" if high else "avaliação assistida", "confidence": confidence}

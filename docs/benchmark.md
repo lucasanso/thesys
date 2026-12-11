@@ -86,3 +86,13 @@ Cada «Concordo» ou «Discordo» registrado no relatório indica se o veredito 
 PYTHONPATH=backend THESYS_DATA=/caminho/dos/dados python -m thesys.benchmark ID_DO_PROJETO \
   --calibrate-from-reviews ID_AUDITORIA_1 ID_AUDITORIA_2 > calibracao.json
 ```
+
+## Modelo de inferência local (NLI)
+
+Antes de ativar `NLI_MODEL` numa instalação, confira o modelo em pares conhecidos. O comando falha se o modelo ler uma contradição como confirmação ou o contrário:
+
+```sh
+NLI_MODEL=Xenova/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 PYTHONPATH=backend python backend/tests/check_nli_model.py
+```
+
+Use a exportação completa (`onnx/model.onnx`, padrão). A versão int8 (`NLI_FILE=onnx/model_quantized.onnx`) ocupa menos memória, mas confundiu «aumentou» com «reduziu» nos testes.
