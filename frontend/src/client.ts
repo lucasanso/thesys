@@ -1,6 +1,6 @@
 import type {StyleResult} from './StyleAnalysis'
 
-export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'fora do escopo da fonte', 'fonte não disponível', 'indeterminada'] as const
+export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'fora do escopo da fonte', 'fonte não disponível', 'sem referência', 'indeterminada'] as const
 export type Verdict = typeof classes[number]
 export type Project = {id: string; name: string; consent: number}
 export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string;
@@ -10,7 +10,7 @@ export type LiteralOverlap = {excerpt: string; words: number; start: number; end
   location?: {document: string; page: number; start: number; end: number}}
 export type Document = {
   id: string; name: string; kind: 'article' | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
-  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; language?: 'pt' | 'en' | 'und' }
+  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; ocr_pages?: number[]; language?: 'pt' | 'en' | 'und' }
 }
 export type PageRange = {first: number; last: number}
 export type ThesisSection = {id: string; title: string; ranges: PageRange[]}
@@ -36,7 +36,8 @@ export type Finding = {
   review?: {verdict: Verdict; note: string; evidence?: Source | null; false_positive?: boolean}; missing_information: string[]
 }
 export type Report = Run & {
-  metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number}
+  metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number;
+    indeterminate_reasons?: {code: string; label: string; count: number}[]}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
   usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}
   literal_check?: {checked_parts: number; matches: LiteralOverlap[]}

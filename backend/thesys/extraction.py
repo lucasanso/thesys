@@ -130,7 +130,10 @@ def draft_claims(run, part, *, complete):
                 continue
             selected.append({"first": first, "last": last, "citation": citation if isinstance(citation, str) else "",
                              "claim": claim.strip() if isinstance(claim, str) else ""})
-        rewrite = [{"id": str(index), "quote": text[spans[item["first"]][0]:spans[item["last"]][1]]}
+        rewrite = [{"id": str(index), "quote": text[spans[item["first"]][0]:spans[item["last"]][1]],
+                    # The preceding sentence resolves pronouns such as "Isso" or "esse efeito".
+                    "previous": text[spans[str(int(item["first"]) - 1)][0]:spans[str(int(item["first"]) - 1)][1]]
+                    if str(int(item["first"]) - 1) in spans else ""}
                    for index, item in enumerate(selected) if not item["claim"]]
         if not rejected:
             valid_anchors = [{**{"first_span": item["first"], "last_span": item["last"], "citation": item["citation"]},
@@ -140,8 +143,9 @@ def draft_claims(run, part, *, complete):
             keys = [item["id"] for item in rewrite]
             schema = object_schema(claims={**array(object_schema(id={"type": "string", "enum": keys}, claim=STRING)),
                                            "maxItems": limit})
-            rewritten = invoke("rewrite_claims", "Reescreva cada afirmação explícita em uma frase fiel e verificável. "
-                               "Preserve números, termos, condições e modalidade. Use o ID recebido. "
+            rewritten = invoke("rewrite_claims", "Reescreva cada afirmação explícita em uma frase fiel, autocontida e verificável. "
+                               "Preserve números, termos, condições e modalidade. Use previous apenas para substituir "
+                               "pronomes e referências vagas pelo termo a que se referem. Use o ID recebido. "
                                "Separe proposições independentes em itens com o mesmo ID.", {"anchors": rewrite}, schema)
             summaries = {}
             if isinstance(rewritten.get("claims"), list):
@@ -207,7 +211,7 @@ def draft_claims(run, part, *, complete):
         claim = make_claim(run, part, first, last, title, span_ids=labels, extraction_issue=issue, extraction_status=status)
         if status == "localizacao_nao_confirmada":
             explanation = EXTRACTION_MESSAGES["extracao_pdf_revisao" if part["review"] else issue]
-            claim = indeterminate(claim, explanation)
+            claim = indeterminate(claim, explanation, "localizacao_nao_confirmada")
             claim["recommendation"] = "Reprocesse este trecho ou revise a extração do original."
         recovered.append(claim)
     return [*claims.values(), *recovered]

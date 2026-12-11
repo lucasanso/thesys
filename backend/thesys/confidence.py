@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .calibration import lookup
-from .evidence import OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
+from .evidence import NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
 
 
 @lru_cache(maxsize=8)
@@ -35,7 +35,7 @@ def extraction_confidence(finding):
 def estimate_confidence(verdict, evidence, *, cited=False, repeated=False, pending=False, extraction_issue=None):
     verified = {item["document"] for item in evidence if item.get("document") and item.get("quote")
                 and not item.get("review_required")}
-    if verdict in {"indeterminada", OUTSIDE_SCOPE, SOURCE_UNAVAILABLE} or not verified:
+    if verdict in {"indeterminada", OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, NO_REFERENCE} or not verified:
         factors = ["A fonte identificada não cobre a afirmação."] if verdict == OUTSIDE_SCOPE else [
             "Evidência insuficiente para estimar a confiança em um julgamento conclusivo."]
         if extraction_issue:

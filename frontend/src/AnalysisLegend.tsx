@@ -13,6 +13,7 @@ const meanings: Record<typeof labels[number], string> = {
   'não sustentada': 'A fonte pertinente não oferece base para a afirmação.',
   'fora do escopo da fonte': 'A referência localizada trata de outra população, medida ou condição.',
   'fonte não disponível': 'A fonte citada precisa ser importada ou identificada na biblioteca.',
+  'sem referência': 'A afirmação factual não tem citação na tese.',
   indeterminada: 'A evidência disponível é insuficiente para concluir.',
   [plagiarismRisk]: 'Trecho sem aspas coincide com um artigo indexado. Confira a atribuição.',
   [quotedOverlap]: 'Trecho entre aspas coincide com um artigo indexado.',

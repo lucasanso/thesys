@@ -176,7 +176,7 @@ def check(url, token, folder, chromium, verify_crossref):
         legend = page.locator(".sidebar .analysis-legend")
         expect(legend.locator("dt")).to_have_text([
             "sustentada", "parcial", "contraditória", "não sustentada",
-            "fora do escopo da fonte", "fonte não disponível", "indeterminada",
+            "fora do escopo da fonte", "fonte não disponível", "sem referência", "indeterminada",
             "Risco de plágio", "Coincidência literal entre aspas",
         ])
         expect(legend.get_by_text("As fontes confirmam a afirmação.", exact=True)).to_be_visible()

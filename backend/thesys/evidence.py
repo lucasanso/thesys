@@ -7,9 +7,13 @@ from pydantic import BaseModel
 
 OUTSIDE_SCOPE = "fora do escopo da fonte"
 SOURCE_UNAVAILABLE = "fonte não disponível"
-CLASSES = ("sustentada", "parcial", "contraditória", "não sustentada", OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, "indeterminada")
-NONCONCLUSIVE = {"indeterminada", OUTSIDE_SCOPE, SOURCE_UNAVAILABLE}
-MODEL_CLASSES = tuple(label for label in CLASSES if label not in {OUTSIDE_SCOPE, SOURCE_UNAVAILABLE})
+NO_REFERENCE = "sem referência"
+CLASSES = ("sustentada", "parcial", "contraditória", "não sustentada", OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, NO_REFERENCE,
+           "indeterminada")
+NONCONCLUSIVE = {"indeterminada", OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, NO_REFERENCE}
+MODEL_CLASSES = tuple(label for label in CLASSES if label not in {OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, NO_REFERENCE})
+# The citation audit may also say that the located source deals with another subject.
+JUDGE_CLASSES = (*MODEL_CLASSES[:4], OUTSIDE_SCOPE, "indeterminada")
 QUOTE_SEGMENTS = re.compile(r"(?<=[^\W\d_])-[^\S\n]*\n\s*(?=[^\W\d_])|\s+|.[\u0300-\u036f]*")
 TYPOGRAPHY = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "‑": "-", "\u00ad": None,
                           **{char: unicodedata.normalize("NFKC", char) for char in "ﬀﬁﬂﬃﬄﬅﬆ"}})
@@ -21,6 +25,11 @@ class Quote(BaseModel):
     quote: str
 
 
+class Part(BaseModel):
+    part: str
+    verdict: str
+
+
 class Judgment(BaseModel):
     verdict: str
     issue_types: list[str]
@@ -29,6 +38,7 @@ class Judgment(BaseModel):
     recommendation: str
     needs_review: bool
     missing_information: list[str]
+    parts: list[Part] = []
 
 
 def normalize(text):
