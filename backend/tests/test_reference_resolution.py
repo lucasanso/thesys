@@ -147,3 +147,8 @@ def test_page_layout_survives_a_failed_table_detection(monkeypatch):
     monkeypatch.setattr(pymupdf.Page, "find_tables", lambda *_args, **_kwargs: None)
     features = layout_features(page, page.get_text("blocks"))
     assert features["tables"] == [] and features["captions"]
+
+
+def test_shared_models_are_built_once():
+    from thesys import retrieval
+    assert hasattr(retrieval.embedding, "cache_info") and hasattr(retrieval.reranker, "cache_info")
