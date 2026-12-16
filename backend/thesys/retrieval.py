@@ -311,6 +311,11 @@ def query_vector(query):
 
 
 def semantic_ids(project, query, documents, limit):
+    return [key for key, _ in semantic_hits(project, query, documents, limit)]
+
+
+def semantic_hits(project, query, documents, limit):
+    """Chunk ids with their cosine similarity to the query, best first."""
     if not os.environ.get("QDRANT_URL"):
         return []
     from qdrant_client import models
@@ -323,7 +328,7 @@ def semantic_ids(project, query, documents, limit):
         models.FieldCondition(key="document", match=models.MatchAny(any=documents))
     ])).points
     telemetry.record("qdrant", time.perf_counter() - started)
-    return [str(hit.id) for hit in hits]
+    return [(str(hit.id), float(hit.score)) for hit in hits]
 
 
 @lru_cache

@@ -152,3 +152,17 @@ def test_page_layout_survives_a_failed_table_detection(monkeypatch):
 def test_shared_models_are_built_once():
     from thesys import retrieval
     assert hasattr(retrieval.embedding, "cache_info") and hasattr(retrieval.reranker, "cache_info")
+
+
+def test_queries_are_translated_into_each_other_language_of_the_library(monkeypatch):
+    from thesys import judgment
+    asked = []
+    monkeypatch.setattr(judgment, "translated_query", lambda run, claim, language: asked.append(language) or f"[{language}]")
+    corpus = [{"id": key, "metadata": {"language": language}} for key, language in
+              (("a", "en"), ("b", "es"), ("c", "pt"), ("d", "und"), ("e", None))]
+    claim = {"claim": "O treino de força aumentou a velocidade de marcha dos participantes.", "quote": ""}
+    run = {"corpus": corpus, "scope": {"language": "pt"}}
+    assert judgment.queries(run, claim, "consulta", list("abcde")) == ["consulta", "[en]", "[es]"]
+    assert asked == ["en", "es"]
+    asked.clear()
+    assert judgment.queries(run, claim, "consulta", ["c", "d"]) == ["consulta"] and asked == []

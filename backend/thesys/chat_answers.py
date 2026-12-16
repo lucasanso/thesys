@@ -286,21 +286,24 @@ def answer(project, session, question, language, documents, consent, run_id, mat
         for part in parts[:MAX_CLAIMS]:
             preferred.update(prioritized(part["text"], catalogue, part["bibliography"]))
     groups = preflight(project, query, selected if about_material else [], catalogue, preferred)
-    if not any(groups):
-        return final_response(uncovered(selected if about_material else []), status="ausente", kept=0, rejected=0)
-
     run = {"id": run_id, "project": project, "scope": {"mode": "deep", "profile": "rapido"},
            "corpus": list(catalogue.values()), "bibliography": "", "prompt": PROMPT_VERSION}
     configured = bool(consent and model())
-    # Translate only once there is evidence for the topic. A refusal never needs a paid call.
+    # A question in another language than the articles can find nothing in its own words, so it is translated
+    # before the search gives up. Without a model there is no translation and the answer stays "ausente".
+    if not any(groups) and not configured:
+        return final_response(uncovered(selected if about_material else []), status="ausente", kept=0, rejected=0)
     if configured and intent not in {"listar_fontes", "mostrar_trechos"}:
         claim = {"claim": query, "quote": question, "location": {"page": None}}
         try:
             translated = queries(run, claim, query, list(catalogue))[1:]
-        except TechnicalFailure:
+        except Paused:
+            # Translation only widens the search; a provider, budget or configuration problem leaves the original.
             translated = []
         for alternative in translated:
             groups.append(relevant_rows(project, alternative, catalogue, preferred))
+    if not any(groups):
+        return final_response(uncovered(selected if about_material else []), status="ausente", kept=0, rejected=0)
 
     findings, limited = [], False
     if configured and intent == "revisar_material" and selected:

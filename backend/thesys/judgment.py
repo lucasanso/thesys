@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from functools import wraps
 
@@ -254,7 +255,7 @@ def with_neighbors(rows, chunks, hits):
 
 
 def english_query(run, claim):
-    """Translate the claim for lexical search in English sources; the embeddings are already multilingual."""
+    """Translate the claim into English; kept as before so the cached translations stay valid."""
     payload = {"claim": claim["claim"]}
     key, cached = cached_response(run["project"], "query-en", "v1", payload)
     if cached is not None:
@@ -263,7 +264,7 @@ def english_query(run, claim):
         raw = call(run["project"], run["id"], "query_translation",
                    "Traduza a afirmação para o inglês técnico usado em artigos científicos, preservando números, "
                    "unidades, populações e termos técnicos. Devolva só a tradução em query.",
-                   payload, object_schema(query=STRING), page=claim["location"]["page"])
+                   payload, object_schema(query=STRING), page=(claim.get("location") or {}).get("page"))
     except (InvalidJSON, Refused, Truncated):
         return ""
     query = raw.get("query", "") if isinstance(raw, dict) else ""
@@ -273,13 +274,49 @@ def english_query(run, claim):
     return ""
 
 
+def translated_query(run, claim, language):
+    """Translate the claim into a language of the library; the original query is always searched too."""
+    if language == "en":
+        return english_query(run, claim)
+    payload = {"claim": claim["claim"], "language": language}
+    key, cached = cached_response(run["project"], f"query-{language}", "v1", payload)
+    if cached is not None:
+        return cached.get("query", "")
+    try:
+        raw = call(run["project"], run["id"], "query_translation",
+                   "Traduza a afirmação para o idioma indicado em language (código ISO 639-1), no registro técnico "
+                   "usado em artigos científicos, preservando números, unidades, populações e termos técnicos. "
+                   "Devolva só a tradução em query.",
+                   payload, object_schema(query=STRING), page=(claim.get("location") or {}).get("page"))
+    except (InvalidJSON, Refused, Truncated):
+        return ""
+    query = raw.get("query", "") if isinstance(raw, dict) else ""
+    if isinstance(query, str) and query.strip():
+        save_response(run["project"], key, {"query": query.strip()})
+        return query.strip()
+    return ""
+
+
+def library_languages(run, ids):
+    """Languages of the articles being searched, as their metadata records them; no language is assumed."""
+    found = {(item.get("metadata") or {}).get("language") for item in run["corpus"] if item["id"] in set(ids)}
+    # "und" marks an article whose language was not detected: there is nothing to translate into.
+    return sorted(language for language in found
+                  if isinstance(language, str) and language != "und" and re.fullmatch(r"[a-z]{2,3}", language))
+
+
 def queries(run, claim, query, ids):
+    """The original query plus one translation for each other language present among the searched articles."""
     found = [query]
-    languages = {(item.get("metadata") or {}).get("language") for item in run["corpus"] if item["id"] in ids}
-    if "en" in languages and identify_language(claim["claim"] + " " + claim["quote"]) != "en":
-        translated = english_query(run, claim)
-        if translated:
-            found.append(translated)
+    own = identify_language(claim["claim"] + " " + claim["quote"])
+    if own == "und":
+        # Short claims are often undetectable; the language declared for the audited material decides then.
+        own = (run.get("scope") or {}).get("language") or own
+    for language in library_languages(run, ids):
+        if language != own:
+            translated = translated_query(run, claim, language)
+            if translated and translated not in found:
+                found.append(translated)
     return found
 
 

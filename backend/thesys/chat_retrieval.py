@@ -9,7 +9,7 @@ from .db import db, document_pages, dump
 from .evidence import normalize
 from .judgment import inference_threshold, merge
 from .library import CHAT_KNOWLEDGE_KIND_SQL
-from .retrieval import chunks, rerank_scores, retrieve, search_terms
+from .retrieval import chunks, rerank_scores, retrieve, search_terms, semantic_hits
 from .segmentation import excerpt_spans, split_thesis
 
 INTENTS = {
@@ -201,6 +201,17 @@ def relevant_rows(project, query, catalogue, preferred=(), *, focus=None):
         if (score is not None and math.isfinite(score) and score >= rerank_min
                 or score is None and lexical_match):
             filtered.append(row)
+    if not filtered and rows:
+        # The int8 reranker scores cross-language pairs low (a Portuguese passage for an English question can get
+        # -3), while the multilingual embedding still ranks it near the top. Only when nothing passes the reranker,
+        # accept passages whose vector similarity clears RAG_VECTOR_MIN; unrelated pairs measured below 0.45.
+        vector_min = inference_threshold("RAG_VECTOR_MIN", .55)
+        try:
+            similarity = dict(semantic_hits(project, query, ids, 60))
+        except Exception:
+            similarity = {}
+        filtered = [row for row in rows if not row.get("review") and len(row["text"].strip()) >= 12
+                    and similarity.get(row["id"], -1) >= vector_min]
     return sorted(filtered, key=lambda row: row["document"] not in preferred)
 
 
