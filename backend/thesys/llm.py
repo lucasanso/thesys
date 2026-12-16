@@ -296,21 +296,32 @@ def valid_schema(value, schema):
     return True
 
 
-def valid_cache_response(value, schema, payload):
-    if not isinstance(value, dict) or not valid_schema(value, schema):
-        return False
+def invalid_reason(value, schema, payload):
+    """Name the first check a response fails, so invalid answers can be counted by cause without logging content."""
+    if not isinstance(value, dict):
+        return "json_invalido"
+    if not valid_schema(value, schema):
+        return "fora_do_esquema"
     if not all("claim" not in item or bool(item["claim"].strip()) for item in value.get("claims", []) if isinstance(item, dict)):
-        return False
+        return "claim_vazio"
     evidence = value.get("evidence", [])
     if "query" in value and not str(value["query"]).strip():
-        return False
+        return "consulta_vazia"
     if "evidence" in value and not evidence and value.get("verdict") not in {None, "indeterminada"}:
-        return False
+        return "veredito_sem_evidencia"
     sources = payload.get("sources", payload.get("cited_evidence", [])) if isinstance(payload, dict) else []
     available = {item["chunk_id"]: item["text"] for item in sources
                  if isinstance(item, dict) and "chunk_id" in item and "text" in item}
-    return not evidence or all(item.get("chunk_id") in available and
-                              quote_span(available[item["chunk_id"]], item.get("quote", "")) for item in evidence)
+    for item in evidence:
+        if item.get("chunk_id") not in available:
+            return "trecho_inexistente"
+        if not quote_span(available[item["chunk_id"]], item.get("quote", "")):
+            return "citacao_nao_literal"
+    return None
+
+
+def valid_cache_response(value, schema, payload):
+    return invalid_reason(value, schema, payload) is None
 
 
 def configure_request(project, run, name, instruction, payload, schema, *, max_output=None, page=None):
@@ -488,7 +499,10 @@ def request(project, run, name, instruction, payload, schema, *, max_output=None
                 parsed_result = parse_object(getattr(message, "content", None))
             except InvalidJSON:
                 pass
-        cacheable = bool(request_key and valid_cache_response(parsed_result, schema, payload))
+        problem = invalid_reason(parsed_result, schema, payload) if request_key else None
+        cacheable = bool(request_key and problem is None)
+        if problem:
+            LOG.warning("LLM invalid response run=%s step=%s reason=%s", run, name, problem)
         status = "unknown" if not used else "invalid" if request_key and not cacheable else "recorded"
         with db() as conn:
             conn.execute("UPDATE usage SET status=?,input=?,output=?,cost=?,latency=? WHERE id=?",
