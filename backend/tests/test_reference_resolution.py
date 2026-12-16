@@ -115,3 +115,35 @@ def test_appendix_after_the_reference_list_is_indexed_but_the_list_is_not():
     rows = list(chunks(pages))
     assert {row[0] for row in rows} == {1, 4}
     assert not any("Invented title" in row[-1] for row in rows)
+
+
+def test_layout_refresh_without_metadata_flag_only_fills_empty_fields(tmp_path, monkeypatch):
+    import json
+    from thesys import db, reindex, worker
+    monkeypatch.setattr(db, "DATA", tmp_path)
+    db.initialize()
+    with db.db() as conn:
+        conn.execute("INSERT INTO projects (id, owner, name) VALUES ('p', 'teste', 'P')")
+        conn.execute("""INSERT INTO documents (id, project, kind, format, name, sha, status, metadata)
+                        VALUES ('d', 'p', 'article', 'pdf', 'a.pdf', 's', 'ready', ?)""",
+                     (json.dumps({"title": "Stored title", "authors": "", "year": 1999}),))
+    found = {"title": "New title", "authors": "Ana Beta", "year": 2021}
+    monkeypatch.setattr(worker, "extract_pdf", lambda *_: {"pages": [], "metadata": found})
+    for metadata, expected in ((False, ("Stored title", 1999)), (True, ("New title", 2021))):
+        assert reindex.refresh_layout(metadata=metadata) == (1, 0)
+        with db.db() as conn:
+            stored = json.loads(conn.execute("SELECT metadata FROM documents").fetchone()[0])
+        assert (stored["title"], stored["year"]) == expected and stored["authors"] == "Ana Beta"
+
+
+def test_page_layout_survives_a_failed_table_detection(monkeypatch):
+    import pymupdf
+    from thesys.pdf import layout_features
+    page = pymupdf.open().new_page()
+    body = "The invented trial measured walking speed in two groups of invented participants over time. "
+    for line in range(8):
+        page.insert_text((72, 90 + 16 * line), body[:80])
+    page.insert_text((72, 300), "Table 1. Invented results of the invented trial in both groups")
+    monkeypatch.setattr(pymupdf.Page, "find_tables", lambda *_args, **_kwargs: None)
+    features = layout_features(page, page.get_text("blocks"))
+    assert features["tables"] == [] and features["captions"]

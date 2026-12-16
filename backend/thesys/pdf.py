@@ -189,7 +189,8 @@ def layout_features(page, blocks):
         offset += len(text) + 2
     tables = []
     if any(re.match(r"(?i)\s*(?:tabela|table|quadro)\b", item["text"]) for item in captions):
-        for table in page.find_tables().tables[:12]:
+        found = page.find_tables()  # None when the layout model fails, as it does on pages it runs out of memory for
+        for table in (found.tables if found else [])[:12]:
             matches = [(item["start"], item["end"]) for item in captions
                        if abs(item["bbox"][3] - table.bbox[1]) <= 140]
             if matches:
@@ -294,6 +295,7 @@ if __name__ == "__main__":
     memory = 1_600_000_000
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     resource.setrlimit(resource.RLIMIT_CPU, (120, 125))
+    pymupdf.set_messages(fd=2)  # library warnings go to stderr, so stdout carries only the JSON result
     try:
         print(json.dumps(extract(sys.argv[1]), ensure_ascii=False))
     except RocmOcrError:
