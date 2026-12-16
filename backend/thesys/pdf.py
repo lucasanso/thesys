@@ -4,11 +4,113 @@ import os
 import re
 import resource
 import sys
+from statistics import median
 
 import pymupdf
 
 DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
 YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
+PUBLICATION = re.compile(r"(?i)\b(?:publicad[oa]s?|published|publicação|publication date|version of record)\b")
+EDITORIAL = re.compile(r"(?i)\b(?:recebid[oa]s?|received|submitted|submissão|aceit[oa]s?|accepted|revised|revisão|copyright)\b|©")
+JOURNAL = re.compile(r"(?i)\b(?:vol(?:ume)?\.?\s*\d|issue\s*\d|revista|journal|issn|pp\.\s*\d)")
+NAME = re.compile(r"^[A-ZÀ-ÖØ-Þ][\w.'’\-]+(?:\s+(?:(?:de|da|do|dos|das|van|der|von)\s+)*[A-ZÀ-ÖØ-Þ][\w.'’\-]+){1,5}$")
+CAPTION = re.compile(r"(?im)^\s*(?:(?:tabela|table|quadro)\s+\d+|(?:figura|figure|fig\.)\s*\d+)\b")
+
+
+def article_metadata(raw, first):
+    lines = [line.strip() for line in first[:2200].splitlines() if line.strip()]
+    front = []
+    for line in lines:
+        if re.match(r"(?i)^(?:abstract|resumo|introduction|introdução|references|referências)\b", line):
+            break
+        front.append(line)
+    title = (raw.get("title") or "").strip()
+    if not title:
+        title = next((line for line in front if len(line) > 12 and not JOURNAL.search(line)
+                      and not DOI.search(line) and not EDITORIAL.search(line)), "")
+    candidates = [[], []]
+    for line in front:
+        if EDITORIAL.search(line) and not PUBLICATION.search(line):
+            continue
+        publication = PUBLICATION.search(line)
+        years = {int(year) for year in YEAR.findall(line[publication.end():] if publication else line)}
+        if years and (publication or JOURNAL.search(line)) and len(years) == 1:
+            candidates[0 if publication else 1].extend(years)
+    years = next((set(group) for group in candidates if group), set())
+    names = []
+    seen_title = False
+    for line in front:
+        if title and line in title:
+            seen_title = True
+            continue
+        if not seen_title or EDITORIAL.search(line) or JOURNAL.search(line):
+            continue
+        line = re.sub(r"\d+[\s*†]*$", "", line).strip()
+        pieces = [item.strip() for item in re.split(r"\s*[;,]\s*|\s+(?:and|e|&)\s+", line)]
+        if pieces and all(NAME.fullmatch(item) for item in pieces) and not re.search(
+                r"(?i)\b(?:universidade|university|department|departamento|instituto|institute|laborat[oó]rio)\b", line):
+            names.extend(pieces)
+        elif names:
+            break
+    header_doi = DOI.search("\n".join(front))
+    embedded = (raw.get("author") or "").strip()
+    embedded = embedded if embedded and not re.search(r"(?i)^(?:unknown|autor|author|admin|microsoft word|desconhecido)$", embedded) else ""
+    return {"title": title[:350], "authors": ("; ".join(names) or embedded)[:350],
+            "doi": header_doi[0].rstrip(".,;)") if header_doi else None,
+            "year": next(iter(years)) if len(years) == 1 else None}
+
+
+def layout_features(page, blocks):
+    """Record PDF layout hints with offsets into the unchanged, page-indexed text."""
+    dictionary = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+    rich_blocks = {block["number"]: block for block in dictionary["blocks"] if block["type"] == 0}
+    sizes = [span["size"] for block in rich_blocks.values() for line in block["lines"] for span in line["spans"]
+             if len(span["text"].strip()) >= 15]
+    if not sizes:
+        return {}
+    body_size = median(sizes)
+    markers, notes, headings, captions = [], [], [], []
+    offset = 0
+    for block in blocks:
+        if block[6] != 0:
+            continue
+        text = block[4].strip()
+        rich = rich_blocks.get(block[5], {})
+        spans = [span for line in rich.get("lines", []) for span in line["spans"]]
+        footnote = re.match(r"^(\d{1,3})[.)\s]+", text) if block[1] >= page.rect.y0 + page.rect.height * .72 else None
+        if footnote and spans and median(span["size"] for span in spans) <= body_size * .9:
+            notes.append({"number": int(footnote[1]), "start": offset, "end": offset + len(text), "text": text[footnote.end():]})
+        else:
+            cursor = 0
+            for index, span in enumerate(spans):
+                value = span["text"].strip()
+                position = text.find(value, cursor)
+                if not value or position < 0:
+                    continue
+                cursor = position + len(value)
+                previous_span = spans[index - 1] if index else None
+                raised = previous_span and span["size"] <= previous_span["size"] * .85 and (
+                    previous_span["size"] * .19 < previous_span["origin"][1] - span["origin"][1] < previous_span["size"] * .8
+                    and abs(previous_span["bbox"][2] - span["origin"][0]) <= previous_span["size"])
+                if (span["flags"] & pymupdf.TEXT_FONT_SUPERSCRIPT or raised) and re.fullmatch(r"\d{1,3}(?:[,–-]\d{1,3})*", value):
+                    markers.append({"start": offset + position, "end": offset + cursor, "value": value})
+            if (len(text) < 110 and "\n" not in text and not text.endswith((".", "!", "?"))
+                    and spans and all(span["flags"] & pymupdf.TEXT_FONT_BOLD for span in spans)
+                    and median(span["size"] for span in spans) >= body_size * 1.08):
+                headings.append({"start": offset, "title": text})
+        if CAPTION.match(text):
+            captions.append({"start": offset, "end": offset + len(text), "text": text[:600], "bbox": block[:4]})
+        offset += len(text) + 2
+    tables = []
+    if any(re.match(r"(?i)\s*(?:tabela|table|quadro)\b", item["text"]) for item in captions):
+        for table in page.find_tables().tables[:12]:
+            matches = [(item["start"], item["end"]) for item in captions
+                       if abs(item["bbox"][3] - table.bbox[1]) <= 140]
+            if matches:
+                rows = [" | ".join(" ".join(cell.split()) if cell else "" for cell in row) for row in table.extract()]
+                tables.append({"start": matches[0][0], "end": matches[0][1], "text": "\n".join(rows)[:2400]})
+    return {"superscripts": markers, "footnotes": notes, "headings": headings, "tables": tables,
+            "captions": [{key: value for key, value in item.items() if key != "bbox"} for item in captions]}
 
 
 def extract(path):
@@ -31,19 +133,12 @@ def extract(path):
             if len(text) > 160_000 or sum(len(p["text"]) for p in pages) + len(text) > 12_000_000:
                 raise ValueError("PDF excede o limite de texto extraído.")
             label = page.get_label()
-            pages.append({"number": index, "text": text, "review": review, "printed": label or None})
+            pages.append({"number": index, "text": text, "review": review, "printed": label or None,
+                          "features": {} if review else layout_features(page, blocks)})
 
         raw = pdf.metadata or {}
-        first = pages[0]["text"]
-        top = first[:2200]
-        doi = DOI.search(top)
-        year = YEAR.search(top)
-        title = (raw.get("title") or "").strip() or next(
-            (line.strip() for line in first.splitlines() if len(line.strip()) > 12), ""
-        )
         return {
-            "metadata": {"title": title[:350], "authors": (raw.get("author") or "")[:350],
-                         "doi": doi[0].rstrip(".,;)") if doi else None, "year": int(year[0]) if year else None,
+            "metadata": {**article_metadata(raw, pages[0]["text"]),
                          "pages": len(pages), "review_pages": [p["number"] for p in pages if p["review"]]},
             "pages": pages,
         }

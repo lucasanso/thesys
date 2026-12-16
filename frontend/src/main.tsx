@@ -19,6 +19,7 @@ import { Tutorial } from './Tutorial'
 import { AnalysisLegend, VerdictBadge, plagiarismRisk, quotedOverlap } from './AnalysisLegend'
 import { DeepAnalysis } from './DeepAnalysis'
 import { PilotPanel } from './PilotPanel'
+import { LibraryCoverage } from './CitationCoverage'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -770,6 +771,9 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
         </div>
       </div>
     </Panel>
+    {report.bibliography_coverage && <Panel title="Cobertura da bibliografia">
+      <LibraryCoverage coverage={report.bibliography_coverage.library_coverage} pending={report.bibliography_coverage.library_pending}/>
+    </Panel>}
     {deep && !!report.articles?.length && <Panel title="Artigos que fundamentam a análise">
       <ul className="stack">{report.articles.map((article) => <li key={article.document}>
         <SourceLink source={{...article, name: article.title || article.name}} open={open}/>

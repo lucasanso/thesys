@@ -128,17 +128,19 @@ def audit_claim(run, claim):
         from .deep_analysis import analyze_claim
 
         return analyze_claim(run, claim)
-    ids, unresolved = resolve_sources(citation, run["bibliography"], run["corpus"],
+    ids, unresolved = resolve_sources(citation, run.get("bibliography_entries", run["bibliography"]), run["corpus"],
                                       choices=run["scope"].get("citation_choices"))
     states = {state for _, state in unresolved}
-    claim = {**claim, "citation_status": "localizada" if ids else "ambígua" if "ambígua" in states else "não localizada"}
+    claim = {**claim, "citation_status": "localizada" if ids else "ambígua" if "ambígua" in states else "não localizada",
+             "citation_documents": ids}
     query = claim["claim"] if claim["claim"] == claim["quote"] else claim["claim"] + "\n" + claim["quote"]
     if not ids:
         detail = "; ".join(f"{marker}: referência {state}" for marker, state in unresolved[:5])
         result = indeterminate(claim, "Referência ambígua." if "ambígua" in states and len(unresolved) == 1
                                else (detail + ".") if detail else "Referência não localizada na biblioteca.")
         if "ambígua" not in states:
-            related = retrieve(run["project"], query, [item["id"] for item in run["corpus"]], 20, 6, allow_lexical_fallback=True)
+            related = retrieve(run["project"], query, [item["id"] for item in run["corpus"]], 60, 6,
+                               allow_lexical_fallback=True, unrestricted=True)
             result.update(verdict=SOURCE_UNAVAILABLE, recommendation="Importe o artigo citado na Biblioteca.",
                           complementary=[{key: row[key] for key in ("document", "name", "page")} for row in related])
         return result

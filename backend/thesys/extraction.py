@@ -48,9 +48,9 @@ def span_id(value):
 
 
 def candidate(text):
-    # Keep short factual sentences and citations, including results written as a number and unit.
-    return bool(grounded_citation(text, "") or not HEADINGS.fullmatch(text.strip()) and len(text.split()) >= 4
-                or (re.search(r"[A-Za-z]", text) and re.search(r"\d\s*(?:%|°|mg|kg|mL)", text)))
+    return bool(grounded_citation(text, "") or not HEADINGS.fullmatch(text.strip()) and
+                (len(re.findall(r"[^\W\d_]+", text)) >= 2
+                 or re.search(r"[^\W\d_].*\d|\d.*[^\W\d_]", text)))
 
 
 def make_claim(run, part, first, last, text, citation="", **data):
@@ -82,18 +82,23 @@ def draft_claims(run, part, *, complete):
             return {"error": exc.code}
 
     def window(ids):
+        excerpt_start = spans[ids[0]][0]
+        context = {"section": part.get("section_path", []), "preceding_excerpt":
+                   (text[max(0, excerpt_start - 400):excerpt_start] or part.get("preceding_text", ""))[-400:]}
         payload = {"thesis_excerpt": [{"id": label, "text": text[slice(*spans[label])]} for label in ids],
-                   "context": run["scope"].get("context", "")}
-        key, cached = cached_response(run["project"], "claims-by-span", "anchor-pairs-1", [run["prompt"], payload])
+                   "context": run["scope"].get("context", ""), **context}
+        key, cached = cached_response(run["project"], "claims-by-span", "anchor-context-2", [run["prompt"], payload])
         if cached is not None and not part.get("retry_extraction"):
             return cached, {}
-        anchors_key, anchors = cached_response(run["project"], "claim-anchors", "anchor-pairs-1", [run["prompt"], payload])
+        anchors_key, anchors = cached_response(run["project"], "claim-anchors", "anchor-context-2", [run["prompt"], payload])
         allowed = {"type": "string", "enum": ids}
         limit = min(12, len(ids) * 2)
         schema = object_schema(claims={**array(object_schema(first_span=allowed, last_span=allowed, citation=STRING)),
                                        "maxItems": limit})
-        instruction = (f"Marque até {limit} afirmações factuais explícitas, em ordem. Indique apenas o menor intervalo de "
-                       "IDs em first_span e last_span e, em citation, o marcador bibliográfico literal ou string vazia. "
+        instruction = (f"Marque até {limit} afirmações verificáveis presentes em thesis_excerpt, em ordem, mesmo sem citação. "
+                       "Use section e preceding_excerpt para entender termos e retomadas, sem extrair afirmações de lá. "
+                       "Indique o menor intervalo de IDs em first_span e last_span. Em citation, copie o marcador "
+                       "bibliográfico ou a menção literal a autor ou obra, ou devolva uma string vazia. "
                        "Use o mesmo ID em ambos para afirmações em um único span. Ignore títulos e hipóteses sem resultado. "
                        "Se não houver afirmações verificáveis, devolva claims vazio.")
         raw = anchors if anchors is not None and not part.get("retry_extraction") else invoke("claims", instruction, payload, schema)
@@ -144,9 +149,12 @@ def draft_claims(run, part, *, complete):
             keys = [item["id"] for item in rewrite]
             schema = object_schema(claims={**array(object_schema(id={"type": "string", "enum": keys}, claim=STRING)),
                                            "maxItems": limit})
-            rewritten = invoke("rewrite_claims", "Reescreva cada afirmação explícita em uma frase fiel e verificável. "
+            rewritten = invoke("rewrite_claims", "Reescreva cada proposição como uma afirmação autônoma, fiel e verificável. "
                                "Preserve números, termos, condições e modalidade. Use o ID recebido. "
-                               "Separe proposições independentes em itens com o mesmo ID.", {"anchors": rewrite}, schema)
+                               "Substitua retomadas como 'esse efeito' pelo antecedente apenas se estiver claro no texto "
+                               "ou no contexto. Separe proposições independentes em itens com o mesmo ID. "
+                               "O contexto só esclarece a afirmação, sem introduzir fatos ou fontes.",
+                               {"anchors": rewrite, **context}, schema)
             summaries = {}
             if isinstance(rewritten.get("claims"), list):
                 for item in rewritten["claims"][:limit]:

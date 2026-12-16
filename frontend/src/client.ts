@@ -45,7 +45,10 @@ export type Finding = {
   confidence?: Confidence
   review?: {verdict: Verdict; note: string; evidence?: Source | null; false_positive?: boolean}; missing_information: string[]
 }
+export type BibliographyAvailability = {library_coverage: {available: number; ambiguous: number; unavailable: number};
+  library_pending: {entry: string; status: 'ambiguous' | 'unavailable'}[]}
 export type Report = Run & {
+  bibliography_coverage?: BibliographyAvailability
   metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number;
     iff_denominator?: number; citation_origins?: Partial<Record<CitationOrigin, number>>}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
@@ -60,7 +63,7 @@ export type Report = Run & {
 }
 export type CitationCheck = {counts: {located: number; ambiguous: number; missing: number}; truncated: boolean;
   pending: {citation: string; pages: number[]; status: 'ambiguous' | 'missing'; candidates: {id: string; name: string}[]}[];
-  bibliography?: {entries: number; missing_count: number; unused_count: number; dois: string[]; unused: string[];
+  bibliography?: Partial<BibliographyAvailability> & {entries: number; missing_count: number; unused_count: number; dois: string[]; unused: string[];
     missing: {citation: string; pages: number[]}[]; mismatches: {citation: string; reason: string; suggestion: string}[]} | null}
 export type Estimate = {parts: number; sample: number; seconds: number | null; cost_usd: number | null}
 export type Pilot = {conclusive_reviewed: number; sample: number; ece_sample: number; completed: boolean;

@@ -68,24 +68,26 @@ def analyze_claim(run, claim):
         finding = indeterminate({**claim, "citation_status": "sem citação"}, "O modo de auditoria de citações pulou este trecho sem referência.")
         return {**finding, "needs_review": False, "recommendation": "", "assessment": "fora do filtro"}
     citation = claim["citation"]
-    cited, unresolved = resolve_sources(citation, run["bibliography"], corpus,
+    cited, unresolved = resolve_sources(citation, run.get("bibliography_entries", run["bibliography"]), corpus,
                                         choices=run.get("scope", {}).get("citation_choices")) if citation else ([], [])
     ambiguous = any(state == "ambígua" for _, state in unresolved)
     mention = claim.get("citation_mention")
     mentioned = mentioned_sources(mention, corpus) if mention else []
     citation_status = ("localizada" if cited else "ambígua" if ambiguous else "não localizada") if citation else "sem citação"
-    claim = {**claim, "citation_status": citation_status}
+    claim = {**claim, "citation_status": citation_status, "citation_documents": cited}
     all_ids = [doc["id"] for doc in corpus]
     query = claim["claim"]
     search_query = query if query == claim["quote"] else f"{query}\n{claim['quote']}"
     if citation and not cited:
-        related = retrieve(run["project"], search_query, all_ids, 20, 6, allow_lexical_fallback=True, passage_size=1400) if all_ids else []
+        related = retrieve(run["project"], search_query, all_ids, 60, 6, allow_lexical_fallback=True,
+                           passage_size=1400, unrestricted=True) if all_ids else []
         reason = "Há mais de um artigo possível para esta citação." if ambiguous else "O artigo citado não está identificado na biblioteca."
         action = "Escolha o artigo na conferência de referências." if ambiguous else "Importe o artigo citado na Biblioteca."
         finding = indeterminate(claim, reason)
         return {**finding, "verdict": "indeterminada" if ambiguous else SOURCE_UNAVAILABLE, "recommendation": action,
                 "complementary": [{key: row[key] for key in ("document", "name", "page", "format") if key in row} for row in related]}
     ids = cited or mentioned or all_ids
+    unrestricted = not (cited or mentioned)
     if mention:
         detail = ("A busca foi limitada aos documentos compatíveis com a menção nos metadados." if mentioned else
                   "A menção não foi localizada nos metadados. A busca consultou toda a biblioteca.")
@@ -98,7 +100,8 @@ def analyze_claim(run, claim):
         search = search_query
         if causal and len(cited) == 1:
             search += " causalidade desenho observacional causal inference observational design"
-        rows = retrieve(run["project"], search, ids, candidate_limit, limit, allow_lexical_fallback=True, passage_size=1400)
+        rows = retrieve(run["project"], search, ids, candidate_limit * (3 if unrestricted else 1), limit,
+                        allow_lexical_fallback=True, passage_size=1400, unrestricted=unrestricted)
         usable = [row for row in rows if not row["review"]]
         return fit(prioritize_sources(usable) if len(ids) > 1 else usable, budget=6800, query=search)
 

@@ -11,14 +11,14 @@ from pathlib import Path
 from .audit import audit_claim, draft_claims, split_thesis
 from .chat_answers import process_chat_job
 from .chat_sources import docx_sections
-from .citations import citation_attribution
+from .citations import bibliography_catalog, citation_attribution
 from .comparison import VERSION as COMPARISON_VERSION, comparison_finding, source_batches
-from .db import DATA, chat_source_lock, db, dump, identifier, initialize, original
+from .db import DATA, chat_source_lock, db, document_pages, dump, identifier, initialize, original
 from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
 from .language import identify_language
 from .llm import PROMPT_VERSION, Paused, digest, inference_identity, legacy_inference_identity, model
 from .literal_overlap import document_matches
-from .retrieval import chunks, clear_vectors, index_vectors
+from .retrieval import chunks, clear_vectors, index_texts, index_vectors
 from .structure import enrich
 
 LOG = logging.getLogger(__name__)
@@ -110,10 +110,12 @@ def ingest(doc):
     pages = extracted["pages"]
     extracted["metadata"]["language"] = identify_language("\n".join(page["text"][:3000] for page in pages[:4]))
     rows = []
+    indexed = []
     if doc["kind"] in {"article", "chat"}:
         rows = [(identifier(), doc_id, *chunk) for chunk in chunks(pages)]
+        indexed = list(index_texts(rows, extracted["metadata"], pages))
         clear_vectors(project, doc_id)
-        index_vectors(project, doc_id, rows, checkpoint=checkpoint)
+        index_vectors(project, doc_id, rows, checkpoint=checkpoint, texts=indexed)
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_document_running(conn, doc_id)
@@ -127,8 +129,11 @@ def ingest(doc):
         conn.executemany("INSERT INTO pages VALUES (?,?,?,?,?)", [
             (doc_id, p["number"], p["text"], p["printed"], p["review"]) for p in pages
         ])
+        conn.executemany("INSERT INTO page_features VALUES (?,?,?)", [
+            (doc_id, p["number"], dump(p["features"])) for p in pages if p.get("features")
+        ])
         conn.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)", rows)
-        conn.executemany("INSERT INTO lexical VALUES (?,?,?)", [(row[0], project, row[-1]) for row in rows])
+        conn.executemany("INSERT INTO lexical VALUES (?,?,?)", [(row[0], project, text) for row, text in zip(rows, indexed)])
         conn.execute("UPDATE documents SET status='ready',metadata=? WHERE id=?",
                      (dump(extracted["metadata"]), doc_id))
 
@@ -169,7 +174,7 @@ def audit(run):
                 raise Paused("O teste do provedor falhou. Revise e teste a conexão em Configurações.")
         parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
         if not parts:
-            pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],)).fetchall()
+            pages = document_pages(conn, run["document"])
             legacy, detected = split_thesis(pages, run["scope"], legacy=True)
             if not legacy:
                 raise Paused("Nenhum trecho extraível encontrado no escopo. Confira o capítulo, páginas ou OCR.")
@@ -179,6 +184,13 @@ def audit(run):
             conn.execute("UPDATE audits SET bibliography=?,total=? WHERE id=?",
                          (run["bibliography"], len(legacy), run_id))
             parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
+        if not comparing and run["bibliography"]:
+            catalog = conn.execute("SELECT entries FROM audit_bibliography WHERE audit=?", (run_id,)).fetchone()
+            if catalog:
+                run["bibliography_entries"] = json.loads(catalog[0])
+            else:
+                run["bibliography_entries"] = bibliography_catalog(run["bibliography"], run["corpus"])
+                conn.execute("INSERT INTO audit_bibliography VALUES (?,?)", (run_id, dump(run["bibliography_entries"])))
         conn.execute("UPDATE audits SET model=? WHERE id=?", (run["model"], run_id))
     entries = parts[run["next_part"]:]
     try:

@@ -8,7 +8,9 @@ from pathlib import Path
 
 from .audit import CLASSES
 from .calibration import expected_error, fit_calibration
+from .citations import CITATION_ORIGINS
 from .db import db
+from .evidence import normalize, quote_span
 from .retrieval import retrieve
 
 
@@ -52,7 +54,11 @@ def aggregate(items):
         sample = [item for item in items if (value := item.get("confidence")) is not None and low <= value <= high]
         bands[f"{low}-{high}"] = {"sample": len(sample), "accuracy":
                                 sum(item["prediction"] == item["verdict"] for item in sample) / len(sample) if sample else None}
-    return {"sample": len(items), "retrieval_sample": sum(item["recall"] is not None for item in items),
+    stages = {}
+    for name in ("claim_extracted", "citation_detected", "source_resolved"):
+        sample = [item[name] for item in items if item.get(name) is not None]
+        stages[name] = {"sample": len(sample), "rate": sum(sample) / len(sample) if sample else None}
+    return {"sample": len(items), "retrieval_sample": sum(item["recall"] is not None for item in items), "stages": stages,
             "groups": len(groups), "missing_predictions": sum(item["prediction"] is None for item in items),
             "confidence_bands": bands, "fallback_rate": sum(bool(item.get("fallback")) for item in items) / len(items) if items else None,
             "ece": expected_error([(item["confidence"] / 100, item["prediction"] == item["verdict"])
@@ -76,23 +82,44 @@ def run_benchmark(project, annotation, *, calibrate=False):
             WHERE a.id=? AND a.project=?
         """, (annotation["audit"], project))}
     cases = []
+    by_page = {}
+    for prediction in predictions.values():
+        location = prediction.get("location", {})
+        if prediction.get("extraction_status") not in {"sem_afirmacao", "sem_citacao", "localizacao_nao_confirmada", "trecho_original"}:
+            by_page.setdefault(location.get("page"), []).append(prediction)
     for item in annotation["cases"]:
         if item["verdict"] not in CLASSES:
             raise ValueError(f"Classificação inválida: {item['verdict']}")
-        docs = item["cited_documents"]
+        explicit = item.get("cited_documents", [])
+        unrestricted = item.get("unrestricted", not explicit)
+        docs = sorted(document_ids) if unrestricted else explicit
         expected = {(page["document"], page["page"]) for page in item["evidence"]}
-        if set(docs) - document_ids or any(doc not in docs for doc, _ in expected):
+        if set(explicit) - document_ids or any(doc not in docs for doc, _ in expected):
             raise ValueError("A anotação referencia documento fora do corpus citado ou do projeto.")
         if expected - existing_pages:
             raise ValueError("A anotação contém uma página inexistente.")
-        candidates = retrieve(project, item["claim"], docs, candidate_limit=20, limit=20) if expected else []
+        candidates = retrieve(project, item["claim"], docs, candidate_limit=60 if unrestricted else 20, limit=20,
+                              unrestricted=unrestricted) if expected else []
         locations = {(row["document"], row["page"]) for row in candidates}
         first_pages = {(row["document"], row["page"]) for row in candidates[:8]}
         prediction = predictions.get(item.get("claim_id"), {})
+        anchor = item.get("target")
+        if not prediction and anchor:
+            matches = [row for row in by_page.get(anchor["page"], []) if quote_span(row["quote"], anchor["quote"])]
+            prediction = next((row for row in matches if normalize(row["claim"]) == normalize(item["claim"])),
+                              matches[0] if len(matches) == 1 else {})
+        predicted_origin = prediction.get("citation_origin")
+        origin = item.get("citation_origin")
+        if origin is not None and origin not in CITATION_ORIGINS:
+            raise ValueError(f"Origem de citação inválida: {origin}")
         confidence = prediction.get("confidence", {})
         cases.append({**item, "recall": len(locations & expected) / len(expected) if expected else None,
                       "recall_at_8": len(first_pages & expected) / len(expected) if expected else None,
                       "prediction": prediction.get("verdict"), "confidence": confidence.get("score"),
+                      "claim_extracted": bool(prediction and quote_span(prediction.get("quote", ""), anchor["quote"])) if anchor else None,
+                      "citation_detected": predicted_origin == origin if origin is not None else None,
+                      "source_resolved": set(prediction.get("citation_documents", ())) == set(explicit)
+                      if "cited_documents" in item and origin in {"explicita", "herdada"} else None,
                       "raw_confidence": confidence.get("base_score", confidence.get("score")),
                       "fallback": prediction.get("extraction_issue") is not None
                       or prediction.get("extraction_status") in {"localizacao_nao_confirmada", "trecho_original"}})
@@ -103,8 +130,9 @@ def run_benchmark(project, annotation, *, calibrate=False):
                 "revision": os.environ.get("LLM_MODEL_REVISION", "")}
     subsets = {}
     for item in cases:
-        for field in ("language", "type"):
-            subsets.setdefault(f"{field}:{item[field]}", []).append(item)
+        for field in ("language", "type", "citation_origin"):
+            if field in item:
+                subsets.setdefault(f"{field}:{item[field]}", []).append(item)
     return {"overall": aggregate(cases), "subsets": {label: aggregate(items) for label, items in subsets.items()}}
 
 

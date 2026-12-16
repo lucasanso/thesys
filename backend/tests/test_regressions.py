@@ -187,7 +187,7 @@ def test_cancelling_during_indexing_discards_partial_vectors(project, monkeypatc
     cleared = []
     monkeypatch.setattr(worker, "clear_vectors", lambda project, document: cleared.append((project, document)))
 
-    def paused_index(project, document, rows, *, checkpoint):
+    def paused_index(project, document, rows, *, checkpoint, texts):
         assert rows
         indexing.set()
         assert finish.wait(timeout=5)

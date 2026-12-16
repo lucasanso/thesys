@@ -1,5 +1,17 @@
 import {useState, type FormEvent} from 'react'
-import {json, type CitationCheck} from './client'
+import {json, type BibliographyAvailability, type CitationCheck} from './client'
+
+export function LibraryCoverage({coverage, pending}: {
+  coverage: BibliographyAvailability['library_coverage']; pending: BibliographyAvailability['library_pending']
+}) {
+  return <>
+    <p>{coverage.available} entradas com PDF na biblioteca · {coverage.ambiguous} ambíguas · {coverage.unavailable} sem PDF identificado</p>
+    {pending.length > 0 && <details>
+      <summary>Entradas sem PDF identificado ou com mais de um PDF possível</summary>
+      <ul>{pending.map((item, index) => <li key={index}>{item.entry} · {item.status === 'ambiguous' ? 'Ambígua' : 'PDF ausente'}</li>)}</ul>
+    </details>}
+  </>
+}
 
 export function CitationCoverage({path, token, initial}: {path: string; token: string; initial?: CitationCheck}) {
   const [coverage, setCoverage] = useState(initial)
@@ -51,6 +63,8 @@ export function CitationCoverage({path, token, initial}: {path: string; token: s
         <summary>Conferência da bibliografia</summary>
         <div className="stack">
           <p>{coverage.bibliography.entries} entradas · {coverage.bibliography.missing_count} citações sem entrada · {coverage.bibliography.unused_count} entradas sem citação localizada</p>
+          {coverage.bibliography.library_coverage && <LibraryCoverage coverage={coverage.bibliography.library_coverage}
+            pending={coverage.bibliography.library_pending ?? []}/>}
           {!!coverage.bibliography.missing.length && <ul>{coverage.bibliography.missing.map((item) => <li key={item.citation}>
             {item.citation} · p. {item.pages.join(', ')}
           </li>)}</ul>}

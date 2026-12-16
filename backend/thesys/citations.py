@@ -5,15 +5,21 @@ from .evidence import normalize, quote_span
 
 DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
 YEAR = re.compile(r"\b(?:19|20)\d{2}[a-z]?\b", re.I)
-NUMBERED = re.compile(r"(?m)^\s*(?:\[(\d+)\]|(\d+)[.)])\s+")
+NUMBERED = re.compile(r"(?m)^[ \t]*(?:\[(\d+)\]|((?!(?:19|20)\d{2}[.)])\d+)[.)])[ \t]+")
 NUMBERED_MARKER = re.compile(r"\[[\d,;\s\-–]{1,60}\]")
 PARENTHESIS = re.compile(r"\(([^()\n]{2,160})\)")
 AUTHOR_YEAR = re.compile(r"[^\W\d_][\w .,'’&–-]{1,100},\s*(?:19|20)\d{2}[a-z]?(?:,\s*pp?\.\s*\d+(?:[-–]\d+)?)?", re.I)
 NARRATIVE_CITATION = re.compile(r"[^\W\d_][\w .,'’&–-]{1,100}\s+\((?:19|20)\d{2}[a-z]?\)", re.I)
 NARRATIVE_MARKER = re.compile(
-    r"\b[A-ZÀ-Ý][^\W\d_]+(?:[-'’][^\W\d_]+)*(?:\s+(?:(?:da|das|de|do|dos|e|and|&|apud)\s+)?"
+    r"\b(?:[A-ZÀ-Ý]\.\s*)*(?:(?:da|de|van|von|der)\s+)*[A-ZÀ-Ý][^\W\d_]+(?:[-'’][^\W\d_]+)*(?:\s+(?:(?:da|das|de|do|dos|van|von|der|e|and|&|apud)\s+)*"
     r"[A-ZÀ-Ý][^\W\d_]+){0,3}(?:\s+et\s+al\.?)?\s*\((?:19|20)\d{2}[a-z]?\)", re.UNICODE)
 LINKING_NAMES = {"and", "apud", "al", "et", "junior", "neto", "filho"}
+NAME_PARTICLES = {"da", "das", "de", "do", "dos", "van", "von", "der", "del", "du", "la", "le"}
+SHORT_REFERENCE = re.compile(r"(?i)\b(?:ibid(?:em)?\.?|op\.\s*cit\.)")
+SHORT_MARKER = re.compile(r"(?i)\((?:[^()\n]{1,60},\s*)?(?:ibid(?:em)?\.?|op\.\s*cit\.)(?:\s*,[^()\n]{1,30})?\)")
+BARE_SHORT_MARKER = re.compile(r"\b(?:[Ii]bid(?:em)?\.|[A-ZÀ-Ý][^\W\d_]+,\s*op\.\s*cit\.)")
+SUPERSCRIPT = re.compile(r"(?<=[^\W\d_])[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:[,–-][⁰¹²³⁴⁵⁶⁷⁸⁹]+)*")
+SUPERSCRIPT_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
 INSTITUTIONS = {
     "opas": ("opas", "paho", "organização pan-americana da saúde", "organização pan-americana de saúde",
              "pan american health organization", "organización panamericana de la salud"),
@@ -39,7 +45,7 @@ AUTHOR_MENTION = re.compile(
     r"\b(?:(?i:segundo(?:\s+[oa]\s+(?:modelo|teoria|obra|estudo)\s+de)?|conforme|de acordo com|"
     r"(?:a\s+)?(?:teoria|obra|abordagem|conceito|estudo|modelo)\s+de|according to|"
     r"(?:the\s+)?(?:theory|model|work|study)\s+of)\s+)"
-    rf"(?P<name>{AUTHOR_NAME}(?:[ \t]+{AUTHOR_NAME}){{0,2}})",
+    rf"(?P<name>(?:(?:de|da|van|von|der)\s+)*{AUTHOR_NAME}(?:[ \t]+(?:(?:de|da|van|von|der)\s+)*{AUTHOR_NAME}){{0,2}})",
 )
 ATTRIBUTION_VERB = re.compile(
     rf"\b({AUTHOR_NAME}(?:[ \t]+{AUTHOR_NAME}){{0,2}})\s+"
@@ -50,7 +56,7 @@ ANAPHORA = re.compile(
     re.I,
 )
 TITLE_MENTION = re.compile(r'["“«]([^"”»]+)["”»]|\b(?i:na obra|no artigo|no livro|in the (?:article|book))\s+([^,;.!?]+)')
-SENTENCE_END = re.compile(r"(?<!\bet al)(?<!\bp)(?<!\bpp)[.!?][”’\"')\]]*\s+|\n[^\S\n]*\n", re.I)
+SENTENCE_END = re.compile(r"(?<!\bet al)(?<!\bp)(?<!\bpp)(?<!\bop)[.!?][”’\"')\]]*\s+|\n[^\S\n]*\n", re.I)
 
 
 def marker_spans(text):
@@ -73,6 +79,65 @@ def paragraph_sources(text, offset, page):
             for first, last, marker in marker_spans(text)]
 
 
+def layout_markers(page, numbered):
+    features = page.get("features", {})
+    text = page["text"]
+    notes = {str(note["number"]): note for note in features.get("footnotes", [])}
+    candidates = {item["start"]: item for item in features.get("superscripts", [])}
+    for match in SUPERSCRIPT.finditer(text):
+        candidates.setdefault(match.start(), {"start": match.start(), "end": match.end(), "value": match[0]})
+    markers = []
+    for item in candidates.values():
+        number = item["value"].translate(SUPERSCRIPT_DIGITS)
+        note = notes.get(number)
+        before = text[:item["start"]]
+        if re.search(r"(?:\d|\b(?:m|mm|cm|km|mg|kg|s|CO))$", before):
+            continue
+        numeric = f"[{number}]"
+        if note:
+            matches = marker_spans(note["text"])
+            year = YEAR.search(note["text"])
+            author = re.match(r"[^\W\d_][\w'’ -]{1,70}(?=,)", note["text"])
+            marker = matches[0][2] if len(matches) == 1 else (
+                note["text"] if SHORT_REFERENCE.search(note["text"]) else
+                f"{author[0]}, {year[0]}" if author and year else "")
+            if marker:
+                markers.append({**item, "marker": marker, "page": page["number"], "kind": "rodapé",
+                                "target": {"page": page["number"], "start": note["start"], "end": note["end"]}})
+        elif citation_indices(numeric) & numbered:
+            markers.append({**item, "marker": numeric, "page": page["number"], "kind": "sobrescrito"})
+    return markers
+
+
+def contextual_markers(text, offset, page, markers, history):
+    matches = list(SHORT_MARKER.finditer(text))
+    matches.extend(match for match in BARE_SHORT_MARKER.finditer(text)
+                   if not any(item.start() <= match.start() < item.end() for item in matches))
+    shorthand = [{"start": offset + match.start(), "end": offset + match.end(), "page": page, "marker": match[0]}
+                 for match in matches]
+    found = []
+    for item in sorted([*markers, *shorthand], key=lambda row: (row["start"], row["end"])):
+        raw = item["marker"]
+        short = SHORT_REFERENCE.search(raw)
+        if short:
+            if short[0].casefold().startswith("ibid"):
+                candidates = {citation_key(history[-1]): history[-1]} if history else {}
+            else:
+                names = names_in(raw[:short.start()])
+                candidates = {citation_key(marker): marker for marker in history
+                              if names and names <= names_in(YEAR.sub("", marker))}
+            if len(candidates) != 1:
+                continue
+            item = {**item, "marker": next(iter(candidates.values())), "shorthand": short[0]}
+        elif len(split_citation(raw)) == 1 and len(citation_indices(raw)) <= 1:
+            history.append(raw)
+        else:
+            history.append("")
+        if item["marker"]:
+            found.append(item)
+    return found
+
+
 def citation_attribution(part, first, last, proposed="", corpus=()):
     text = part["text"]
     offset = part["start"]
@@ -86,10 +151,24 @@ def citation_attribution(part, first, last, proposed="", corpus=()):
     local = [item for item in markers if item["end"] > offset + first
              and item["start"] < offset + sentence_end]
     if literal or local:
-        marker = literal or local[0]["marker"]
-        return {"citation": marker, "citation_origin": "explicita",
-                "citation_reason": "Marcador bibliográfico na mesma frase da afirmação."}
-    mention = author_mention(text[first:last], corpus)
+        marker = local[0]["marker"] if local and (not literal or citation_key(local[0]["marker"]) == citation_key(literal)) else literal
+        located = next((item for item in local if item["marker"] == marker or citation_key(item["marker"]) == citation_key(marker)), None)
+        reason = "Marcador bibliográfico na mesma frase da afirmação."
+        if located and located.get("kind") == "rodapé":
+            reason = "A chamada no trecho aponta para uma referência no rodapé da página."
+        elif located and located.get("kind") == "sobrescrito":
+            reason = "Número sobrescrito no trecho ligado à bibliografia."
+        if located and located.get("shorthand"):
+            reason += f" A expressão {located['shorthand']} retoma uma referência anterior identificada no texto."
+        if re.search(r"(?i)\bapud\b", marker):
+            reason += " A passagem foi atribuída à fonte secundária indicada por apud."
+        return {"citation": marker, "citation_origin": "explicita", "citation_reason": reason,
+                **({"citation_location": located["target"]} if located and "target" in located else {})}
+    excerpt = text[first:last]
+    mention = author_mention(excerpt, corpus)
+    span = quote_span(excerpt, proposed)
+    if not mention and span and mentioned_sources(excerpt[slice(*span)], corpus):
+        mention = excerpt[slice(*span)]
     if mention:
         return {"citation": "", "citation_origin": "mencao_autoral", "citation_mention": mention,
                 "citation_reason": "Autor ou obra mencionado no trecho, sem marcador bibliográfico."}
@@ -107,6 +186,9 @@ def citation_attribution(part, first, last, proposed="", corpus=()):
 
 def author_mention(text, corpus):
     match = AUTHOR_MENTION.search(text) or ATTRIBUTION_VERB.search(text)
+    if match:
+        return match[1]
+    match = re.search(rf"\b({AUTHOR_NAME}(?:\s+(?:(?:de|da|van|der|von)\s+)*{AUTHOR_NAME}){{0,2}})\s+et\s+al\.", text)
     if match:
         return match[1]
     titles = {normalized_words(match[1] or match[2]) for match in TITLE_MENTION.finditer(text)}
@@ -146,10 +228,11 @@ def names_in(text):
 
 
 def citation_key(citation):
+    citation = secondary(citation)
     doi = DOI.search(citation)
     if doi:
         return doi[0].casefold().rstrip(".,;)")
-    return author_words(secondary(citation))
+    return author_words(citation)
 
 
 def citation_markers(text):
@@ -181,18 +264,17 @@ def references(citation, bibliography):
     doi = DOI.search(citation)
     if doi:
         return [doi[0]]
-    numbered = list(NUMBERED.finditer(bibliography))
+    entries = bibliography if isinstance(bibliography, list) else bibliography_catalog(bibliography)
     indices = citation_indices(citation)
     if indices:
-        return [bibliography[match.end():numbered[i + 1].start() if i + 1 < len(numbered) else len(bibliography)]
-                for i, match in enumerate(numbered) if (match[1] or match[2]) in indices]
+        return [entry["text"] for entry in entries if entry["number"] in indices]
     citation = secondary(citation)
     years = set(YEAR.findall(citation))
     names = names_in(YEAR.sub("", citation))
     if not years or not names:
         return []
-    return [entry for entry in bibliography_entries(bibliography) if years.intersection(YEAR.findall(entry))
-            and names.intersection(names_in(re.split(YEAR, entry, maxsplit=1)[0]))]
+    return [entry["text"] for entry in entries if years.intersection(YEAR.findall(entry["text"]))
+            and names.intersection(names_in(re.split(YEAR, entry["text"], maxsplit=1)[0]))]
 
 
 ENTRY_START = re.compile(r"^(?:\[\d+\]|\d+[.)]\s|[A-ZÀ-Ý][A-ZÀ-Ý'’\- ]{1,40},|[A-ZÀ-Ý][\w'’\-]+,\s*[A-ZÀ-Ý]\.|_{3,})")
@@ -204,7 +286,7 @@ def bibliography_entries(bibliography):
     for line in bibliography.splitlines():
         stripped = line.strip()
         if not stripped:
-            if entries and entries[-1]:
+            if entries and entries[-1] and YEAR.search(entries[-1]):
                 entries.append("")
             continue
         previous = entries[-1] if entries else ""
@@ -214,6 +296,42 @@ def bibliography_entries(bibliography):
         else:
             entries[-1] = (previous[:-1] if previous.endswith("-") else previous + " ") + stripped
     return [entry for entry in entries if entry]
+
+
+def bibliography_catalog(bibliography, corpus=None):
+    numbered = list(NUMBERED.finditer(bibliography))
+    if numbered:
+        entries = [{"number": match[1] or match[2],
+                    "text": bibliography[match.end():numbered[index + 1].start() if index + 1 < len(numbered)
+                                         else len(bibliography)].strip()} for index, match in enumerate(numbered)]
+    else:
+        entries = [{"number": None, "text": entry} for entry in bibliography_entries(bibliography)
+                   if YEAR.search(entry) or DOI.search(entry)]
+    if corpus is not None:
+        for entry in entries:
+            entry["documents"] = entry_documents(entry["text"], corpus)
+    return entries
+
+
+def entry_documents(text, corpus):
+    doi = DOI.search(text)
+    tokenized = f" {normalized_words(text)} "
+    years = {year[:4] for year in YEAR.findall(text)}
+    first = re.match(r"[^\W\d_][\w'’ -]{1,70}(?:,\s*(?:[A-Z]\.\s*)+)?", text)
+    exact, titled, by_author = [], [], []
+    for article in corpus:
+        meta = article["metadata"]
+        registered = (meta.get("doi") or "").casefold().rstrip(".,;)")
+        if doi and registered:
+            if registered == doi[0].casefold().rstrip(".,;)"):
+                exact.append(article["id"])
+            continue
+        title = normalized_words(meta.get("title") or "")
+        if len(title) >= 12 and f" {title} " in tokenized:
+            titled.append(article["id"])
+        elif first and str(meta.get("year")) in years and matches_author(first[0], meta.get("authors") or ""):
+            by_author.append(article["id"])
+    return sorted(exact or titled or by_author)
 
 
 def split_citation(citation):
@@ -229,19 +347,34 @@ def split_citation(citation):
         piece = re.sub(r"\s*\((\s*(?:19|20)\d{2}[a-z]?[^()]*)\)", r", \1", piece)
         years = YEAR.findall(piece)
         names = YEAR.sub("", piece).strip(" ,.")
-        expanded.extend([f"{names}, {year}" for year in years] if len(years) > 1 and names else [piece])
+        expanded.extend([f"{names}, {year}" for year in years]
+                        if len(years) > 1 and names and secondary(piece) == piece else [piece])
     return expanded or [text]
 
 
+def author_tokens(text):
+    return [word for word in author_words(text).split()
+            if not word.isdecimal() and word not in LINKING_NAMES | NAME_PARTICLES | {"e"}]
+
+
+def matches_author(citation, authors):
+    author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
+    groups = [author_tokens(group) for group in re.split(r"(?i)\s*(?:&|\band\b|\be\b)\s*", author)]
+    metadata = [author_tokens(group) for group in re.split(r";|\band\b|&", authors)]
+    for group in groups:
+        names = [word for word in group if len(word) > 1]
+        initials = [word for word in group if len(word) == 1]
+        if not names or not any(set(names) <= set(tokens) and
+                                all(any(token.startswith(initial) for token in tokens if token not in names)
+                                    for initial in initials) for tokens in metadata):
+            return False
+    return bool(groups)
+
+
 def metadata_match(citation, corpus):
-    """Match the first cited author and the year directly against library metadata."""
-    citation = secondary(citation)
-    years = {year[:4] for year in YEAR.findall(citation)}
-    names = [word for word in author_words(YEAR.sub("", citation)).split() if word not in LINKING_NAMES | {"e", "pp"}]
-    if not years or not names:
-        return []
+    years = {year[:4] for year in YEAR.findall(secondary(citation))}
     return [item["id"] for item in corpus if str(item["metadata"].get("year")) in years
-            and names[0] in author_words(item["metadata"].get("authors") or "").split()]
+            and matches_author(citation, item["metadata"].get("authors") or "")]
 
 
 def resolve_sources(citation, bibliography, corpus, *, choices=None):
@@ -287,40 +420,16 @@ def resolve(citation, bibliography, corpus, *, choices=None):
         selected = choices.get(citation_key(citation))
         if selected and any(item["id"] == selected for item in corpus):
             return [selected]
-    found = set()
     citation = secondary(citation)
-    numbered = bool(citation_indices(citation))
-    citation_names = names_in(YEAR.sub("", citation))
-    entries = references(citation, bibliography)
-    if not entries and not numbered and YEAR.search(citation):
-        entries = [citation]
-    for entry in entries:
-        doi = DOI.search(entry)
-        candidates = corpus
-        if doi:
-            query = doi[0].casefold().rstrip(".,;)")
-            exact = {item["id"] for item in corpus if (item["metadata"].get("doi") or "").casefold() == query}
-            if exact:
-                found.update(exact)
-                continue
-            candidates = [item for item in corpus if not item["metadata"].get("doi")]
-        normalized_entry = normalized_words(entry)
-        titled = set()
-        for item in candidates:
-            title = normalized_words(item["metadata"].get("title") or "")
-            if len(title) >= 12 and title in normalized_entry:
-                titled.add(item["id"])
-        if titled:
-            found.update(titled)
-            continue
-        years = {year[:4] for year in YEAR.findall(entry)}
-        entry_tokens = names_in(entry)
-        for item in candidates:
-            meta = item["metadata"]
-            author = names_in(meta.get("authors") or "")
-            same_year = str(meta.get("year")) in years
-            if same_year and author & entry_tokens and (numbered or author & citation_names):
-                found.add(item["id"])
+    if DOI.search(citation):
+        return entry_documents(citation, corpus)
+    catalog = bibliography if isinstance(bibliography, list) else bibliography_catalog(bibliography, corpus)
+    matched = set(references(citation, catalog))
+    found = {document for entry in catalog if entry["text"] in matched for document in entry.get("documents", [])}
+    precise = metadata_match(citation, corpus)
+    if precise:
+        narrowed = found.intersection(precise)
+        return sorted(narrowed or found or precise)
     return sorted(found)
 
 
@@ -332,7 +441,9 @@ def citation_preview(parts, bibliography, corpus, *, choices=None):
         if part["review"]:
             continue
         text = part["text"]
-        citations = [marker for item in citation_markers(text)
+        physical = [item["marker"] for item in part.get("citation_context", {}).get("markers", [])
+                    if item["start"] >= part.get("start", 0) and (item.get("kind") or item.get("shorthand"))]
+        citations = [marker for item in [*citation_markers(text), *physical]
                      for marker in ([f"[{index}]" for index in sorted(citation_indices(item), key=int)] or [item])]
         for citation in citations:
             key = citation_key(citation)
@@ -345,8 +456,9 @@ def citation_preview(parts, bibliography, corpus, *, choices=None):
 
     counts = {"located": 0, "missing": 0, "ambiguous": 0}
     pending = []
+    catalog = bibliography_catalog(bibliography, corpus)
     for item in markers.values():
-        matches = resolve(item["citation"], bibliography, corpus, choices=choices)
+        matches = resolve(item["citation"], catalog, corpus, choices=choices)
         state = "located" if len(matches) == 1 else "missing" if not matches else "ambiguous"
         counts[state] += 1
         if state != "located" and len(pending) < 20:
@@ -354,21 +466,17 @@ def citation_preview(parts, bibliography, corpus, *, choices=None):
                        for row in corpus if row["id"] in matches]
             pending.append({**item, "pages": sorted(item["pages"])[:10], "status": state, "candidates": options})
     return {"counts": counts, "pending": pending, "truncated": truncated,
-            "bibliography": bibliography_check(markers.values(), bibliography) if not truncated else None}
+            "bibliography": bibliography_check(markers.values(), bibliography, catalog=catalog)}
 
 
-def bibliography_check(markers, bibliography):
-    numbered = list(NUMBERED.finditer(bibliography))
-    if numbered:
-        entries = [(match[1] or match[2], bibliography[match.end():numbered[i + 1].start() if i + 1 < len(numbered) else len(bibliography)].strip())
-                   for i, match in enumerate(numbered)]
-    else:
-        entries = [(None, line.strip()) for line in bibliography.splitlines() if YEAR.search(line) or DOI.search(line)]
+def bibliography_check(markers, bibliography, *, catalog=None):
+    catalog = bibliography_catalog(bibliography) if catalog is None else catalog
+    entries = [(entry["number"], entry["text"]) for entry in catalog]
     matched = set()
     missing, mismatches = [], []
     for item in markers:
         citation = item["citation"]
-        refs = references(citation, bibliography)
+        refs = references(citation, catalog)
         indexes = citation_indices(citation)
         doi = DOI.search(citation)
         found = {reference.strip() for reference in refs}
@@ -385,7 +493,19 @@ def bibliography_check(markers, bibliography):
     dois = [item[0].rstrip(".,;)") for item in DOI.finditer(bibliography)]
     return {"entries": len(entries), "missing": missing[:30], "missing_count": len(missing),
             "unused": unused[:30], "unused_count": len(unused), "mismatches": mismatches[:30],
-            "dois": list(dict.fromkeys(dois))[:30]}
+            "dois": list(dict.fromkeys(dois))[:30], **bibliography_coverage(catalog)}
+
+
+def bibliography_coverage(catalog):
+    states = {"available": 0, "ambiguous": 0, "unavailable": 0}
+    missing = []
+    for entry in catalog:
+        count = len(entry.get("documents", []))
+        state = "available" if count == 1 else "ambiguous" if count else "unavailable"
+        states[state] += 1
+        if count != 1 and len(missing) < 30:
+            missing.append({"entry": entry["text"], "status": state})
+    return {"library_coverage": states, "library_pending": missing}
 
 
 def suggest_marker(citation, entries):

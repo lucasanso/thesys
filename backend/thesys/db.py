@@ -20,6 +20,13 @@ def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def document_pages(conn, document):
+    return [{**dict(row), "features": json.loads(row["features"] or "{}")} for row in conn.execute("""
+        SELECT p.*, f.payload AS features FROM pages p LEFT JOIN page_features f
+        ON (f.document,f.number)=(p.document,p.number) WHERE p.document=? ORDER BY p.number
+    """, (document,))]
+
+
 def create_chat_session(conn, project):
     session = identifier()
     conn.execute("INSERT INTO chat_sessions(id,project) VALUES (?,?)", (session, project))
@@ -88,6 +95,10 @@ def initialize():
             document TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, number INTEGER NOT NULL,
             text TEXT NOT NULL, printed TEXT, review INTEGER NOT NULL, PRIMARY KEY(document, number)
         );
+        CREATE TABLE IF NOT EXISTS page_features (
+            document TEXT NOT NULL, number INTEGER NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY(document, number), FOREIGN KEY(document, number) REFERENCES pages ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS bibliographies (
             document TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE,
             text TEXT NOT NULL
@@ -143,6 +154,9 @@ def initialize():
             audit TEXT NOT NULL REFERENCES audits ON DELETE CASCADE,
             part INTEGER NOT NULL, payload TEXT NOT NULL, drafts TEXT,
             PRIMARY KEY(audit, part)
+        );
+        CREATE TABLE IF NOT EXISTS audit_bibliography (
+            audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE, entries TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS audit_feedback (
             audit TEXT NOT NULL, claim_id TEXT NOT NULL, payload TEXT NOT NULL,

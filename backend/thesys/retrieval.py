@@ -16,8 +16,12 @@ REFERENCES = re.compile(r"(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references|referê
 HEADINGS = re.compile(
     r"(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:resumo|abstract|introdução|introduction|"
     r"metodologia|métodos|methods|materials and methods|resultados|results|discussão|discussion|"
-    r"limitações|limitations|conclusão|conclusions?)\s*$"
+    r"limitações|limitations|conclusão|conclusions?|referencial teórico|literature review|"
+    r"fundamentação teórica|dados e métodos|data and methods|resultados e discussão|results and discussion)\s*$"
 )
+NUMBERED_SECTION = re.compile(r"(?m)^[ \t]*\d{1,2}(?:\.\d{1,2})+\.?[ \t]+[^\n.!?]{3,100}$")
+CONTENTS = re.compile(r"(?im)^[ \t]*(?:sumário|índice|table of contents|contents)[ \t]*$")
+PORTUGUESE_SUFFIX = re.compile(r"(?:coes|cao|mentos?|dades?)$")
 TERMS = re.compile(r"\w{3,}", re.UNICODE)
 COMMON_TERMS = set("""
     aos com como das dos ela ele eles elas essa esse esta este isso mais nas nos numa onde para pela pelo
@@ -38,6 +42,23 @@ def search_terms(text):
                          if not unicodedata.combining(char))
     terms = tokenize(normalized)
     return [term for term in terms if term not in COMMON_TERMS] or terms
+
+
+def lexical_expression(query):
+    terms = search_terms(query)[:24]
+    alternatives = [f'"{term}"' for term in terms]
+    stems = {PORTUGUESE_SUFFIX.sub("", term) for term in terms}
+    alternatives.extend(f'"{stem}"*' for stem in sorted(stems - set(terms)) if len(stem) >= 5)
+    return " OR ".join(alternatives)
+
+
+def bibliography_boundary(text):
+    for match in REFERENCES.finditer(text):
+        after = text[match.end():].lstrip("\n \t")
+        if not re.match(r"^\d+\s*(?:\n|$)", after) and not (
+                CONTENTS.search(text, 0, match.start()) and not re.search(r"(?m)^(?:\[\d+\]|\d+\.)\s+\S", after)):
+            return match
+    return None
 
 
 def passage_windows(row, size):
@@ -84,17 +105,21 @@ def chunks(pages):
     section = "Corpo do documento"
     for page in pages:
         text = page["text"]
-        references = REFERENCES.search(text)
+        references = bibliography_boundary(text)
         end = references.start() if references else len(text)
         breaks = [(0, section)]
-        breaks.extend((heading.start(), heading.group().strip()) for heading in HEADINGS.finditer(text[:end]))
+        headings = {heading.start(): heading.group().strip() for pattern in (HEADINGS, NUMBERED_SECTION)
+                    for heading in pattern.finditer(text[:end])}
+        headings.update({heading["start"]: heading["title"] for heading in page.get("features", {}).get("headings", [])
+                         if heading["start"] < end})
+        breaks.extend(sorted(headings.items()))
         for (start, section), (stop, _) in zip(breaks, breaks[1:] + [(end, "")]):
             matches = list(re.finditer(r"\w+|[^\w\s]", text[start:stop]))
             index = 0
             while index < len(matches):
-                last = min(index + 650, len(matches))
+                last = min(index + 320, len(matches))
                 if last < len(matches):
-                    lower = index + 500
+                    lower = index + 220
                     for cursor in range(last - 1, lower, -1):
                         if "\n\n" in text[start + matches[cursor - 1].end():start + matches[cursor].start()]:
                             last = cursor
@@ -104,7 +129,7 @@ def chunks(pages):
                 yield page["number"], section, left, right, text[left:right]
                 if last == len(matches):
                     break
-                index = last - 100
+                index = last - 55
         if references:
             return
 
@@ -133,7 +158,25 @@ def embedding():
     return TextEmbedding(EMBEDDING, threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
 
 
-def index_vectors(project, document, rows, *, checkpoint=None):
+def index_texts(rows, metadata, pages):
+    paragraphs = {page["number"]: page for page in pages}
+    for _, _, number, section, start, end, text in rows:
+        page = paragraphs.get(number, {})
+        previous = paragraphs.get(number - 1, {})
+        following = paragraphs.get(number + 1, {})
+        before = previous.get("text", "")[-320:] if start < 24 and not previous.get("review") else ""
+        following_text = following.get("text", "")
+        reference = bibliography_boundary(following_text)
+        if reference:
+            following_text = following_text[:reference.start()]
+        after = following_text[:320] if end >= len(page.get("text", "")) - 24 and not following.get("review") else ""
+        features = page.get("features", {})
+        layout = [item["text"] for item in [*features.get("captions", []), *features.get("tables", [])]
+                  if start - 300 < item["end"] and end + 300 > item["start"]]
+        yield "\n".join(filter(None, (metadata.get("title"), metadata.get("authors"), section, before, text, after, *layout)))
+
+
+def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
     if not os.environ.get("QDRANT_URL") or not rows:
         return
     from qdrant_client import models
@@ -143,14 +186,15 @@ def index_vectors(project, document, rows, *, checkpoint=None):
         client.create_collection(COLLECTION, vectors_config=models.VectorParams(
             size=encoder.get_embedding_size(EMBEDDING), distance=models.Distance.COSINE
         ))
+    texts = texts if texts is not None else [row[-1] for row in rows]
     for start in range(0, len(rows), 16):
         if checkpoint:
             checkpoint()
         batch = rows[start:start + 16]
-        texts = [row[-1] for row in batch]
+        batch_texts = texts[start:start + 16]
         if EMBEDDING == "intfloat/multilingual-e5-small":
-            texts = ["passage: " + text for text in texts]
-        vectors = encoder.embed(texts, batch_size=2)
+            batch_texts = ["passage: " + text for text in batch_texts]
+        vectors = encoder.embed(batch_texts, batch_size=2)
         points = [
             models.PointStruct(id=row[0], vector=vector.tolist(), payload={"project": project, "document": document})
             for row, vector in zip(batch, vectors)
@@ -219,11 +263,22 @@ def reranker():
     return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
 
 
-def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False, passage_size=None):
-    terms = search_terms(query)[:40]
+def diversify(rows, max_per_document=2):
+    selected, overflow, seen = [], [], {}
+    for row in rows:
+        document = row["document"]
+        count = seen.get(document, 0)
+        (selected if count < max_per_document else overflow).append(row)
+        seen[document] = count + 1
+    return selected + overflow
+
+
+def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False,
+             passage_size=None, unrestricted=False):
+    terms = search_terms(query)[:24]
     if not terms or not documents:
         return []
-    expression = " OR ".join(f'"{term}"' for term in terms)
+    expression = lexical_expression(query)
     try:
         semantic = semantic_ids(project, query, documents, candidate_limit)
     except Exception as error:
@@ -232,18 +287,29 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
             raise Paused("Busca vetorial indisponível. O progresso foi preservado.") from None
         semantic = []
     with db() as conn:
-        lexical = conn.execute("""
-            SELECT lexical.id FROM lexical JOIN chunks c ON c.id=lexical.id
+        lexical_query = """
+            SELECT lexical.id, c.document, bm25(lexical) AS relevance FROM lexical JOIN chunks c ON c.id=lexical.id
             JOIN pages p ON p.document=c.document AND p.number=c.page
             WHERE lexical MATCH ? AND lexical.project=? AND (?=0 OR p.review=0)
               AND c.document IN (SELECT value FROM json_each(?))
-            ORDER BY bm25(lexical) LIMIT ?
-        """, (expression, project, int(passage_size is not None), dump(documents), candidate_limit)).fetchall()
+        """
+        if unrestricted:
+            lexical_query = f"""
+                WITH matches AS MATERIALIZED ({lexical_query}), ranked AS (
+                    SELECT *, row_number() OVER (PARTITION BY document ORDER BY relevance,id) AS within_document
+                    FROM matches
+                )
+                SELECT id FROM ranked ORDER BY (within_document-1)/2,relevance,id LIMIT ?
+            """
+        else:
+            lexical_query += " ORDER BY relevance,lexical.id LIMIT ?"
+        lexical = conn.execute(lexical_query,
+                               (expression, project, int(passage_size is not None), dump(documents), candidate_limit)).fetchall()
         ranked = {}
-        for ids in ([row[0] for row in lexical], semantic):
+        for ids, weight in (([row[0] for row in lexical], 1), (semantic, 1.6 if unrestricted else 1)):
             for index, item in enumerate(ids):
-                ranked[item] = ranked.get(item, 0) + 1 / (60 + index)
-        ids = sorted(ranked, key=ranked.get, reverse=True)[:candidate_limit]
+                ranked[item] = ranked.get(item, 0) + weight / (60 + index)
+        ids = sorted(ranked, key=ranked.get, reverse=True)
         rows = conn.execute("""
             SELECT c.*, d.name, d.format, p.printed, p.review FROM chunks c JOIN documents d ON d.id=c.document
             JOIN pages p ON p.document=c.document AND p.number=c.page
@@ -252,6 +318,7 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
         """, (project, int(passage_size is not None), dump(ids), dump(documents))).fetchall()
     by_id = {row["id"]: dict(row) for row in rows}
     ordered = [by_id[item] for item in ids if item in by_id]
+    ordered = (diversify(ordered) if unrestricted else ordered)[:candidate_limit]
     use_reranker = bool(os.environ.get("RERANKER_MODEL"))
     if passage_size is not None:
         ordered = focused_passages(ordered, terms, passage_size, use_reranker)
@@ -265,10 +332,9 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
             if not allow_lexical_fallback:
                 raise Paused("O reranqueamento local está indisponível. O progresso foi preservado.") from None
     if passage_size is None:
-        return ordered[:limit]
+        return (diversify(ordered) if unrestricted else ordered)[:limit]
     selected = {}
     for row in ordered:
         selected.setdefault(row["id"], row)
-        if len(selected) == limit:
-            break
-    return list(selected.values())
+    unique = list(selected.values())
+    return (diversify(unique) if unrestricted else unique)[:limit]
