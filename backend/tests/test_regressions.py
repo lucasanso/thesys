@@ -1,3 +1,4 @@
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -444,6 +445,112 @@ def test_cache_is_partitioned_by_project_and_model_revision(project, monkeypatch
     assert llm.cached_response(key, "chat", "1", {"evidence": "Fonte diferente."})[1] is None
     monkeypatch.setenv("LLM_MODEL_REVISION", "2026-12-02")
     assert llm.cached_response(key, "chat", "1", prompt)[1] is None
+
+
+@pytest.mark.parametrize(("base", "destination", "headers"), [
+    (" https://api.openai.com/ ", "https://api.openai.com/v1/chat/completions", (None, None)),
+    ("https://api.openai.com/v1/chat/completions/", "https://api.openai.com/v1/chat/completions", ("proj_thesys", "org_thesys")),
+    ("https://example.test/custom/chat/completions", "https://example.test/custom/chat/completions", (None, None)),
+])
+def test_provider_routes_sdk_request_and_uses_only_explicit_openai_project(project, monkeypatch, base, destination, headers):
+    import httpx2
+
+    from thesys import llm
+
+    client, path = project
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "proj_ambient")
+    monkeypatch.setenv("OPENAI_ORG_ID", "org_ambient")
+    for name, value in {"LLM_BASE_URL": base, "LLM_MODEL": "  gpt-5-nano  ", "LLM_API_KEY": "fixture",
+                        "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
+        monkeypatch.setenv(name, value)
+    if "/chat/completions" in base:
+        monkeypatch.setenv("LLM_OPENAI_PROJECT_ID", "proj_thesys")
+        monkeypatch.setenv("LLM_OPENAI_ORG_ID", "org_thesys")
+    else:
+        monkeypatch.delenv("LLM_OPENAI_PROJECT_ID", raising=False)
+        monkeypatch.delenv("LLM_OPENAI_ORG_ID", raising=False)
+    seen = []
+
+    def complete(request):
+        seen.append(json.loads(request.content)["model"])
+        assert str(request.url) == destination
+        assert (request.headers.get("OpenAI-Project"), request.headers.get("OpenAI-Organization")) == headers
+        return httpx2.Response(200, json={"choices": [{"message": {"content": '{"status":"ok"}'}, "finish_reason": "stop"}],
+                                          "usage": {"prompt_tokens": 10, "completion_tokens": 3}})
+
+    sdk = llm.OpenAI
+    with httpx2.Client(transport=httpx2.MockTransport(complete)) as transport:
+        monkeypatch.setattr(llm, "OpenAI", lambda **opts: sdk(http_client=transport, **opts))
+        assert client.post(path + "/llm/check").json()["status"] == "ok"
+    assert seen == ["gpt-5-nano"]
+
+
+def test_provider_404_names_extraction_setting_and_rechecks_after_key_change(project, monkeypatch):
+    from thesys import llm
+
+    client, path = project
+    for name, value in {"LLM_BASE_URL": "https://api.openai.com/v1", "LLM_MODEL": "gpt-5-nano",
+                        "LLM_CLAIMS_MODEL": "modelo-indisponivel", "LLM_API_KEY": "fixture",
+                        "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0",
+                        "LLM_CLAIMS_PRICE_INPUT": "0", "LLM_CLAIMS_PRICE_OUTPUT": "0"}.items():
+        monkeypatch.setenv(name, value)
+    sent = []
+
+    def complete(**request):
+        sent.append(request["model"])
+        if request["model"] != "gpt-5-nano":
+            outbound = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+            response = httpx.Response(404, request=outbound)
+            raise APIStatusError("detalhe-privado", response=response, body={"code": "model_not_found"})
+        return SimpleNamespace(usage=None, choices=[SimpleNamespace(message=SimpleNamespace(content='{"status":"ok"}'))])
+
+    monkeypatch.setattr(llm, "OpenAI", lambda **_: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete))))
+    checked = client.post(path + "/llm/check").raise_for_status().json()
+    assert checked["status"] == "failed"
+    assert "LLM_CLAIMS_MODEL" in checked["detail"] and "HTTP 404" in checked["detail"]
+    assert "detalhe-privado" not in checked["detail"] and sent == ["gpt-5-nano", "modelo-indisponivel"]
+    monkeypatch.setenv("LLM_API_KEY", "fixture-rotated")
+    assert client.get(path + "/llm").raise_for_status().json()["status"] == "untested"
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_resume_404_audit_with_corrected_model_only_before_inference_started(project, monkeypatch, recorded):
+    from thesys import llm
+
+    client, path = project
+    for name, value in {"LLM_BASE_URL": "https://example.test/v1", "LLM_MODEL": "antigo",
+                        "LLM_API_KEY": "fixture", "LLM_BUDGET_USD": "1",
+                        "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
+        monkeypatch.setenv(name, value)
+    assert client.patch(path, json={"consent": True}).is_success
+    thesis = client.post(path + "/text", json={"name": "Teste", "text": "O tratamento aumentou a retenção."}).json()["id"]
+    assert worker.process_once()
+    audit = client.post(path + "/audits", json={"document": thesis}).raise_for_status().json()["id"]
+    attempts = []
+
+    def complete(**request):
+        attempts.append(request["model"])
+        if request["model"] == "antigo":
+            outbound = httpx.Request("POST", "https://example.test/v1/chat/completions")
+            raise APIStatusError("not found", response=httpx.Response(404, request=outbound), body={"code": "model_not_found"})
+        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=10, completion_tokens=3),
+                               choices=[SimpleNamespace(message=SimpleNamespace(content='{"claims":[]}'))])
+
+    monkeypatch.setattr(llm, "OpenAI", lambda **_: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete))))
+    assert worker.process_once()
+    run = f"/audits/{audit}"
+    failed = client.get(run).json()
+    assert failed["status"] == "paused" and "LLM_MODEL" in failed["error"] and attempts == ["antigo"]
+    if recorded:
+        with db.db() as conn:
+            conn.execute("UPDATE usage SET status='recorded' WHERE run=?", (audit,))
+    monkeypatch.setenv("LLM_MODEL", "corrigido")
+    assert client.post(run + "/resume").is_success and worker.process_once()
+    resumed = client.get(run).json()
+    if recorded:
+        assert resumed["status"] == "paused" and "após o início da análise" in resumed["error"] and attempts == ["antigo"]
+    else:
+        assert resumed["status"] == "completed" and resumed["model"] == "corrigido" and attempts == ["antigo", "corrigido"]
 
 
 @pytest.mark.parametrize("state", ["cancelled", "failed"])

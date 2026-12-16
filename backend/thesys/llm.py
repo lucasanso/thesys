@@ -7,7 +7,7 @@ import re
 import time
 from urllib.parse import urlparse
 
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, Omit, OpenAI
 
 from .db import CHAT_RETENTION, db, dump, identifier
 
@@ -17,11 +17,11 @@ MAX_OUTPUT = int(os.environ.get("LLM_MAX_OUTPUT", "8000"))
 MAX_INPUT = int(os.environ.get("LLM_MAX_INPUT", "36000"))
 IDENTIFIERS = re.compile(r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")
 QUOTA_ERRORS = {"insufficient_quota", "billing_hard_limit_reached"}
+NOT_FOUND_ERRORS = {"model_not_found", "deploymentnotfound", "deployment_not_found", "resourcenotfound", "resource_not_found"}
 PROVIDER_ERRORS = {
     "insufficient_quota": "O provedor informou que a cota da API está esgotada. Confira os créditos e os limites do projeto no provedor.",
     "billing_hard_limit_reached": "O provedor bloqueou a solicitação pelo limite de cobrança. Confira o faturamento do projeto.",
     "invalid_api_key": "O provedor rejeitou a chave da API. Confira LLM_API_KEY no servidor.",
-    "model_not_found": "O provedor não encontrou o modelo ou não deu acesso ao projeto. Confira LLM_MODEL e a chave usada.",
     "invalid_json_schema": "O provedor rejeitou o formato da resposta estruturada. Confira se o modelo e o endpoint aceitam JSON Schema.",
     "unsupported_parameter": "O provedor rejeitou um parâmetro da solicitação. Confira se o modelo e o endpoint aceitam JSON Schema e max_completion_tokens.",
     "context_length_exceeded": "O modelo informou que a solicitação excedeu seu limite de contexto. Reduza o escopo da análise.",
@@ -31,7 +31,6 @@ HTTP_ERRORS = {
     400: "O provedor rejeitou a solicitação. Confira o modelo, o endpoint e o suporte a respostas estruturadas.",
     401: "O provedor rejeitou a autenticação. Confira LLM_API_KEY no servidor.",
     403: "O provedor negou acesso. Confira as permissões da chave e do projeto para usar o modelo.",
-    404: "O provedor não encontrou o endpoint ou o modelo. Confira LLM_BASE_URL e LLM_MODEL.",
     429: "O provedor limitou as solicitações. Confira a cota e os limites de requisições antes de tentar novamente.",
 }
 PROVIDER_PARAMETERS = {"model", "messages", "max_completion_tokens", "response_format",
@@ -68,7 +67,39 @@ class Refused(Paused):
 
 
 def model():
-    return os.environ.get("LLM_MODEL", "")
+    return os.environ.get("LLM_MODEL", "").strip()
+
+
+def openai_host(hostname):
+    return bool(hostname and (hostname == "api.openai.com" or hostname.endswith(".api.openai.com")))
+
+
+def provider_endpoint():
+    raw = os.environ.get("LLM_BASE_URL", "").strip()
+    if not raw:
+        return urlparse("")
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.fragment:
+            raise ValueError
+        # Accessing port also validates malformed authorities before opening a request.
+        port = parsed.port
+        if port == 0:
+            raise ValueError
+    except ValueError:
+        raise ProviderError("Configure LLM_BASE_URL com um endereço HTTPS válido, sem credenciais na URL.") from None
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path.removesuffix("/chat/completions")
+    if not path and openai_host(parsed.hostname):
+        path = "/v1"
+    return parsed._replace(path=path)
+
+
+def openai_routing(hostname):
+    if not openai_host(hostname):
+        return "", ""
+    return (os.environ.get("LLM_OPENAI_ORG_ID", "").strip(), os.environ.get("LLM_OPENAI_PROJECT_ID", "").strip())
 
 
 def enabled(key, default=False):
@@ -82,7 +113,7 @@ def settings(name):
         limit = int(os.environ.get(f"LLM_MAX_OUTPUT_{stage}", defaults[stage]))
     except ValueError:
         limit = 0
-    extraction_model = os.environ.get("LLM_CLAIMS_MODEL") if stage == "CLAIMS" else None
+    extraction_model = os.environ.get("LLM_CLAIMS_MODEL", "").strip() if stage == "CLAIMS" else ""
     selected = extraction_model or model()
     mode = os.environ.get("LLM_RESPONSE_MODE") or ("json_schema" if enabled("LLM_SUPPORTS_STRICT_SCHEMA", True) else "json_object")
     if mode not in {"json_schema", "json_object", "prompt"} or limit <= 0:
@@ -97,15 +128,38 @@ def digest(value):
 
 
 def inference_identity():
-    identity = (os.environ.get("LLM_BASE_URL", "").rstrip("/"), model(),
+    endpoint = provider_endpoint()
+    identity = (endpoint.geturl(), model(),
                 os.environ.get("LLM_MODEL_REVISION", ""), MAX_OUTPUT,
                 tuple(settings(name) for name in ("claims", "judgment", "chat")),
                 os.environ.get("LLM_CLAIMS_MODEL_REVISION", ""))
+    routing = openai_routing(endpoint.hostname)
+    if any(routing):
+        identity = (*identity, routing)
     return identity if enabled("LLM_REWRITE_CLAIMS", True) else (*identity, "literal-claims")
 
 
 def legacy_inference_identity():
-    return inference_identity()[:4]
+    routing = openai_routing(provider_endpoint().hostname)
+    return None if any(routing) else inference_identity()[:4]
+
+
+def provider_check_fingerprint():
+    return digest([inference_identity(), os.environ.get("LLM_API_KEY", "").strip()])
+
+
+def not_found_reason(name, code, hostname):
+    extraction = name in {"claims", "rewrite_claims", "provider_health_claims"} and settings("claims")[0] != model()
+    setting = "LLM_CLAIMS_MODEL" if extraction else "LLM_MODEL"
+    if code in {"model_not_found", "deploymentnotfound", "deployment_not_found"}:
+        reason = f"O provedor não encontrou o modelo ou o deployment em {setting}, ou o projeto da chave não tem acesso a ele."
+    else:
+        reason = f"O provedor não encontrou a rota de Chat Completions em LLM_BASE_URL ou o modelo em {setting}."
+    if openai_host(hostname):
+        reason += " Confira se o ID do modelo está disponível para a chave LLM_API_KEY e para LLM_OPENAI_PROJECT_ID, se definido."
+    else:
+        reason += " Confira a URL base, o identificador exato do modelo ou deployment e o projeto associado à chave."
+    return reason
 
 
 def cached_response(project, purpose, revision, payload, *, session=None):
@@ -169,12 +223,15 @@ def check_provider(project):
 
 
 def call(project, run, name, instruction, payload, schema, *, max_output=None, page=None):
-    url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
-    parsed = urlparse(url)
-    key = os.environ.get("LLM_API_KEY")
+    parsed = provider_endpoint()
+    key = os.environ.get("LLM_API_KEY", "").strip()
     selected, stage_limit, mode, reasoning = settings(name)
-    if not key or not selected or parsed.scheme != "https" or not parsed.hostname or parsed.username:
+    if not key or not selected or not parsed.hostname:
         raise ProviderError("Configure uma API HTTPS autorizada e o modelo no servidor.")
+    organization, provider_project = openai_routing(parsed.hostname)
+    if any(not value.isascii() or any(not (char.isalnum() or char in "_-") for char in value)
+           for value in (organization, provider_project) if value):
+        raise ProviderError("Confira os identificadores em LLM_OPENAI_ORG_ID e LLM_OPENAI_PROJECT_ID.")
     try:
         budget = float(os.environ["LLM_BUDGET_USD"])
         tariff = "LLM_CLAIMS_PRICE" if selected != model() else "LLM_PRICE"
@@ -212,7 +269,9 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None, p
             if spent + reserve > budget:
                 raise Paused("Orçamento da API esgotado para novas solicitações.")
             if client is None:
-                client = OpenAI(base_url=url, api_key=key, timeout=timeout, max_retries=0)
+                client = OpenAI(base_url=parsed.geturl(), api_key=key, timeout=timeout, max_retries=0,
+                                default_headers={"OpenAI-Organization": organization or Omit(),
+                                                 "OpenAI-Project": provider_project or Omit()})
             conn.execute("INSERT INTO usage(id,project,run,model,provider,reserved,status,step) VALUES (?,?,?,?,?,?,'pending',?)",
                          (usage_id, project, run, selected, parsed.hostname, reserve, name))
 
@@ -237,7 +296,8 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None, p
         except (APIStatusError, APIConnectionError) as exc:
             status = getattr(exc, "status_code", None)
             code = getattr(exc, "code", None)
-            known_code = code if isinstance(code, str) and code in PROVIDER_ERRORS else None
+            normalized_code = code.casefold() if isinstance(code, str) else ""
+            known_code = normalized_code if normalized_code in PROVIDER_ERRORS or normalized_code in NOT_FOUND_ERRORS else None
             parameter = getattr(exc, "param", None)
             known_parameter = parameter if isinstance(parameter, str) and parameter in PROVIDER_PARAMETERS else None
             state = "failed" if status and status < 500 else "unknown"
@@ -255,7 +315,8 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None, p
                     continue
             if attempt == 2 or known_code in QUOTA_ERRORS or (status and status != 429 and status < 500):
                 if status is not None:
-                    reason = PROVIDER_ERRORS.get(known_code)
+                    reason = (not_found_reason(name, normalized_code, parsed.hostname)
+                              if status == 404 or known_code in NOT_FOUND_ERRORS else PROVIDER_ERRORS.get(known_code))
                     if not reason and status == 400 and known_parameter:
                         reason = f"O provedor rejeitou o parâmetro {known_parameter}. Confira o modelo e a compatibilidade do endpoint."
                     reason = reason or HTTP_ERRORS.get(status) or "O provedor da API retornou um erro."

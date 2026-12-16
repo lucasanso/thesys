@@ -37,7 +37,7 @@ from .db import CHAT_RETENTION, create_chat_session, db, document_pages, dump, i
 from .deep_analysis import VERSION as DEEP_VERSION
 from .evidence import quote_span
 from .language import identify_language
-from .llm import PROMPT_VERSION, Paused, check_provider, digest, inference_identity, model, settings
+from .llm import PROMPT_VERSION, Paused, check_provider, digest, inference_identity, model, provider_check_fingerprint, settings
 from .messages import EXTRACTION_MESSAGES
 from .pdf_highlight import pdf_rectangles
 from .pilot import estimate_run, evaluate as evaluate_pilot
@@ -935,7 +935,7 @@ def provider_report(conn, project):
     try:
         selected, _, mode, reasoning = settings("judgment")
         extraction, _, _, extraction_reasoning = settings("claims")
-        key = digest(inference_identity())
+        key = provider_check_fingerprint()
     except Paused as failure:
         return {"status": "failed", "detail": str(failure), "configured": False}
     checked = conn.execute("SELECT status,detail,checked_at FROM provider_checks WHERE project=? AND fingerprint=?",
@@ -949,7 +949,7 @@ def provider_report(conn, project):
         output_samples.setdefault(row["step"], []).append(row["output"])
     usage_profile = {key: {"sample": len(values), "p95": sorted(values)[ceil(0.95 * len(values)) - 1]}
                      for key, values in output_samples.items()}
-    return {"configured": bool(selected and os.environ.get("LLM_API_KEY") and os.environ.get("LLM_BASE_URL")),
+    return {"configured": bool(selected and os.environ.get("LLM_API_KEY", "").strip() and os.environ.get("LLM_BASE_URL", "").strip()),
             "model": selected, "extraction_model": extraction, "reasoning": reasoning or extraction_reasoning, "mode": mode,
             "output_profile": usage_profile,
             **(dict(checked) if checked else {"status": "untested"})}
@@ -958,7 +958,7 @@ def provider_report(conn, project):
 def ensure_provider(conn, project):
     state = provider_report(conn, project)
     if state["status"] == "failed":
-        raise HTTPException(409, "O teste do provedor falhou. Revise e teste a conexão em Configurações.")
+        raise HTTPException(409, state["detail"])
 
 
 @app.get("/projects/{project}/llm")
@@ -973,7 +973,7 @@ def test_provider(project: str, user: User):
     with db() as conn:
         project_for(conn, project, user)
         try:
-            key = digest(inference_identity())
+            key = provider_check_fingerprint()
         except Paused:
             return provider_report(conn, project)
     try:

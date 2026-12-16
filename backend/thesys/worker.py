@@ -16,7 +16,7 @@ from .comparison import VERSION as COMPARISON_VERSION, comparison_finding, sourc
 from .db import DATA, chat_source_lock, db, document_pages, dump, identifier, initialize, original
 from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
 from .language import identify_language
-from .llm import PROMPT_VERSION, Paused, digest, inference_identity, legacy_inference_identity, model
+from .llm import PROMPT_VERSION, Paused, digest, inference_identity, legacy_inference_identity, model, provider_check_fingerprint
 from .literal_overlap import document_matches
 from .ocr_contract import ROCM_OCR_FAILED
 from .retrieval import chunks, clear_vectors, index_texts, index_vectors
@@ -156,6 +156,31 @@ def running(conn, run_id):
     return conn.execute("SELECT 1 FROM audits WHERE id=? AND status='running'", (run_id,)).fetchone()
 
 
+def bind_provider(conn, run, selected):
+    run_id = run["id"]
+    configured = digest(inference_identity()) if os.environ.get("LLM_BASE_URL", "").strip() else None
+    bound = conn.execute("SELECT fingerprint FROM audit_inference WHERE audit=?", (run_id,)).fetchone()
+    legacy = legacy_inference_identity() if bound and configured else None
+    changed = (run["model"] and run["model"] != selected) or (
+        bound and bound[0] != configured and (legacy is None or bound[0] != digest(legacy)))
+    if changed:
+        started = conn.execute("""
+            SELECT EXISTS(SELECT 1 FROM results WHERE audit=?)
+                OR EXISTS(SELECT 1 FROM audit_parts WHERE audit=? AND drafts IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM usage WHERE project=? AND run=? AND status!='failed')
+        """, (run_id, run_id, run["project"], run_id)).fetchone()[0]
+        if run["next_part"] or started:
+            raise Paused("A configuração de inferência mudou após o início da análise. "
+                         "Use a configuração original ou crie uma nova auditoria.")
+    if configured:
+        health = conn.execute("SELECT detail FROM provider_checks WHERE project=? AND fingerprint=? AND status='failed'",
+                              (run["project"], provider_check_fingerprint())).fetchone()
+        if health:
+            raise Paused(health[0])
+        if changed or not bound:
+            conn.execute("INSERT OR REPLACE INTO audit_inference VALUES (?,?)", (run_id, configured))
+
+
 def audit(run):
     run_id = run["id"]
     for field in ("scope", "corpus"):
@@ -164,11 +189,11 @@ def audit(run):
     deep = run["scope"].get("mode") == "deep"
     uses_model = not deep or bool(run["corpus"])
     expected_version = DEEP_VERSION if deep else COMPARISON_VERSION if comparing else PROMPT_VERSION
-    if run["prompt"] != expected_version or (uses_model and run["model"] and run["model"] != model()):
-        raise Paused("A configuração do modelo ou do prompt mudou. Use a configuração original ou crie nova auditoria.")
-    if uses_model and not model():
+    if run["prompt"] != expected_version:
+        raise Paused("A versão do prompt mudou. Crie uma nova auditoria para usar o prompt atual.")
+    selected = model() if uses_model else ""
+    if uses_model and not selected:
         raise Paused("Configure um modelo de linguagem no servidor para executar esta auditoria.")
-    run["model"] = model() if uses_model else ""
     # Older runs predate stored scope plans. Reconstruct only once using their original scope rules.
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -176,16 +201,9 @@ def audit(run):
             return
         if uses_model and not conn.execute("SELECT consent FROM projects WHERE id=?", (run["project"],)).fetchone()[0]:
             raise Paused("Autorize o uso do modelo nas configurações do projeto para retomar.")
-        if uses_model and os.environ.get("LLM_BASE_URL"):
-            configured = digest(inference_identity())
-            bound = conn.execute("SELECT fingerprint FROM audit_inference WHERE audit=?", (run_id,)).fetchone()
-            if bound and bound[0] not in {configured, digest(legacy_inference_identity())}:
-                raise Paused("A configuração de inferência mudou. Use a configuração original ou crie nova auditoria.")
-            conn.execute("INSERT OR IGNORE INTO audit_inference VALUES (?,?)", (run_id, configured))
-            health = conn.execute("SELECT status FROM provider_checks WHERE project=? AND fingerprint=?",
-                                  (run["project"], configured)).fetchone()
-            if health and health[0] == "failed":
-                raise Paused("O teste do provedor falhou. Revise e teste a conexão em Configurações.")
+        if uses_model:
+            bind_provider(conn, run, selected)
+        run["model"] = selected
         parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
         if not parts:
             pages = document_pages(conn, run["document"])
