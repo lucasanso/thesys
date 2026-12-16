@@ -87,6 +87,14 @@ O modelo indica de quais trechos numerados cada afirmação veio. O Thesys usa e
 
 Em cada avaliação, use **Ver texto original analisado** para comparar a redação da tese com a citação do artigo. Quando disponível, o escopo da evidência indica se população, medida e condições são comparáveis. O CSV leva o texto original e o escopo junto com a classificação.
 
+A verificação também inclui afirmações sem marcador bibliográfico. O relatório indica se a origem foi uma citação explícita, uma citação herdada, uma menção autoral, uma fonte inferida pela busca ou se ficou sem atribuição. Use **Filtrar por origem da fonte** para conferir cada grupo. Uma fonte inferida é uma evidência encontrada na biblioteca. O **PDF anotado** acrescenta a origem e a justificativa ao material original em PDF. O relatório e as exportações CSV, JSON, PDF e DOCX também registram a origem.
+
+O Thesys pode herdar um marcador anterior no mesmo parágrafo ou do parágrafo anterior quando o texto começa com uma retomada como “Esses autores” ou “The authors”. Em subseções identificadas por título, uma fonte única no primeiro parágrafo pode ser herdada pelos três parágrafos seguintes. Ajuste esse limite em **Opções de verificação** ou pelo campo `citation_inheritance_paragraphs` na API. O valor zero desativa a herança pelo início da subseção. A opção **Verificar somente afirmações com citação explícita ou herdada** limita a execução a essas duas origens.
+
+O índice de fidelidade usa os vereditos conclusivos das fontes citadas. O relatório também apresenta cobertura de verificação, taxa de atribuição e índices por origem. A busca por fonte provável exige evidência verificável, pontuação mínima e margem para o segundo artigo. Configure `RAG_RERANK_MIN` (padrão 0,65) e `RAG_RERANK_MARGIN` (0,15) para o reranqueador, ou `RAG_LEXICAL_MIN` (0,55) e `RAG_LEXICAL_MARGIN` (0,15) quando a busca usa apenas pontuação lexical. A biblioteca pode sugerir fontes para uma afirmação sem atribuição.
+
+A conferência bibliográfica registra quais entradas têm PDF identificado. Em PDFs com texto extraível, o Thesys procura chamadas sobrescritas e notas de rodapé numeradas. As tabelas com legenda identificada enriquecem o índice de busca, e as evidências continuam ancoradas no texto original. Para recalcular a estrutura dos PDFs existentes, pare o worker e execute `python -m thesys.reindex --refresh-layout --rechunk` com a configuração do ambiente. Use `--project` para limitar a operação a um projeto.
+
 A recuperação combina os resultados vetoriais com os termos informativos da afirmação. Na análise profunda, passagens longas são divididas em janelas menores com posição e página preservadas. O reranqueador local, quando configurado, seleciona as janelas mais pertinentes. A classificação confere separadamente se população, medida, unidade e condições são comparáveis. Para percentuais pontuais no mesmo escopo, o Thesys também compara os números da afirmação e da evidência literal. Uma diferença metodológica, uma referência ainda indisponível ou uma divergência entre duas leituras pode resultar em **indeterminada**, com as citações verificáveis disponíveis para revisão.
 
 Em **Seções da tese**, importe ou abra um PDF e associe intervalos de páginas a seções editáveis. Use números da página física, por exemplo `1–12, 21–24`. O mapa indica as páginas atribuídas e permite selecionar uma seção. Salve a distribuição para voltar depois ou use **Analisar seção selecionada** para gerar o relatório dessa seção. Ao filtrar por **Teses** em **Auditorias**, aparece o filtro de seção. As sugestões seguem a divisão em elementos pré-textuais, textuais e pós-textuais. [Diretrizes da USP, 5ª edição](https://doi.org/10.11606/9786598386221)
@@ -105,7 +113,7 @@ O Thesys registra o consumo efetivo informado pelo provedor. O orçamento reserv
 
 ### Busca semântica
 
-O Compose usa FTS5/BM25, Qdrant, BGE-M3 quantizado em ONNX e BGE Reranker v2 M3 quantizado. Os modelos operam localmente, com lotes pequenos. Em uma máquina sem memória suficiente, defina `EMBEDDING_MODEL=intfloat/multilingual-e5-small` ou deixe `QDRANT_URL` e `RERANKER_MODEL` vazios para operar em modo lexical. Ao mudar o modelo de embeddings ou restaurar apenas o volume `data`, reconstrua o índice a partir dos trechos já persistidos:
+O Compose usa FTS5/BM25, Qdrant, BGE-M3 quantizado em ONNX e BGE Reranker v2 M3 quantizado. Os modelos operam localmente, com lotes pequenos. Com `NLI_MODEL` definido, o worker também usa um modelo multilíngue de inferência textual (mDeBERTa XNLI, cerca de 1,1 GB em disco e 2 GB de RAM), que lê cada par afirmação e frase da fonte e indica confirmação ou contradição. Ele aponta ao modelo de linguagem as frases mais relevantes, confere a evidência citada como segunda leitura independente e nunca decide o veredito sozinho. Deixe `NLI_MODEL` vazio em máquinas com menos memória. Em uma máquina sem memória suficiente, defina `EMBEDDING_MODEL=intfloat/multilingual-e5-small` ou deixe `QDRANT_URL` e `RERANKER_MODEL` vazios para operar em modo lexical. Ao mudar o modelo de embeddings ou restaurar apenas o volume `data`, reconstrua o índice a partir dos trechos já persistidos:
 
 ```sh
 docker compose stop worker
@@ -156,6 +164,10 @@ Para testar o fluxo completo com API e worker, exporte `THESYS_TEST_APP_TOKEN` c
 python backend/tests/check_research_workflow.py --url http://127.0.0.1:8080/ --artifacts /tmp/thesys-workflow
 ```
 
+### Usar OCR local com GPU AMD
+
+O perfil Docker Compose para AMD RDNA 4 em Linux lê diretamente o texto legível do PDF e usa a GPU para recuperar texto de páginas digitalizadas. A extração, a indexação e os embeddings continuam locais. [Instalação, teste e operação do OCR AMD](docs/ocr-amd.md)
+
 ## Operação e privacidade
 
 - O Nginx é a única porta publicada pelo Compose e só escuta no loopback. Para acesso remoto, configure HTTPS com autenticação via Tailscale ou infraestrutura institucional. SQLite e Qdrant ficam na rede privada do Compose.
@@ -177,3 +189,18 @@ pip install -r backend/requirements-semantic.txt
 THESYS_TEST_QDRANT_URL=http://127.0.0.1:6333 PYTHONPATH=backend \
   pytest -q backend/tests/test_vector_pipeline.py
 ```
+
+### Diagnóstico do índice
+
+`python -m thesys.index_check [--project ID] [--audit ID]` confere, artigo por artigo, páginas, trechos, índice lexical e vetores no Qdrant, e testa a busca vetorial pelo próprio texto de alguns trechos. Com `--audit`, resume os resultados sem evidência da análise. Se apontar artigos indexados só até as primeiras páginas, pare o worker e rode `python -m thesys.reindex --rechunk`.
+
+### Logs e relatório de execução
+
+O worker grava um log persistente em `$THESYS_DATA/logs/thesys.jsonl` (JSON por linha, rotação a cada 20 MB, 5 arquivos), com o id da análise ou do documento em cada linha e o traceback das falhas. Para gerar um relatório de diagnóstico de uma análise (resultados, motivos, falhas de extração, chamadas ao modelo, tempos e erros do log):
+
+```bash
+docker compose exec worker python -m thesys.run_report --list
+docker compose exec worker python -m thesys.run_report --latest
+```
+
+O relatório também fica em `$THESYS_DATA/reports/<id>.md`. Ele não inclui chaves nem o endereço do provedor; inclui trechos curtos das afirmações.

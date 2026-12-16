@@ -6,6 +6,9 @@ O relatório distingue falhas de extração, falta de referência, fonte fora do
 
 | Variável | Valor de referência |
 | --- | --- |
+| `LLM_BASE_URL` | Base HTTPS da API de Chat Completions. Para a OpenAI, use `https://api.openai.com/v1`. O Thesys aceita também a URL que termina em `/chat/completions`. |
+| `LLM_MODEL` | ID exato do modelo que o provedor disponibiliza para o projeto da chave. Para serviços que usam um deployment, informe seu identificador conforme o contrato do endpoint. |
+| `LLM_OPENAI_PROJECT_ID` e `LLM_OPENAI_ORG_ID` | Opcionais para a API oficial da OpenAI. Use os IDs do projeto e da organização associados à chave. Deixe vazios para o provedor usar o contexto da própria chave. |
 | `LLM_MAX_OUTPUT_CLAIMS` | 8.000 tokens para selecionar e reescrever trechos. Use até 16.000 se os logs registrarem truncamento recorrente em um modelo de raciocínio. |
 | `LLM_MAX_OUTPUT_JUDGMENT` | 5.000 tokens para auditar evidências. |
 | `LLM_MAX_OUTPUT_CHAT` | 2.400 tokens para o chat. |
@@ -18,6 +21,8 @@ O relatório distingue falhas de extração, falta de referência, fonte fora do
 `LLM_MAX_OUTPUT` fornece o limite comum quando os limites por etapa estão ausentes. O tempo limite aumenta com a saída prevista. A extração solicita raciocínio baixo quando o modelo declara esse suporte. Uma rejeição de JSON Schema pelo provedor permite uma tentativa em modo objeto. O orçamento reserva o limite máximo antes de chamar o provedor e concilia com o uso retornado. O p95 por etapa em Configurações ajuda a ajustar o limite a partir do consumo observado.
 
 Em **Configurações → Provedor do modelo**, **Testar conexão** envia uma resposta de teste pequena, sem conteúdo dos documentos. Se houver um modelo de extração separado, o teste executa uma chamada para cada modelo. Uma falha registrada para a configuração atual bloqueia novas análises que precisem do modelo até o teste passar.
+
+Em caso de HTTP 404, confira a rota de Chat Completions e o ID indicado pelo diagnóstico, em `LLM_MODEL` ou `LLM_CLAIMS_MODEL`. Use o ID do modelo, pois o nome dado à chave no painel do provedor serve apenas para identificar a credencial. Confira o acesso do projeto ao modelo e recrie a API e o worker após editar o `.env`. Depois de testar a conexão, é possível retomar uma auditoria que só registrou chamadas rejeitadas e ainda não guardou resultados ou rascunhos.
 
 ## Interpretar os registros
 

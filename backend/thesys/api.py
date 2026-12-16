@@ -25,17 +25,19 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .audit import CLASSES, metrics, split_thesis
-from .audit_export import render_report
-from .citations import DOI, citation_key, citation_preview, normalized_words
+from .audit_export import render_annotated_pdf, render_report
+from .citations import (DEFAULT_INHERITANCE_PARAGRAPHS, DOI, NUMBERED, bibliography_catalog, bibliography_coverage,
+                        citation_key, citation_preview, normalized_words)
 from .chat_answers import ChatAction, answer_chat, record_chat
 from .chat_sources import clean_chat_archives
 from .comparison import VERSION as COMPARISON_VERSION, comparison_summary, passages, source_batches
 from .confidence import estimate_confidence, extraction_confidence
 from .crossref import CrossrefUnavailable, lookup as lookup_crossref
-from .db import CHAT_RETENTION, create_chat_session, db, dump, identifier, initialize, original
+from .db import CHAT_RETENTION, create_chat_session, db, document_pages, dump, identifier, initialize, original
 from .deep_analysis import VERSION as DEEP_VERSION
+from .evidence import quote_span
 from .language import identify_language
-from .llm import PROMPT_VERSION, Paused, check_provider, digest, inference_identity, model, settings
+from .llm import PROMPT_VERSION, Paused, check_provider, digest, inference_identity, model, provider_check_fingerprint, settings
 from .messages import EXTRACTION_MESSAGES
 from .pdf_highlight import pdf_rectangles
 from .pilot import estimate_run, evaluate as evaluate_pilot
@@ -175,6 +177,7 @@ class Scope(BaseModel):
     bibliography: str = Field(default="", max_length=280_000)
     context: str = Field(default="", max_length=800)
     citation_only: bool = False
+    citation_inheritance_paragraphs: int = Field(default=DEFAULT_INHERITANCE_PARAGRAPHS, ge=0, le=50)
 
     @model_validator(mode="after")
     def ordered(self):
@@ -198,6 +201,7 @@ class ComparisonRequest(BaseModel):
     language: Literal["pt", "en"] | None = None
     section_id: str | None = Field(default=None, min_length=1, max_length=100)
     citation_only: bool = False
+    citation_inheritance_paragraphs: int = Field(default=DEFAULT_INHERITANCE_PARAGRAPHS, ge=0, le=50)
 
     @model_validator(mode="after")
     def distinct(self):
@@ -252,7 +256,7 @@ class ReviewEvidence(BaseModel):
 
 
 class Review(BaseModel):
-    verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte", "fonte não disponível", "indeterminada"]
+    verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte", "fonte não disponível", "sem referência", "indeterminada"]
     note: TRIMMED = Field(min_length=1, max_length=1000)
     evidence: ReviewEvidence | None = None
     false_positive: bool = False
@@ -370,8 +374,12 @@ def save(conn, project, kind, format, name, content, *, session=None):
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind='chat' AND sha=?",
                                 (project, sha)).fetchone()
     elif format == "pdf":
+        # Reference articles and materials under analysis are separate: a thesis sent for analysis never turns
+        # into (or is answered with) a library article, and only articles form the knowledge base.
+        kinds = ["article"] if kind == "article" else ["thesis", "analysis"]
         existing = conn.execute("""SELECT * FROM documents WHERE project=? AND chat_session IS NULL AND format='pdf' AND sha=?
-                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, kind)).fetchone()
+                                   AND kind IN (SELECT value FROM json_each(?))
+                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, dump(kinds), kind)).fetchone()
     else:
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
                                 (project, kind, sha)).fetchone()
@@ -379,6 +387,15 @@ def save(conn, project, kind, format, name, content, *, session=None):
         if session is not None and format == "txt" and existing["chat_consumed"]:
             conn.execute("UPDATE documents SET chat_consumed=0 WHERE id=?", (existing["id"],))
             return doc_json(existing)
+        if session is None and existing["kind"] == kind and existing["status"] in {"cancelled", "failed"}:
+            # A cancelled or failed import is not in the library: sending the file again restarts it.
+            path = original(project, existing["id"], format)
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path.write_bytes(content)
+                path.chmod(0o600)
+            conn.execute("UPDATE documents SET status='queued',error=NULL,name=? WHERE id=?", (name, existing["id"]))
+            return doc_json(conn.execute("SELECT * FROM documents WHERE id=?", (existing["id"],)).fetchone())
         return {**doc_json(existing), "duplicate": True}
     doc = identifier()
     destination = original(project, doc, format)
@@ -806,6 +823,9 @@ def save_audit(conn, project, document, scope, parts, bibliography, corpus, vers
                  (run, project, document, dump(scope), dump(corpus), bibliography, model(), version, len(parts)))
     conn.executemany("INSERT INTO audit_parts(audit,part,payload) VALUES (?,?,?)",
                      [(run, index, dump(part)) for index, part in enumerate(parts)])
+    if bibliography and scope.get("mode") != "analysis":
+        conn.execute("INSERT INTO audit_bibliography VALUES (?,?)",
+                     (run, dump(bibliography_catalog(bibliography, corpus))))
     if model() and os.environ.get("LLM_BASE_URL"):
         conn.execute("INSERT INTO audit_inference VALUES (?,?)", (run, digest(inference_identity())))
     if key:
@@ -819,12 +839,14 @@ def scope_plan(conn, project, user, scope):
     if thesis["project"] != project or thesis["kind"] != "thesis" or thesis["status"] != "ready":
         raise HTTPException(422, "Selecione uma tese deste projeto com extração concluída.")
     fields = scope.model_dump(exclude={"bibliography"})
-    pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (scope.document,)).fetchall()
-    parts, extracted = split_thesis(pages, fields)
+    pages = document_pages(conn, scope.document)
+    structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (scope.document,)).fetchone()
+    supplied = scope.bibliography.strip() or (structured[0] if structured else "")
+    parts, extracted = split_thesis(pages, {**fields, "bibliography_indices": [
+        match[1] or match[2] for match in NUMBERED.finditer(supplied)]})
     if not parts:
         raise HTTPException(422, "Nenhum trecho extraível no escopo informado.")
-    structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (scope.document,)).fetchone()
-    bibliography = (scope.bibliography.strip() or (structured[0] if structured else "") or extracted).strip()
+    bibliography = (supplied or extracted).strip()
     return own, fields, parts, bibliography
 
 
@@ -844,11 +866,21 @@ def citation_choices(conn, document):
 def check_citations(project: str, document: str, user: User):
     with db() as conn:
         source = document_for(conn, document, user)
-        if source["project"] != project or source["kind"] not in {"thesis", "analysis"} or source["status"] != "ready":
-            raise HTTPException(422, "Selecione um material analisável e já extraído deste projeto.")
-        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (document,)).fetchall()
-        parts, extracted = split_thesis(pages, {})
+        if source["project"] != project:
+            raise HTTPException(422, "Selecione um material deste projeto.")
+        if source["kind"] not in {"thesis", "analysis"}:
+            raise HTTPException(422, "Este PDF já está na biblioteca como artigo de referência, por isso não foi "
+                                     "importado de novo como material para análise. Remova-o da biblioteca e envie "
+                                     "de novo, ou escolha outro material.")
+        if source["status"] in {"queued", "running"}:
+            raise HTTPException(422, "O material ainda está sendo extraído. Aguarde a extração terminar.")
+        if source["status"] != "ready":
+            raise HTTPException(422, "A extração deste material foi cancelada ou falhou. Envie o PDF de novo para "
+                                     "reprocessá-lo.")
+        pages = document_pages(conn, document)
         record = conn.execute("SELECT text FROM bibliographies WHERE document=?", (document,)).fetchone()
+        parts, extracted = split_thesis(pages, {"bibliography_indices": [
+            match[1] or match[2] for match in NUMBERED.finditer(record[0] if record else "")]})
         bibliography = (record[0] if record else "") or extracted
         return citation_preview(parts, bibliography, corpus_for(conn, project, document),
                                 choices=citation_choices(conn, document))
@@ -903,7 +935,7 @@ def provider_report(conn, project):
     try:
         selected, _, mode, reasoning = settings("judgment")
         extraction, _, _, extraction_reasoning = settings("claims")
-        key = digest(inference_identity())
+        key = provider_check_fingerprint()
     except Paused as failure:
         return {"status": "failed", "detail": str(failure), "configured": False}
     checked = conn.execute("SELECT status,detail,checked_at FROM provider_checks WHERE project=? AND fingerprint=?",
@@ -917,7 +949,7 @@ def provider_report(conn, project):
         output_samples.setdefault(row["step"], []).append(row["output"])
     usage_profile = {key: {"sample": len(values), "p95": sorted(values)[ceil(0.95 * len(values)) - 1]}
                      for key, values in output_samples.items()}
-    return {"configured": bool(selected and os.environ.get("LLM_API_KEY") and os.environ.get("LLM_BASE_URL")),
+    return {"configured": bool(selected and os.environ.get("LLM_API_KEY", "").strip() and os.environ.get("LLM_BASE_URL", "").strip()),
             "model": selected, "extraction_model": extraction, "reasoning": reasoning or extraction_reasoning, "mode": mode,
             "output_profile": usage_profile,
             **(dict(checked) if checked else {"status": "untested"})}
@@ -926,7 +958,7 @@ def provider_report(conn, project):
 def ensure_provider(conn, project):
     state = provider_report(conn, project)
     if state["status"] == "failed":
-        raise HTTPException(409, "O teste do provedor falhou. Revise e teste a conexão em Configurações.")
+        raise HTTPException(409, state["detail"])
 
 
 @app.get("/projects/{project}/llm")
@@ -941,7 +973,7 @@ def test_provider(project: str, user: User):
     with db() as conn:
         project_for(conn, project, user)
         try:
-            key = digest(inference_identity())
+            key = provider_check_fingerprint()
         except Paused:
             return provider_report(conn, project)
     try:
@@ -976,15 +1008,14 @@ def queue(project: str, scope: Scope, user: User,
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         own = project_for(conn, project, user)
-        fingerprint = digest(scope.model_dump())
+        fingerprint = digest(scope.model_dump(exclude={"citation_inheritance_paragraphs"}
+                                              if scope.citation_inheritance_paragraphs == DEFAULT_INHERITANCE_PARAGRAPHS else None))
         if previous := previous_audit(conn, project, idempotency_key, fingerprint):
             return previous
         if not own["consent"]:
             raise HTTPException(409, "Autorize o envio de trechos antes de iniciar a auditoria.")
         ensure_provider(conn, project)
         _, fields, parts, bibliography = scope_plan(conn, project, user, scope)
-        if not bibliography and not scope.context.strip():
-            raise HTTPException(422, "Informe as referências bibliográficas ou descreva o contexto do trecho.")
         corpus = corpus_for(conn, project, scope.document)
         fields["citation_choices"] = citation_choices(conn, scope.document)
         fields["estimate"] = estimate_run(conn, project, len(parts), mode="audit")
@@ -1001,9 +1032,14 @@ def estimate_analysis(project: str, selection: ComparisonRequest, user: User):
         section = next((item for item in saved_sections(conn, selection.document) if item["id"] == selection.section_id), None)
         if selection.section_id and not section:
             raise HTTPException(422, "Salve a seção para estimar a análise.")
-        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (selection.document,)).fetchall()
-        parts = sum(1 for _ in passages(only_section_pages(pages, section), 1400))
-        return estimate_run(conn, project, parts)
+        pages = document_pages(conn, selection.document)
+        selected = only_section_pages(pages, section)
+        if selection.sources:
+            parts = list(passages(selected, 1400))
+        else:
+            parts, _ = split_thesis(selected, {"section": section,
+                                              "citation_inheritance_paragraphs": selection.citation_inheritance_paragraphs}, size=1400)
+        return estimate_run(conn, project, len(parts))
 
 
 @app.post("/projects/{project}/analysis", status_code=202)
@@ -1018,8 +1054,10 @@ def queue_comparison(project: str, selection: ComparisonRequest, user: User,
             section = next((item for item in saved_sections(conn, selection.document) if item["id"] == selection.section_id), None)
             if not section:
                 raise HTTPException(422, "Salve a seção antes de iniciar a análise.")
+        fields = selection.model_dump(exclude={"citation_inheritance_paragraphs"}
+                                      if selection.citation_inheritance_paragraphs == DEFAULT_INHERITANCE_PARAGRAPHS else None)
         fingerprint = digest([COMPARISON_VERSION, selection.model_dump(include={"document", "sources"})] if selection.sources
-                             else [DEEP_VERSION, selection.model_dump(), section])
+                             else [DEEP_VERSION, fields, section])
         if previous := previous_audit(conn, project, idempotency_key, fingerprint):
             return previous
         auto_corpus = corpus_for(conn, project, selection.document) if selection.sources is None else []
@@ -1038,25 +1076,35 @@ def queue_comparison(project: str, selection: ComparisonRequest, user: User,
                 raise HTTPException(422, f"{document['name']} tem páginas que exigem revisão. Envie uma versão com texto extraível ou cole a transcrição.")
             corpus.append({key: document[key] for key in ("id", "name", "kind", "format", "sha")} | {"pages": len(doc_pages)})
         target, *sources = corpus
-        pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (target["id"],)).fetchall()
+        pages = document_pages(conn, target["id"])
         selected_pages = only_section_pages(pages, section)
-        parts = list(passages(selected_pages, 1400))
+        if selection.sources is None:
+            structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (target["id"],)).fetchone()
+            bibliography = structured["text"] if structured else ""
+            if section and not bibliography:
+                _, bibliography = split_thesis(pages, {})
+            parts, extracted = split_thesis(selected_pages, {"section": section,
+                                                            "bibliography_indices": [match[1] or match[2]
+                                                                                     for match in NUMBERED.finditer(bibliography)],
+                                                            "citation_inheritance_paragraphs": selection.citation_inheritance_paragraphs},
+                                            size=1400)
+        else:
+            parts = list(passages(selected_pages, 1400))
         if not parts:
             raise HTTPException(422, "O material não contém texto extraível para comparar.")
         scope = {"first": 1, "last": target["pages"], "chapter": "", "paragraph_first": 1, "paragraph_last": len(parts)}
         if selection.sources is None:
             material_kind = target["kind"] if target["kind"] in {"thesis", "article"} else "other"
             sample = "\n".join(page["text"][:3000] for page in pages[:4])
-            scope.update(mode="deep", profile_confirmed=selection.profile_confirmed, citation_only=selection.citation_only,
+            scope.update(mode="deep", profile_confirmed=selection.profile_confirmed,
+                         citation_inheritance_paragraphs=selection.citation_inheritance_paragraphs, citation_only=selection.citation_only,
                          citation_choices=citation_choices(conn, selection.document),
                          estimate=estimate_run(conn, project, len(parts)) if auto_corpus else {"parts": len(parts), "sample": 0, "cost_usd": 0, "seconds": None},
                          material_kind="thesis" if section else selection.material_kind or material_kind,
                          language=selection.language or identify_language(sample))
             if section:
                 scope.update(section=section, first=selected_pages[0]["number"], last=selected_pages[-1]["number"])
-            _, extracted = split_thesis(pages, scope)
-            structured = conn.execute("SELECT text FROM bibliographies WHERE document=?", (target["id"],)).fetchone()
-            bibliography = (structured["text"] if structured else "") or extracted
+            bibliography = bibliography or extracted
             return save_audit(conn, project, target["id"], scope, parts, bibliography, auto_corpus, DEEP_VERSION, idempotency_key, fingerprint)
         batches = sum(1 for _ in source_batches(conn, sources))
         if not batches:
@@ -1141,6 +1189,9 @@ def report(conn, run):
                             LEFT JOIN audit_feedback f ON f.audit=r.audit AND f.claim_id=r.claim_id
                             WHERE r.audit=? ORDER BY r.part,r.claim_id""", (run["id"],)):
         result = json.loads(row["payload"])
+        if ("citation_origin" not in result and scope.get("mode") != "analysis" and result.get("citation")
+                and quote_span(result.get("quote", ""), result["citation"])):
+            result.update(citation_origin="explicita", citation_reason="Marcador bibliográfico no trecho original.")
         result["part"] = row["part"]
         page = result.get("location", {}).get("page", 0)
         result["chapter"] = scope.get("chapter") or next((section["title"] for section in sections
@@ -1181,6 +1232,9 @@ def report(conn, run):
     literal = conn.execute("""SELECT json_extract(payload,'$.literal_overlap') FROM audit_parts WHERE audit=?
                               AND json_type(payload,'$.literal_overlap') IS NOT NULL ORDER BY part""", (run["id"],)).fetchall()
     details = summary(run)
+    catalog = conn.execute("SELECT entries FROM audit_bibliography WHERE audit=?", (run["id"],)).fetchone()
+    if catalog:
+        details["bibliography_coverage"] = bibliography_coverage(json.loads(catalog[0]))
     if details["scope"].get("mode") == "analysis":
         details["sources"] = json.loads(run["corpus"])
         if run["status"] == "completed":
@@ -1269,11 +1323,27 @@ def review(audit: str, claim: str, request: Review, user: User):
     return reviewed
 
 
+@app.get("/audits/{audit}/diagnostic")
+def diagnostic(audit: str, user: User):
+    """Diagnostic report of one analysis (results, failures, model calls, timings and log errors) in Markdown."""
+    with db() as conn:
+        audit_for(conn, audit, user)
+    from .run_report import report as diagnostic_report
+    return Response(diagnostic_report(audit), media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="thesys-diagnostico-{audit}.md"'})
+
+
 @app.get("/audits/{audit}/export/{format}")
-def export(audit: str, format: Literal["csv", "json", "pdf", "docx"], user: User, chapter: str | None = None):
+def export(audit: str, format: Literal["csv", "json", "pdf", "docx", "pdf-annotated"], user: User, chapter: str | None = None):
     with db() as conn:
         conn.execute("BEGIN")
         data = report(conn, audit_for(conn, audit, user))
+        if format == "pdf-annotated":
+            record = document_for(conn, data["document"], user)
+            if record["format"] != "pdf":
+                raise HTTPException(422, "O material original precisa estar em PDF para receber anotações.")
+            path = original(record["project"], record["id"], "pdf")
+            pages = dict(conn.execute("SELECT number,text FROM pages WHERE document=?", (record["id"],)).fetchall())
     if chapter is not None:
         rows = [row for row in data["results"] if row["chapter"] == chapter]
         if not rows:
@@ -1281,7 +1351,10 @@ def export(audit: str, format: Literal["csv", "json", "pdf", "docx"], user: User
         data["results"] = rows
         data["metrics"] = metrics(rows)
         data["pages_processed"] = data["pages_in_scope"] = len({row["location"]["page"] for row in rows})
-    headers = {"Content-Disposition": f'attachment; filename="thesys-{audit}.{format}"'}
+    suffix = "-anotado.pdf" if format == "pdf-annotated" else f".{format}"
+    headers = {"Content-Disposition": f'attachment; filename="thesys-{audit}{suffix}"'}
+    if format == "pdf-annotated":
+        return Response(render_annotated_pdf(path, pages, data["results"]), media_type="application/pdf", headers=headers)
     if format == "json":
         return JSONResponse(data, headers=headers)
     if format in {"pdf", "docx"}:
@@ -1289,10 +1362,11 @@ def export(audit: str, format: Literal["csv", "json", "pdf", "docx"], user: User
         return Response(body, media_type=media_type, headers=headers)
     out = io.StringIO()
     writer = csv.writer(out)
-    fields = ("claim", "citation", "verdict", "rationale", "location", "evidence", "recommendation", "review")
+    fields = ("claim", "citation", "verdict", "rationale", "location", "evidence", "recommendation", "review",
+              "citation_origin", "citation_reason", "citation_mention", "citation_location")
     writer.writerow((*fields, "confidence_score", "confidence_level", "confidence_factors", "scope_match", "target_excerpt"))
     for row in data["results"]:
-        values = [value if isinstance(value := row[key], str) else dump(value) for key in fields]
+        values = [value if isinstance(value := row.get(key, ""), str) else dump(value) for key in fields]
         confidence = row["confidence"]
         values.extend([str(confidence["score"]) if confidence["score"] is not None else "",
                        confidence["level"], " | ".join(confidence["factors"]),

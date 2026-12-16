@@ -2,12 +2,12 @@
 import logging
 import re
 from collections import Counter
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
-from .citations import grounded_citation, nearby_citation
+from .citations import citation_attribution, grounded_citation
 from .db import dump
 from .judgment import indeterminate
-from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, object_schema, save_response
+from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, enabled, object_schema, save_response
 from .messages import EXTRACTION_MESSAGES
 from .retrieval import HEADINGS
 from .segmentation import excerpt_spans
@@ -29,11 +29,16 @@ class Claim(TypedDict):
     claim: str
     quote: str
     citation: str
+    citation_origin: Literal["explicita", "herdada", "mencao_autoral", "inferida_rag", "sem_atribuicao"]
+    citation_reason: str
+    citation_mention: NotRequired[str]
+    citation_location: NotRequired[dict[str, int]]
     location: Location
     extraction_review: bool
     span_ids: NotRequired[list[str]]
     extraction_issue: NotRequired[str]
     extraction_status: NotRequired[str]
+    citation_link: NotRequired[str]
 
 
 def span_id(value):
@@ -44,27 +49,30 @@ def span_id(value):
 
 
 def candidate(text):
-    # Keep short factual sentences and citations, including results written as a number and unit.
-    return bool(grounded_citation(text, "") or not HEADINGS.fullmatch(text.strip()) and len(text.split()) >= 4
-                or (re.search(r"[A-Za-z]", text) and re.search(r"\d\s*(?:%|°|mg|kg|mL)", text)))
+    return bool(grounded_citation(text, "") or not HEADINGS.fullmatch(text.strip()) and
+                (len(re.findall(r"[^\W\d_]+", text)) >= 2
+                 or re.search(r"[^\W\d_].*\d|\d.*[^\W\d_]", text)))
 
 
 def make_claim(run, part, first, last, text, citation="", **data):
     quote = part["text"][first:last]
     location: Location = {"document": run["document"], "page": part["page"],
                           "start": part["start"] + first, "end": part["start"] + last}
-    grounded = grounded_citation(quote, citation) or nearby_citation(part["text"], first, last)
     return Claim(claim_id=digest([location, text]), claim=text, quote=quote,
-                 citation=grounded, location=location,
+                 **citation_attribution(part, first, last, citation, run.get("corpus", ())), location=location,
                  extraction_review=bool(part["review"]), **data)
 
 
 def draft_claims(run, part, *, complete):
     text = part["text"]
-    spans = excerpt_spans(text)
+    allow_rewrite = enabled("LLM_REWRITE_CLAIMS", True)
+    begin = part.get("content_start", 0)
+    spans = {label: (begin + first, begin + last)
+             for label, (first, last) in excerpt_spans(text[begin:]).items()}
     active = [label for label, (first, last) in spans.items() if candidate(text[first:last])]
-    if not active or (run["scope"].get("citation_only") and not any(
-            grounded_citation(text[first:last], "") for first, last in spans.values())):
+    if run["scope"].get("citation_only"):
+        active = [label for label in active if citation_attribution(part, *spans[label])["citation"]]
+    if not active:
         return []
     claims = {}
     failed = {}
@@ -78,18 +86,23 @@ def draft_claims(run, part, *, complete):
             return {"error": exc.code}
 
     def window(ids):
+        excerpt_start = spans[ids[0]][0]
+        context = {"section": part.get("section_path", []), "preceding_excerpt":
+                   (text[max(0, excerpt_start - 400):excerpt_start] or part.get("preceding_text", ""))[-400:]}
         payload = {"thesis_excerpt": [{"id": label, "text": text[slice(*spans[label])]} for label in ids],
-                   "context": run["scope"].get("context", "")}
-        key, cached = cached_response(run["project"], "claims-by-span", "anchor-pairs-1", [run["prompt"], payload])
+                   "context": run["scope"].get("context", ""), **context}
+        key, cached = cached_response(run["project"], "claims-by-span", "anchor-context-2", [run["prompt"], payload])
         if cached is not None and not part.get("retry_extraction"):
             return cached, {}
-        anchors_key, anchors = cached_response(run["project"], "claim-anchors", "anchor-pairs-1", [run["prompt"], payload])
+        anchors_key, anchors = cached_response(run["project"], "claim-anchors", "anchor-context-2", [run["prompt"], payload])
         allowed = {"type": "string", "enum": ids}
         limit = min(12, len(ids) * 2)
         schema = object_schema(claims={**array(object_schema(first_span=allowed, last_span=allowed, citation=STRING)),
                                        "maxItems": limit})
-        instruction = (f"Marque até {limit} afirmações factuais explícitas, em ordem. Indique apenas o menor intervalo de "
-                       "IDs em first_span e last_span e, em citation, o marcador bibliográfico literal ou string vazia. "
+        instruction = (f"Marque até {limit} afirmações verificáveis presentes em thesis_excerpt, em ordem, mesmo sem citação. "
+                       "Use section e preceding_excerpt para entender termos e retomadas, sem extrair afirmações de lá. "
+                       "Indique o menor intervalo de IDs em first_span e last_span. Em citation, copie o marcador "
+                       "bibliográfico ou a menção literal a autor ou obra, ou devolva uma string vazia. "
                        "Use o mesmo ID em ambos para afirmações em um único span. Ignore títulos e hipóteses sem resultado. "
                        "Se não houver afirmações verificáveis, devolva claims vazio.")
         raw = anchors if anchors is not None and not part.get("retry_extraction") else invoke("claims", instruction, payload, schema)
@@ -125,12 +138,17 @@ def draft_claims(run, part, *, complete):
             first, last = sorted((first, last), key=int)
             citation = item.get("citation")
             claim = item.get("claim")
-            if "claim" in item and (not isinstance(claim, str) or not claim.strip()):
+            if not allow_rewrite:
+                claim = text[spans[first][0]:spans[last][1]]
+            elif "claim" in item and (not isinstance(claim, str) or not claim.strip()):
                 rejected[first] = "claim_vazio"
                 continue
             selected.append({"first": first, "last": last, "citation": citation if isinstance(citation, str) else "",
                              "claim": claim.strip() if isinstance(claim, str) else ""})
-        rewrite = [{"id": str(index), "quote": text[spans[item["first"]][0]:spans[item["last"]][1]]}
+        rewrite = [{"id": str(index), "quote": text[spans[item["first"]][0]:spans[item["last"]][1]],
+                    # The preceding sentence resolves pronouns such as "Isso" or "esse efeito".
+                    "previous": text[spans[str(int(item["first"]) - 1)][0]:spans[str(int(item["first"]) - 1)][1]]
+                    if str(int(item["first"]) - 1) in spans else ""}
                    for index, item in enumerate(selected) if not item["claim"]]
         if not rejected:
             valid_anchors = [{**{"first_span": item["first"], "last_span": item["last"], "citation": item["citation"]},
@@ -140,9 +158,12 @@ def draft_claims(run, part, *, complete):
             keys = [item["id"] for item in rewrite]
             schema = object_schema(claims={**array(object_schema(id={"type": "string", "enum": keys}, claim=STRING)),
                                            "maxItems": limit})
-            rewritten = invoke("rewrite_claims", "Reescreva cada afirmação explícita em uma frase fiel e verificável. "
+            rewritten = invoke("rewrite_claims", "Reescreva cada proposição como uma afirmação autônoma, fiel e verificável. "
                                "Preserve números, termos, condições e modalidade. Use o ID recebido. "
-                               "Separe proposições independentes em itens com o mesmo ID.", {"anchors": rewrite}, schema)
+                               "Substitua retomadas como 'esse efeito' pelo antecedente apenas se estiver claro no texto "
+                               "ou no contexto. Separe proposições independentes em itens com o mesmo ID. "
+                               "O contexto só esclarece a afirmação, sem introduzir fatos ou fontes.",
+                               {"anchors": rewrite, **context}, schema)
             summaries = {}
             if isinstance(rewritten.get("claims"), list):
                 for item in rewritten["claims"][:limit]:
@@ -176,6 +197,8 @@ def draft_claims(run, part, *, complete):
             labels = [label for label in spans if int(item["first"]) <= int(label) <= int(item["last"])]
             extra = {"extraction_issue": item["issue"], "extraction_status": "trecho_original"} if item.get("issue") else {}
             claim = make_claim(run, part, first, last, item["claim"], item["citation"], span_ids=labels, **extra)
+            if run["scope"].get("citation_only") and not claim["citation"]:
+                continue
             key = first, last, " ".join(item["claim"].casefold().split())
             claims[key] = claim
         if start + WINDOW >= len(active):
@@ -207,7 +230,7 @@ def draft_claims(run, part, *, complete):
         claim = make_claim(run, part, first, last, title, span_ids=labels, extraction_issue=issue, extraction_status=status)
         if status == "localizacao_nao_confirmada":
             explanation = EXTRACTION_MESSAGES["extracao_pdf_revisao" if part["review"] else issue]
-            claim = indeterminate(claim, explanation)
+            claim = indeterminate(claim, explanation, "localizacao_nao_confirmada")
             claim["recommendation"] = "Reprocesse este trecho ou revise a extração do original."
         recovered.append(claim)
     return [*claims.values(), *recovered]

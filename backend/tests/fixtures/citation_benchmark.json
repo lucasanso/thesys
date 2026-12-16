@@ -1,0 +1,710 @@
+{
+ "corpus": [
+  {
+   "id": "silva-costa",
+   "metadata": {
+    "authors": "Silva, João; Costa, Ana",
+    "year": 2020,
+    "title": "Treino de força em idosos"
+   }
+  },
+  {
+   "id": "silva-m",
+   "metadata": {
+    "authors": "Silva, Maria; Rocha, Pedro",
+    "year": 2020,
+    "title": "Quedas em ambiente hospitalar"
+   }
+  },
+  {
+   "id": "who",
+   "metadata": {
+    "authors": "World Health Organization",
+    "year": 2021,
+    "title": "Global report on falls prevention"
+   }
+  },
+  {
+   "id": "oliveira",
+   "metadata": {
+    "authors": "Oliveira Neto, Carlos; Prado, Lia",
+    "year": 2019,
+    "title": "Sarcopenia e funcionalidade"
+   }
+  },
+  {
+   "id": "vandenberg",
+   "metadata": {
+    "authors": "van den Berg, Pieter; Jansen, Kees",
+    "year": 2018,
+    "title": "Balance training in older adults"
+   }
+  },
+  {
+   "id": "souza",
+   "metadata": {
+    "authors": "Souza, Ricardo",
+    "year": 2017,
+    "title": "Exercício aeróbico e cognição"
+   }
+  },
+  {
+   "id": "lopez",
+   "metadata": {
+    "authors": "López-García, Esther; Ruiz, Carmen",
+    "year": 2016,
+    "title": "Mediterranean diet and frailty"
+   }
+  },
+  {
+   "id": "pereira",
+   "metadata": {
+    "authors": "Pereira, Ana Clara; Lima, Bruno; Teixeira, Caio",
+    "year": 2022,
+    "title": "Polifarmácia na atenção primária"
+   }
+  },
+  {
+   "id": "dalla",
+   "metadata": {
+    "authors": "Dalla Costa, Júlia",
+    "year": 2015,
+    "title": "Vitamina D em idosos institucionalizados"
+   }
+  },
+  {
+   "id": "smith",
+   "metadata": {
+    "authors": "Smith, John; Brown, Lisa",
+    "year": 2019,
+    "title": "Resistance exercise and bone density"
+   }
+  },
+  {
+   "id": "mendes-a",
+   "metadata": {
+    "authors": "Mendes, Antônio",
+    "year": 2018,
+    "title": "Marcha e envelhecimento"
+   }
+  },
+  {
+   "id": "mendes-b",
+   "metadata": {
+    "authors": "Mendes, Antônio",
+    "year": 2018,
+    "title": "Equilíbrio postural e quedas"
+   }
+  },
+  {
+   "id": "ms",
+   "metadata": {
+    "authors": "Brasil. Ministério da Saúde",
+    "year": 2014,
+    "title": "Caderno de atenção básica: envelhecimento"
+   }
+  },
+  {
+   "id": "nguyen",
+   "metadata": {
+    "authors": "Nguyen, Thi; Tran, Van",
+    "year": 2023,
+    "title": "Frailty screening tools"
+   }
+  },
+  {
+   "id": "ferreira",
+   "metadata": {
+    "authors": "Ferreira Filho, Paulo",
+    "year": 2021,
+    "title": "Reabilitação cardiopulmonar"
+   }
+  }
+ ],
+ "bibliography": "SILVA, J.; COSTA, A. Treino de força em idosos.\nRevista Brasileira de Geriatria, v. 3, p. 1-10, 2020.\nSILVA, M.; ROCHA, P. Quedas em ambiente hospitalar. Saúde, 2020.\nWORLD HEALTH ORGANIZATION. Global report on falls prevention. Geneva: WHO, 2021.\nOLIVEIRA NETO, C.; PRADO, L. Sarcopenia e funcionalidade. São Paulo: Manole, 2019.\nVAN DEN BERG, P.; JANSEN, K. Balance training in older adults. Gait & Posture, v. 61, 2018.\nSOUZA, R. Exercício aeróbico e cognição. Rio de Janeiro: Fiocruz, 2017.\nLÓPEZ-GARCÍA, E.; RUIZ, C. Mediterranean diet and frailty. Journal of Gerontology, v. 71, n. 2, p. 220-229,\n2016.\nPEREIRA, A. C.; LIMA, B.; TEIXEIRA, C. Polifarmácia na atenção primária. Cadernos de Saúde Pública,\nv. 38, 2022.\nDALLA COSTA, J. Vitamina D em idosos institucionalizados. Porto Alegre: UFRGS, 2015.\nSMITH, J.; BROWN, L. Resistance exercise and bone density. Osteoporosis International, 2019.\nMENDES, A. Marcha e envelhecimento. Belo Horizonte: UFMG, 2018a.\nMENDES, A. Equilíbrio postural e quedas. Belo Horizonte: UFMG, 2018b.\nBRASIL. MINISTÉRIO DA SAÚDE. Caderno de atenção básica: envelhecimento. Brasília, 2014.\nNGUYEN, T.; TRAN, V. Frailty screening tools. BMC Geriatrics, 2023.\nFERREIRA FILHO, P. Reabilitação cardiopulmonar. Curitiba: UFPR, 2021.",
+ "resolution": [
+  {
+   "citation": "(SILVA, 2020)",
+   "expected": "ambígua",
+   "kind": "sobrenome compartilhado"
+  },
+  {
+   "citation": "(SILVA, J., 2020)",
+   "expected": "silva-costa",
+   "kind": "inicial"
+  },
+  {
+   "citation": "(SILVA; COSTA, 2020)",
+   "expected": "silva-costa",
+   "kind": "coautor ABNT"
+  },
+  {
+   "citation": "Silva e Costa (2020)",
+   "expected": "silva-costa",
+   "kind": "coautor narrativo"
+  },
+  {
+   "citation": "(Silva & Costa, 2020)",
+   "expected": "silva-costa",
+   "kind": "coautor APA"
+  },
+  {
+   "citation": "(SILVA, 2020)",
+   "expected": "ambígua",
+   "kind": "sobrenome compartilhado"
+  },
+  {
+   "citation": "(SILVA, M., 2020)",
+   "expected": "silva-m",
+   "kind": "inicial"
+  },
+  {
+   "citation": "(SILVA; ROCHA, 2020)",
+   "expected": "silva-m",
+   "kind": "coautor ABNT"
+  },
+  {
+   "citation": "Silva e Rocha (2020)",
+   "expected": "silva-m",
+   "kind": "coautor narrativo"
+  },
+  {
+   "citation": "(Silva & Rocha, 2020)",
+   "expected": "silva-m",
+   "kind": "coautor APA"
+  },
+  {
+   "citation": "(OMS, 2021)",
+   "expected": "who",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "OMS (2021)",
+   "expected": "who",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(OMS, 2021, p. 12)",
+   "expected": "who",
+   "kind": "página"
+  },
+  {
+   "citation": "(apud OMS, 2021)",
+   "expected": "who",
+   "kind": "apud"
+  },
+  {
+   "citation": "(OLIVEIRA NETO, 2019)",
+   "expected": "oliveira",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Oliveira Neto (2019)",
+   "expected": "oliveira",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(OLIVEIRA NETO, 2019, p. 12)",
+   "expected": "oliveira",
+   "kind": "página"
+  },
+  {
+   "citation": "(OLIVEIRA NETO; PRADO, 2019)",
+   "expected": "oliveira",
+   "kind": "coautor ABNT"
+  },
+  {
+   "citation": "(OLIVEIRA NETO et al., 2019)",
+   "expected": "oliveira",
+   "kind": "et al."
+  },
+  {
+   "citation": "Oliveira Neto et al. (2019)",
+   "expected": "oliveira",
+   "kind": "et al. narrativa"
+  },
+  {
+   "citation": "(Oliveira Neto & Prado, 2019)",
+   "expected": "oliveira",
+   "kind": "coautor APA"
+  },
+  {
+   "citation": "(apud OLIVEIRA NETO, 2019)",
+   "expected": "oliveira",
+   "kind": "apud"
+  },
+  {
+   "citation": "(VAN DEN BERG, 2018)",
+   "expected": "vandenberg",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "van den Berg (2018)",
+   "expected": "vandenberg",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(VAN DEN BERG, 2018, p. 12)",
+   "expected": "vandenberg",
+   "kind": "página"
+  },
+  {
+   "citation": "(VAN DEN BERG; JANSEN, 2018)",
+   "expected": "vandenberg",
+   "kind": "coautor ABNT"
+  },
+  {
+   "citation": "(VAN DEN BERG et al., 2018)",
+   "expected": "vandenberg",
+   "kind": "et al."
+  },
+  {
+   "citation": "van den Berg et al. (2018)",
+   "expected": "vandenberg",
+   "kind": "et al. narrativa"
+  },
+  {
+   "citation": "(van den Berg & Jansen, 2018)",
+   "expected": "vandenberg",
+   "kind": "coautor APA"
+  },
+  {
+   "citation": "(apud VAN DEN BERG, 2018)",
+   "expected": "vandenberg",
+   "kind": "apud"
+  },
+  {
+   "citation": "(SOUZA, 2017)",
+   "expected": "souza",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Souza (2017)",
+   "expected": "souza",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(SOUZA, 2017, p. 12)",
+   "expected": "souza",
+   "kind": "página"
+  },
+  {
+   "citation": "(apud SOUZA, 2017)",
+   "expected": "souza",
+   "kind": "apud"
+  },
+  {
+   "citation": "(LÓPEZ-GARCÍA, 2016)",
+   "expected": "lopez",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "López-García (2016)",
+   "expected": "lopez",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(LÓPEZ-GARCÍA, 2016, p. 12)",
+   "expected": "lopez",
+   "kind": "página"
+  },
+  {
+   "citation": "(LÓPEZ-GARCÍA; RUIZ, 2016)",
+   "expected": "lopez",
+   "kind": "coautor ABNT"
+  },
+  {
+   "citation": "(LÓPEZ-GARCÍA et al., 2016)",
+   "expected": "lopez",
+   "kind": "et al."
+  },
+  {
+   "citation": "López-García et al. (2016)",
+   "expected": "lopez",
+   "kind": "et al. narrativa"
+  },
+  {
+   "citation": "(López-García & Ruiz, 2016)",
+   "expected": "lopez",
+   "kind": "coautor APA"
+  },
+  {
+   "citation": "(apud LÓPEZ-GARCÍA, 2016)",
+   "expected": "lopez",
+   "kind": "apud"
+  },
+  {
+   "citation": "(PEREIRA, 2022)",
+   "expected": "pereira",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Pereira (2022)",
+   "expected": "pereira",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(PEREIRA, 2022, p. 12)",
+   "expected": "pereira",
+   "kind": "página"
+  },
+  {
+   "citation": "(PEREIRA; LIMA, 2022)",
+   "expected": "pereira",
+   "kind": "coautor ABNT"
+  },
+  {
+   "citation": "(PEREIRA et al., 2022)",
+   "expected": "pereira",
+   "kind": "et al."
+  },
+  {
+   "citation": "Pereira et al. (2022)",
+   "expected": "pereira",
+   "kind": "et al. narrativa"
+  },
+  {
+   "citation": "(Pereira & Lima, 2022)",
+   "expected": "pereira",
+   "kind": "coautor APA"
+  },
+  {
+   "citation": "(apud PEREIRA, 2022)",
+   "expected": "pereira",
+   "kind": "apud"
+  },
+  {
+   "citation": "(DALLA COSTA, 2015)",
+   "expected": "dalla",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Dalla Costa (2015)",
+   "expected": "dalla",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(DALLA COSTA, 2015, p. 12)",
+   "expected": "dalla",
+   "kind": "página"
+  },
+  {
+   "citation": "(apud DALLA COSTA, 2015)",
+   "expected": "dalla",
+   "kind": "apud"
+  },
+  {
+   "citation": "(SMITH, 2019)",
+   "expected": "smith",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Smith (2019)",
+   "expected": "smith",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(SMITH, 2019, p. 12)",
+   "expected": "smith",
+   "kind": "página"
+  },
+  {
+   "citation": "(SMITH; BROWN, 2019)",
+   "expected": "smith",
+   "kind": "coautor ABNT"
+  },
+  {
+   "citation": "(SMITH et al., 2019)",
+   "expected": "smith",
+   "kind": "et al."
+  },
+  {
+   "citation": "Smith et al. (2019)",
+   "expected": "smith",
+   "kind": "et al. narrativa"
+  },
+  {
+   "citation": "(Smith & Brown, 2019)",
+   "expected": "smith",
+   "kind": "coautor APA"
+  },
+  {
+   "citation": "(apud SMITH, 2019)",
+   "expected": "smith",
+   "kind": "apud"
+  },
+  {
+   "citation": "(MENDES, 2018a)",
+   "expected": "mendes-a",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Mendes (2018a)",
+   "expected": "mendes-a",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(MENDES, 2018a, p. 12)",
+   "expected": "mendes-a",
+   "kind": "página"
+  },
+  {
+   "citation": "(apud MENDES, 2018a)",
+   "expected": "mendes-a",
+   "kind": "apud"
+  },
+  {
+   "citation": "(MENDES, 2018b)",
+   "expected": "mendes-b",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Mendes (2018b)",
+   "expected": "mendes-b",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(MENDES, 2018b, p. 12)",
+   "expected": "mendes-b",
+   "kind": "página"
+  },
+  {
+   "citation": "(apud MENDES, 2018b)",
+   "expected": "mendes-b",
+   "kind": "apud"
+  },
+  {
+   "citation": "(MINISTÉRIO DA SAÚDE, 2014)",
+   "expected": "ms",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Ministério da Saúde (2014)",
+   "expected": "ms",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(MINISTÉRIO DA SAÚDE, 2014, p. 12)",
+   "expected": "ms",
+   "kind": "página"
+  },
+  {
+   "citation": "(apud MINISTÉRIO DA SAÚDE, 2014)",
+   "expected": "ms",
+   "kind": "apud"
+  },
+  {
+   "citation": "(NGUYEN, 2023)",
+   "expected": "nguyen",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Nguyen (2023)",
+   "expected": "nguyen",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(NGUYEN, 2023, p. 12)",
+   "expected": "nguyen",
+   "kind": "página"
+  },
+  {
+   "citation": "(NGUYEN; TRAN, 2023)",
+   "expected": "nguyen",
+   "kind": "coautor ABNT"
+  },
+  {
+   "citation": "(NGUYEN et al., 2023)",
+   "expected": "nguyen",
+   "kind": "et al."
+  },
+  {
+   "citation": "Nguyen et al. (2023)",
+   "expected": "nguyen",
+   "kind": "et al. narrativa"
+  },
+  {
+   "citation": "(Nguyen & Tran, 2023)",
+   "expected": "nguyen",
+   "kind": "coautor APA"
+  },
+  {
+   "citation": "(apud NGUYEN, 2023)",
+   "expected": "nguyen",
+   "kind": "apud"
+  },
+  {
+   "citation": "(FERREIRA FILHO, 2021)",
+   "expected": "ferreira",
+   "kind": "ABNT"
+  },
+  {
+   "citation": "Ferreira Filho (2021)",
+   "expected": "ferreira",
+   "kind": "narrativa"
+  },
+  {
+   "citation": "(FERREIRA FILHO, 2021, p. 12)",
+   "expected": "ferreira",
+   "kind": "página"
+  },
+  {
+   "citation": "(apud FERREIRA FILHO, 2021)",
+   "expected": "ferreira",
+   "kind": "apud"
+  },
+  {
+   "citation": "(WHO, 2021)",
+   "expected": "who",
+   "kind": "sigla"
+  },
+  {
+   "citation": "(ORGANIZAÇÃO MUNDIAL DA SAÚDE, 2021)",
+   "expected": "who",
+   "kind": "instituição"
+  },
+  {
+   "citation": "(BRASIL, 2014)",
+   "expected": "ms",
+   "kind": "instituição"
+  },
+  {
+   "citation": "(SOUZA, 2017; SMITH; BROWN, 2019)",
+   "expected": [
+    "souza",
+    "smith"
+   ],
+   "kind": "agrupada"
+  },
+  {
+   "citation": "(DALLA COSTA, 2015; NGUYEN et al., 2023)",
+   "expected": [
+    "dalla",
+    "nguyen"
+   ],
+   "kind": "agrupada"
+  },
+  {
+   "citation": "(MENDES, 2018a, 2018b)",
+   "expected": [
+    "mendes-a",
+    "mendes-b"
+   ],
+   "kind": "vários anos"
+  },
+  {
+   "citation": "(CARVALHO, 2010)",
+   "expected": "não localizada",
+   "kind": "ausente"
+  },
+  {
+   "citation": "(SOUZA, 2016)",
+   "expected": "não localizada",
+   "kind": "ano errado"
+  }
+ ],
+ "linking": [
+  {
+   "text": "O treino reduziu quedas (SILVA; COSTA, 2020). Outro tema sem relação.",
+   "start": 0,
+   "end": 23,
+   "expected": "SILVA; COSTA, 2020"
+  },
+  {
+   "text": "Segundo Souza (2017), o exercício melhora a memória.",
+   "start": 21,
+   "end": 52,
+   "expected": "Souza (2017)"
+  },
+  {
+   "text": "O exercício melhora a memória. A dieta não teve efeito (LÓPEZ-GARCÍA, 2016). Outra frase final.",
+   "start": 0,
+   "end": 30,
+   "expected": ""
+  },
+  {
+   "text": "O treino aumentou a força. Também reduziu quedas (SMITH, 2019).\n\nNovo parágrafo.",
+   "start": 0,
+   "end": 26,
+   "expected": "SMITH, 2019"
+  },
+  {
+   "text": "A vitamina D reduz fraturas. A marcha melhora (MENDES, 2018a). O equilíbrio também (MENDES, 2018b).",
+   "start": 0,
+   "end": 28,
+   "expected": ""
+  },
+  {
+   "text": "A polifarmácia é comum (PEREIRA et al., 2022), sobretudo em idosos.",
+   "start": 0,
+   "end": 22,
+   "expected": "PEREIRA et al., 2022"
+  },
+  {
+   "text": "Idosos frágeis caem mais, como mostram Nguyen et al. (2023).",
+   "start": 0,
+   "end": 24,
+   "expected": "Nguyen et al. (2023)"
+  },
+  {
+   "text": "Em 2019, a densidade óssea aumentou 3% com o treino resistido (SMITH; BROWN, 2019).",
+   "start": 0,
+   "end": 61,
+   "expected": "SMITH; BROWN, 2019"
+  },
+  {
+   "text": "A sarcopenia limita a funcionalidade.\n\nOutro parágrafo cita (OLIVEIRA NETO, 2019).",
+   "start": 0,
+   "end": 37,
+   "expected": ""
+  },
+  {
+   "text": "Programas de equilíbrio reduzem quedas em 20% [3].",
+   "start": 0,
+   "end": 49,
+   "expected": "[3]"
+  }
+ ],
+ "segmentation": [
+  {
+   "text": "Segundo Silva et al. (2020), o treino reduziu quedas. Isso foi confirmado.",
+   "sentences": 2
+  },
+  {
+   "text": "Ver Fig. 2 e Tab. 3 na p. 34 do estudo. O efeito persistiu.",
+   "sentences": 2
+  },
+  {
+   "text": "Conforme J. Silva e M. Rocha, o risco cai. A queda é rara.",
+   "sentences": 2
+  },
+  {
+   "text": "O valor foi de 3.5 mg/kg. A dose dobrou.",
+   "sentences": 2
+  },
+  {
+   "text": "A OMS recomenda 150 min. por semana. Idosos raramente cumprem.",
+   "sentences": 2
+  },
+  {
+   "text": "Os autores (cf. Souza, 2017) discordam. Outros concordam.",
+   "sentences": 2
+  },
+  {
+   "text": "O efeito foi pequeno, i.e. irrelevante clinicamente. Novos estudos são necessários.",
+   "sentences": 2
+  },
+  {
+   "text": "Houve melhora significativa. Entretanto, a adesão caiu.\n\nNo segundo ano, tudo mudou.",
+   "sentences": 3
+  },
+  {
+   "text": "Os peixes vivem no mar. O clima mudou.",
+   "sentences": 2
+  },
+  {
+   "text": "We used the data set. The result held.",
+   "sentences": 2
+  }
+ ]
+}

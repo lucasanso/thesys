@@ -22,8 +22,10 @@ def parse_xml(content):
     if main is not None:
         title = value(main.find("./tei:analytic/tei:title", TEI)) or value(main.find("./tei:monogr/tei:title", TEI))
         authors = "; ".join(value(author) for author in main.findall("./tei:analytic/tei:author/tei:persName", TEI))
-        date = main.find("./tei:monogr/tei:imprint/tei:date", TEI)
-        year = date.get("when", "")[:4] if date is not None else ""
+        dates = main.findall("./tei:monogr/tei:imprint/tei:date", TEI)
+        preferred = [date for date in dates if date.get("type", "").casefold() in {"published", "publication", "issued", "published-online"}]
+        years = {date.get("when", "")[:4] for date in preferred or [item for item in dates if not item.get("type")]}
+        year = next(iter(years)) if len(years) == 1 else ""
         doi = next((value(el) for el in main.findall(".//tei:idno", TEI) if el.get("type", "").lower() == "doi"), "")
         info = {"title": title[:350], "authors": authors[:350], "year": int(year) if year.isdecimal() else None,
                 "doi": doi[:200]}

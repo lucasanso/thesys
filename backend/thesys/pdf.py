@@ -4,50 +4,214 @@ import os
 import re
 import resource
 import sys
+from statistics import median
+from urllib.parse import urlsplit
 
 import pymupdf
 
+from .ocr_contract import MAX_IMAGE_BYTES, MAX_OCR_TEXT, MIN_OCR_CONFIDENCE, ROCM_OCR_FAILED
+
 DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
 YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
+PUBLICATION = re.compile(r"(?i)\b(?:publicad[oa]s?|published|publicação|publication date|version of record)\b")
+EDITORIAL = re.compile(r"(?i)\b(?:recebid[oa]s?|received|submitted|submissão|aceit[oa]s?|accepted|revised|revisão|copyright)\b|©")
+JOURNAL = re.compile(r"(?i)\b(?:vol(?:ume)?\.?\s*\d|issue\s*\d|revista|journal|issn|pp\.\s*\d)")
+NAME = re.compile(r"^[A-ZÀ-ÖØ-Þ][\w.'’\-]+(?:\s+(?:(?:de|da|do|dos|das|van|der|von)\s+)*[A-ZÀ-ÖØ-Þ][\w.'’\-]+){1,5}$")
+CAPTION = re.compile(r"(?im)^\s*(?:(?:tabela|table|quadro)\s+\d+|(?:figura|figure|fig\.)\s*\d+)\b")
+
+
+def article_metadata(raw, first):
+    lines = [line.strip() for line in first[:2200].splitlines() if line.strip()]
+    front = []
+    for line in lines:
+        if re.match(r"(?i)^(?:abstract|resumo|introduction|introdução|references|referências)\b", line):
+            break
+        front.append(line)
+    title = (raw.get("title") or "").strip()
+    if not title:
+        title = next((line for line in front if len(line) > 12 and not JOURNAL.search(line)
+                      and not DOI.search(line) and not EDITORIAL.search(line)), "")
+    candidates = [[], []]
+    for line in front:
+        if EDITORIAL.search(line) and not PUBLICATION.search(line):
+            continue
+        publication = PUBLICATION.search(line)
+        years = {int(year) for year in YEAR.findall(line[publication.end():] if publication else line)}
+        if years and (publication or JOURNAL.search(line)) and len(years) == 1:
+            candidates[0 if publication else 1].extend(years)
+    years = next((set(group) for group in candidates if group), set())
+    names = []
+    seen_title = False
+    for line in front:
+        if title and line in title:
+            seen_title = True
+            continue
+        if not seen_title or EDITORIAL.search(line) or JOURNAL.search(line):
+            continue
+        line = re.sub(r"\d+[\s*†]*$", "", line).strip()
+        pieces = [item.strip() for item in re.split(r"\s*[;,]\s*|\s+(?:and|e|&)\s+", line)]
+        if pieces and all(NAME.fullmatch(item) for item in pieces) and not re.search(
+                r"(?i)\b(?:universidade|university|department|departamento|instituto|institute|laborat[oó]rio)\b", line):
+            names.extend(pieces)
+        elif names:
+            break
+    header_doi = DOI.search("\n".join(front))
+    embedded = (raw.get("author") or "").strip()
+    embedded = embedded if embedded and not re.search(r"(?i)^(?:unknown|autor|author|admin|microsoft word|desconhecido)$", embedded) else ""
+    return {"title": title[:350], "authors": ("; ".join(names) or embedded)[:350],
+            "doi": header_doi[0].rstrip(".,;)") if header_doi else None,
+            "year": next(iter(years)) if len(years) == 1 else None}
+
+
+def layout_features(page, blocks):
+    """Record PDF layout hints with offsets into the unchanged, page-indexed text."""
+    dictionary = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+    rich_blocks = {block["number"]: block for block in dictionary["blocks"] if block["type"] == 0}
+    sizes = [span["size"] for block in rich_blocks.values() for line in block["lines"] for span in line["spans"]
+             if len(span["text"].strip()) >= 15]
+    if not sizes:
+        return {}
+    body_size = median(sizes)
+    markers, notes, headings, captions = [], [], [], []
+    offset = 0
+    for block in blocks:
+        if block[6] != 0:
+            continue
+        text = block[4].strip()
+        rich = rich_blocks.get(block[5], {})
+        spans = [span for line in rich.get("lines", []) for span in line["spans"]]
+        footnote = re.match(r"^(\d{1,3})[.)\s]+", text) if block[1] >= page.rect.y0 + page.rect.height * .72 else None
+        if footnote and spans and median(span["size"] for span in spans) <= body_size * .9:
+            notes.append({"number": int(footnote[1]), "start": offset, "end": offset + len(text), "text": text[footnote.end():]})
+        else:
+            cursor = 0
+            for index, span in enumerate(spans):
+                value = span["text"].strip()
+                position = text.find(value, cursor)
+                if not value or position < 0:
+                    continue
+                cursor = position + len(value)
+                previous_span = spans[index - 1] if index else None
+                raised = previous_span and span["size"] <= previous_span["size"] * .85 and (
+                    previous_span["size"] * .19 < previous_span["origin"][1] - span["origin"][1] < previous_span["size"] * .8
+                    and abs(previous_span["bbox"][2] - span["origin"][0]) <= previous_span["size"])
+                if (span["flags"] & pymupdf.TEXT_FONT_SUPERSCRIPT or raised) and re.fullmatch(r"\d{1,3}(?:[,–-]\d{1,3})*", value):
+                    markers.append({"start": offset + position, "end": offset + cursor, "value": value})
+            if (len(text) < 110 and "\n" not in text and not text.endswith((".", "!", "?"))
+                    and spans and all(span["flags"] & pymupdf.TEXT_FONT_BOLD for span in spans)
+                    and median(span["size"] for span in spans) >= body_size * 1.08):
+                headings.append({"start": offset, "title": text})
+        if CAPTION.match(text):
+            captions.append({"start": offset, "end": offset + len(text), "text": text[:600], "bbox": block[:4]})
+        offset += len(text) + 2
+    tables = []
+    if any(re.match(r"(?i)\s*(?:tabela|table|quadro)\b", item["text"]) for item in captions):
+        for table in page.find_tables().tables[:12]:
+            matches = [(item["start"], item["end"]) for item in captions
+                       if abs(item["bbox"][3] - table.bbox[1]) <= 140]
+            if matches:
+                rows = [" | ".join(" ".join(cell.split()) if cell else "" for cell in row) for row in table.extract()]
+                tables.append({"start": matches[0][0], "end": matches[0][1], "text": "\n".join(rows)[:2400]})
+    return {"superscripts": markers, "footnotes": notes, "headings": headings, "tables": tables,
+            "captions": [{key: value for key, value in item.items() if key != "bbox"} for item in captions]}
+
+
+def garbled(text):
+    """Detect text layers with broken font encodings, which extract as replacement or private-use characters."""
+    visible = [char for char in text if not char.isspace()]
+    if len(visible) < 200:
+        return False
+    broken = sum(char == "\ufffd" or "\ue000" <= char <= "\uf8ff" or ord(char) < 32 for char in visible)
+    letters = sum(char.isalpha() for char in visible)
+    return broken / len(visible) > .05 or letters / len(visible) < .45
+
+
+class RocmOcrError(Exception):
+    pass
+
+
+def read_rocm(page, address):
+    import httpx
+
+    zoom = min(180 / 72, 2499 / max(page.rect.width, page.rect.height))
+    image = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False).tobytes("png")
+    if len(image) > MAX_IMAGE_BYTES:
+        raise RocmOcrError("Página acima do limite de imagem.")
+
+    try:
+        payload = bytearray()
+        with httpx.stream("POST", address + "/recognize", content=image, headers={"Content-Type": "image/png"},
+                          timeout=90, trust_env=False) as result:
+            result.raise_for_status()
+            for chunk in result.iter_bytes():
+                payload.extend(chunk)
+                if len(payload) > 1_048_576:
+                    raise ValueError("Resposta de OCR muito longa.")
+        response = json.loads(payload)
+        text, confidence = response["text"], response["confidence"]
+        if (not isinstance(text, str) or len(text) > MAX_OCR_TEXT or type(confidence) not in {int, float}
+                or not 0 <= confidence <= 1):
+            raise ValueError("Resultado de OCR inválido.")
+    except (httpx.HTTPError, ValueError, TypeError, KeyError) as failure:
+        raise RocmOcrError("O serviço de OCR AMD não respondeu corretamente.") from failure
+    return text.strip(), confidence
 
 
 def extract(path):
-    memory = 1_600_000_000
-    resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
-    resource.setrlimit(resource.RLIMIT_CPU, (120, 125))
+    rocm_url = os.environ.get("OCR_ROCM_URL", "").strip().rstrip("/")
+    if rocm_url:
+        address = urlsplit(rocm_url)
+        if (address.scheme != "http" or address.hostname not in {"ocr-rocm", "127.0.0.1", "::1", "localhost"}
+                or address.username is not None or address.path or address.query or address.fragment):
+            raise RocmOcrError("Informe o endereço privado do serviço ROCm.")
+    cpu_ocr = os.environ.get("OCR_ENABLED") == "1"
     with pymupdf.open(path) as pdf:
         if not pdf.is_pdf or pdf.needs_pass or not 0 < len(pdf) <= 1500:
             raise ValueError("PDF protegido, inválido ou acima de 1500 páginas.")
         pages = []
+        ocr_pages = []
+        total_chars = 0
         for index, page in enumerate(pdf, 1):
             blocks = page.get_text("blocks", sort=True)
             text = "\n\n".join(block[4].strip() for block in blocks if block[6] == 0)
-            review = len(re.sub(r"\s", "", text)) < 40
-            if review and os.environ.get("OCR_ENABLED") == "1":
+            original_chars = len("".join(text.split()))
+            broken_layer = garbled(text)
+            review = original_chars < 40 or broken_layer
+            if review and rocm_url:
+                recognized, confidence = read_rocm(page, rocm_url)
+                recognized_chars = len("".join(recognized.split()))
+                if recognized_chars and (broken_layer or recognized_chars > original_chars) and not garbled(recognized):
+                    text = recognized
+                    ocr_pages.append(index)
+                    review = recognized_chars < 40 or confidence < MIN_OCR_CONFIDENCE
+            elif review and cpu_ocr:
                 try:
-                    text = page.get_text(textpage=page.get_textpage_ocr(language="por+eng", dpi=130))
+                    recognized = page.get_text(textpage=page.get_textpage_ocr(language="por+eng", dpi=220, full=True))
                 except RuntimeError:
-                    pass
-            if len(text) > 160_000 or sum(len(p["text"]) for p in pages) + len(text) > 12_000_000:
+                    recognized = ""
+                if len("".join(recognized.split())) >= 40 and not garbled(recognized):
+                    text, review = recognized, False
+                    ocr_pages.append(index)
+            total_chars += len(text)
+            if len(text) > MAX_OCR_TEXT or total_chars > 12_000_000:
                 raise ValueError("PDF excede o limite de texto extraído.")
             label = page.get_label()
-            pages.append({"number": index, "text": text, "review": review, "printed": label or None})
+            pages.append({"number": index, "text": text, "review": review, "printed": label or None,
+                          "features": {} if review or index in ocr_pages else layout_features(page, blocks)})
 
         raw = pdf.metadata or {}
-        first = pages[0]["text"]
-        top = first[:2200]
-        doi = DOI.search(top)
-        year = YEAR.search(top)
-        title = (raw.get("title") or "").strip() or next(
-            (line.strip() for line in first.splitlines() if len(line.strip()) > 12), ""
-        )
-        return {
-            "metadata": {"title": title[:350], "authors": (raw.get("author") or "")[:350],
-                         "doi": doi[0].rstrip(".,;)") if doi else None, "year": int(year[0]) if year else None,
-                         "pages": len(pages), "review_pages": [p["number"] for p in pages if p["review"]]},
-            "pages": pages,
-        }
+        metadata = {**article_metadata(raw, pages[0]["text"]), "pages": len(pages),
+                    "review_pages": [p["number"] for p in pages if p["review"]], "ocr_pages": ocr_pages}
+        if ocr_pages:
+            metadata["ocr_engine"] = "rocm" if rocm_url else "tesseract"
+        return {"metadata": metadata, "pages": pages}
 
 
 if __name__ == "__main__":
-    print(json.dumps(extract(sys.argv[1]), ensure_ascii=False))
+    memory = 1_600_000_000
+    resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+    resource.setrlimit(resource.RLIMIT_CPU, (120, 125))
+    try:
+        print(json.dumps(extract(sys.argv[1]), ensure_ascii=False))
+    except RocmOcrError:
+        raise SystemExit(ROCM_OCR_FAILED) from None

@@ -13,13 +13,15 @@ const meanings: Record<typeof labels[number], string> = {
   'não sustentada': 'A fonte pertinente não oferece base para a afirmação.',
   'fora do escopo da fonte': 'A referência localizada trata de outra população, medida ou condição.',
   'fonte não disponível': 'A fonte citada precisa ser importada ou identificada na biblioteca.',
+  'sem atribuição': 'Nenhuma fonte pôde ser atribuída à afirmação. Considere citar uma fonte.',
   indeterminada: 'A evidência disponível é insuficiente para concluir.',
   [plagiarismRisk]: 'Trecho sem aspas coincide com um artigo indexado. Confira a atribuição.',
   [quotedOverlap]: 'Trecho entre aspas coincide com um artigo indexado.',
 }
 
 export function VerdictBadge({verdict}: {verdict: Verdict}) {
-  return <span className="verdict" data-analysis={verdict}>{verdict}</span>
+  const label = verdict === 'sem referência' ? 'sem atribuição' : verdict
+  return <span className="verdict" data-analysis={label}>{label}</span>
 }
 
 export function AnalysisLegend() {

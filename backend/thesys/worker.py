@@ -11,20 +11,27 @@ from pathlib import Path
 from .audit import audit_claim, draft_claims, split_thesis
 from .chat_answers import process_chat_job
 from .chat_sources import docx_sections
-from .citations import citation_markers, grounded_citation
+from .citations import bibliography_catalog, citation_attribution
 from .comparison import VERSION as COMPARISON_VERSION, comparison_finding, source_batches
-from .db import DATA, chat_source_lock, db, dump, identifier, initialize, original
+from .db import DATA, chat_source_lock, db, document_pages, dump, identifier, initialize, original
 from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
 from .language import identify_language
-from .llm import PROMPT_VERSION, Paused, digest, inference_identity, legacy_inference_identity, model
+from .llm import PROMPT_VERSION, Paused, digest, inference_identity, legacy_inference_identity, model, provider_check_fingerprint
 from .literal_overlap import document_matches
-from .retrieval import chunks, clear_vectors, index_vectors
+from .ocr_contract import ROCM_OCR_FAILED
+from .retrieval import chunks, clear_vectors, index_texts, index_vectors
 from .structure import enrich
+
+from .runlog import JOB, setup as setup_logging
 
 LOG = logging.getLogger(__name__)
 
 
 class DocumentCancelled(Exception):
+    pass
+
+
+class RocmPdfFailure(Exception):
     pass
 
 
@@ -45,17 +52,22 @@ def ensure_document_running(conn, document):
 
 
 def extract_pdf(source, checkpoint):
-    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED") if key in os.environ}
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED", "OCR_ROCM_URL")
+           if key in os.environ}
+    rocm = bool(env.get("OCR_ROCM_URL", "").strip())
+    timeout = 3600 if rocm else 150
     command = [sys.executable, "-m", "thesys.pdf", str(source)]
     with subprocess.Popen(command, env=env, cwd=Path(__file__).resolve().parents[1],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-        deadline = time.monotonic() + 150
+        deadline = time.monotonic() + timeout
         try:
             while True:
                 checkpoint()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, 150)
+                    if rocm:
+                        raise RocmPdfFailure("O PDF excedeu o tempo de processamento no perfil AMD. Divida o PDF e tente novamente.")
+                    raise subprocess.TimeoutExpired(command, timeout)
                 try:
                     stdout, stderr = process.communicate(timeout=min(1, remaining))
                     break
@@ -65,6 +77,8 @@ def extract_pdf(source, checkpoint):
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+        if rocm and process.returncode == ROCM_OCR_FAILED:
+            raise RocmPdfFailure("OCR AMD indisponível. Verifique se o serviço ROCm reconhece a GPU e reprocesse o PDF.")
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command, stdout, stderr)
     return json.loads(stdout)
@@ -110,10 +124,12 @@ def ingest(doc):
     pages = extracted["pages"]
     extracted["metadata"]["language"] = identify_language("\n".join(page["text"][:3000] for page in pages[:4]))
     rows = []
+    indexed = []
     if doc["kind"] in {"article", "chat"}:
         rows = [(identifier(), doc_id, *chunk) for chunk in chunks(pages)]
+        indexed = list(index_texts(rows, extracted["metadata"], pages))
         clear_vectors(project, doc_id)
-        index_vectors(project, doc_id, rows, checkpoint=checkpoint)
+        index_vectors(project, doc_id, rows, checkpoint=checkpoint, texts=indexed)
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_document_running(conn, doc_id)
@@ -127,14 +143,42 @@ def ingest(doc):
         conn.executemany("INSERT INTO pages VALUES (?,?,?,?,?)", [
             (doc_id, p["number"], p["text"], p["printed"], p["review"]) for p in pages
         ])
+        conn.executemany("INSERT INTO page_features VALUES (?,?,?)", [
+            (doc_id, p["number"], dump(p["features"])) for p in pages if p.get("features")
+        ])
         conn.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)", rows)
-        conn.executemany("INSERT INTO lexical VALUES (?,?,?)", [(row[0], project, row[-1]) for row in rows])
+        conn.executemany("INSERT INTO lexical VALUES (?,?,?)", [(row[0], project, text) for row, text in zip(rows, indexed)])
         conn.execute("UPDATE documents SET status='ready',metadata=? WHERE id=?",
                      (dump(extracted["metadata"]), doc_id))
 
 
 def running(conn, run_id):
     return conn.execute("SELECT 1 FROM audits WHERE id=? AND status='running'", (run_id,)).fetchone()
+
+
+def bind_provider(conn, run, selected):
+    run_id = run["id"]
+    configured = digest(inference_identity()) if os.environ.get("LLM_BASE_URL", "").strip() else None
+    bound = conn.execute("SELECT fingerprint FROM audit_inference WHERE audit=?", (run_id,)).fetchone()
+    legacy = legacy_inference_identity() if bound and configured else None
+    changed = (run["model"] and run["model"] != selected) or (
+        bound and bound[0] != configured and (legacy is None or bound[0] != digest(legacy)))
+    if changed:
+        started = conn.execute("""
+            SELECT EXISTS(SELECT 1 FROM results WHERE audit=?)
+                OR EXISTS(SELECT 1 FROM audit_parts WHERE audit=? AND drafts IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM usage WHERE project=? AND run=? AND status!='failed')
+        """, (run_id, run_id, run["project"], run_id)).fetchone()[0]
+        if run["next_part"] or started:
+            raise Paused("A configuração de inferência mudou após o início da análise. "
+                         "Use a configuração original ou crie uma nova auditoria.")
+    if configured:
+        health = conn.execute("SELECT detail FROM provider_checks WHERE project=? AND fingerprint=? AND status='failed'",
+                              (run["project"], provider_check_fingerprint())).fetchone()
+        if health:
+            raise Paused(health[0])
+        if changed or not bound:
+            conn.execute("INSERT OR REPLACE INTO audit_inference VALUES (?,?)", (run_id, configured))
 
 
 def audit(run):
@@ -145,11 +189,11 @@ def audit(run):
     deep = run["scope"].get("mode") == "deep"
     uses_model = not deep or bool(run["corpus"])
     expected_version = DEEP_VERSION if deep else COMPARISON_VERSION if comparing else PROMPT_VERSION
-    if run["prompt"] != expected_version or (uses_model and run["model"] and run["model"] != model()):
-        raise Paused("A configuração do modelo ou do prompt mudou. Use a configuração original ou crie nova auditoria.")
-    if uses_model and not model():
+    if run["prompt"] != expected_version:
+        raise Paused("A versão do prompt mudou. Crie uma nova auditoria para usar o prompt atual.")
+    selected = model() if uses_model else ""
+    if uses_model and not selected:
         raise Paused("Configure um modelo de linguagem no servidor para executar esta auditoria.")
-    run["model"] = model() if uses_model else ""
     # Older runs predate stored scope plans. Reconstruct only once using their original scope rules.
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -157,19 +201,12 @@ def audit(run):
             return
         if uses_model and not conn.execute("SELECT consent FROM projects WHERE id=?", (run["project"],)).fetchone()[0]:
             raise Paused("Autorize o uso do modelo nas configurações do projeto para retomar.")
-        if uses_model and os.environ.get("LLM_BASE_URL"):
-            configured = digest(inference_identity())
-            bound = conn.execute("SELECT fingerprint FROM audit_inference WHERE audit=?", (run_id,)).fetchone()
-            if bound and bound[0] not in {configured, digest(legacy_inference_identity())}:
-                raise Paused("A configuração de inferência mudou. Use a configuração original ou crie nova auditoria.")
-            conn.execute("INSERT OR IGNORE INTO audit_inference VALUES (?,?)", (run_id, configured))
-            health = conn.execute("SELECT status FROM provider_checks WHERE project=? AND fingerprint=?",
-                                  (run["project"], configured)).fetchone()
-            if health and health[0] == "failed":
-                raise Paused("O teste do provedor falhou. Revise e teste a conexão em Configurações.")
+        if uses_model:
+            bind_provider(conn, run, selected)
+        run["model"] = selected
         parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
         if not parts:
-            pages = conn.execute("SELECT * FROM pages WHERE document=? ORDER BY number", (run["document"],)).fetchall()
+            pages = document_pages(conn, run["document"])
             legacy, detected = split_thesis(pages, run["scope"], legacy=True)
             if not legacy:
                 raise Paused("Nenhum trecho extraível encontrado no escopo. Confira o capítulo, páginas ou OCR.")
@@ -179,6 +216,13 @@ def audit(run):
             conn.execute("UPDATE audits SET bibliography=?,total=? WHERE id=?",
                          (run["bibliography"], len(legacy), run_id))
             parts = conn.execute("SELECT part,payload,drafts FROM audit_parts WHERE audit=? ORDER BY part", (run_id,)).fetchall()
+        if not comparing and run["bibliography"]:
+            catalog = conn.execute("SELECT entries FROM audit_bibliography WHERE audit=?", (run_id,)).fetchone()
+            if catalog:
+                run["bibliography_entries"] = json.loads(catalog[0])
+            else:
+                run["bibliography_entries"] = bibliography_catalog(run["bibliography"], run["corpus"])
+                conn.execute("INSERT INTO audit_bibliography VALUES (?,?)", (run_id, dump(run["bibliography_entries"])))
         conn.execute("UPDATE audits SET model=? WHERE id=?", (run["model"], run_id))
     entries = parts[run["next_part"]:]
     try:
@@ -240,7 +284,8 @@ def process_part(run, entry, comparing, deep, uses_model):
                 drafts = [comparison_finding(run, part, index, source_batches(conn, run["corpus"]))]
     elif deep and not uses_model:
         drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
-                   "citation": grounded_citation(part["text"], ""), "location": {"document": run["document"], "page": part["page"],
+                   **citation_attribution(part, 0, len(part["text"]), corpus=run["corpus"]),
+                   "location": {"document": run["document"], "page": part["page"],
                                                 "start": part["start"], "end": part["end"]}}]
     elif entry["drafts"] is not None:
         drafts = json.loads(entry["drafts"])
@@ -251,12 +296,13 @@ def process_part(run, entry, comparing, deep, uses_model):
                             AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
                          (dump(drafts), run_id, index, run_id))
     if deep and not drafts:
-        skipped = run["scope"].get("citation_only") and not citation_markers(part["text"])
         drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
-                   "citation": "", "extraction_status": "sem_citacao" if skipped else "sem_afirmacao",
+                   "citation": "", "extraction_status": "sem_afirmacao",
                    "location": {"document": run["document"],
                    "page": part["page"], "start": part["start"], "end": part["end"]}}]
     for claim in drafts:
+        if run["scope"].get("citation_only") and not comparing and not claim.get("citation"):
+            continue
         if claim["claim_id"] in saved:
             continue
         with db() as conn:
@@ -276,6 +322,7 @@ def process_once():
         record = take(table)
         if not record:
             continue
+        token = JOB.set((record["id"], table))
         try:
             if table == "documents" and record["kind"] == "chat":
                 with chat_source_lock():
@@ -287,7 +334,13 @@ def process_once():
                 handler(record)
         except DocumentCancelled:
             pass
+        except RocmPdfFailure as failure:
+            with db() as conn:
+                conn.execute("UPDATE documents SET status='failed',error=? WHERE id=? AND status='running'",
+                             (str(failure), record["id"]))
         except Paused as reason:
+            LOG.warning("Job paused table=%s id=%s code=%s reason=%s", table, record["id"],
+                        getattr(reason, "code", None), reason)
             with db() as conn:
                 if table == "audits":
                     conn.execute("UPDATE audits SET status='paused',error=?,error_code=? WHERE id=? AND status='running'",
@@ -296,7 +349,7 @@ def process_once():
                     conn.execute(f"UPDATE {table} SET status='paused',error=? WHERE id=? AND status='running'",
                                  (str(reason), record["id"]))
         except Exception as failure:
-            LOG.error("Job failure table=%s id=%s type=%s", table, record["id"], type(failure).__name__)
+            LOG.error("Job failure table=%s id=%s type=%s", table, record["id"], type(failure).__name__, exc_info=True)
             message = ("Não foi possível extrair ou indexar o documento." if table == "documents"
                        else "Falha de processamento. Retome após verificar a configuração.")
             with db() as conn:
@@ -305,6 +358,7 @@ def process_once():
         finally:
             if table == "documents":
                 finish_document_cancellation(record)
+            JOB.reset(token)
         return True
     return False
 
@@ -328,5 +382,5 @@ def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    setup_logging()
     main()

@@ -7,7 +7,7 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
-from thesys import api, audit, comparison, db, deep_analysis, llm, retrieval, worker
+from thesys import api, audit, comparison, db, deep_analysis, judgment, llm, retrieval, worker
 
 AUTH = {"Authorization": "Bearer local-test-deep-analysis-token-a"}
 CLAIM = "Os voluntários tiveram melhora de 30% na acurácia."
@@ -23,7 +23,7 @@ def configure(tmp_path, monkeypatch):
     monkeypatch.delenv("LLM_MODEL", raising=False)
 
 
-def test_deep_analysis_accepts_only_the_target_and_keeps_english_evidence(tmp_path, monkeypatch):
+def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch)
     monkeypatch.setenv("LLM_MODEL", "fixture")
     monkeypatch.setenv("LLM_BASE_URL", "https://example.test/v1")
@@ -74,6 +74,7 @@ def test_deep_analysis_accepts_only_the_target_and_keeps_english_evidence(tmp_pa
             return [candidate]
 
         monkeypatch.setattr(retrieval, "semantic_ids", semantic)
+        monkeypatch.setattr(judgment, "score_candidates", lambda query, rows: (article, {}))
         queued = client.post(path + "/analysis", json={"document": target, "material_kind": "thesis", "language": "pt"})
         assert queued.status_code == 202
         assert worker.process_once()
@@ -81,16 +82,16 @@ def test_deep_analysis_accepts_only_the_target_and_keeps_english_evidence(tmp_pa
         report = client.get(run + "/results").json()
         assert report["status"] == "completed" and report["scope"]["mode"] == "deep"
         assert report["scope"]["material_kind"] == "thesis" and report["scope"]["language"] == "pt"
-        assert report["comparison"]["verdict"] == "contraditória"
+        assert report["comparison"]["verdict"] == "sem atribuição"
         finding, = report["results"]
         assert finding["quote"] == CLAIM and finding["location"]["end"] == len(CLAIM)
-        assert finding["evidence"][0]["quote"] == EVIDENCE
-        assert finding["confidence"]["score"] is not None
-        assert report["articles"][0]["document"] == article
+        assert finding["evidence"] == [] and finding["confidence"]["score"] is None
+        assert finding["complementary"][0]["document"] == article
+        assert finding["hallucination_risk"] is None
         assert report["style"]["results"][0]["estimate"] is None
         assert client.get(path + "/audits").json()[0]["scope"]["language"] == "pt"
         assert len(client.get(path + "/chat").json()) == 1
-        assert len(captured) == 4
+        assert len(captured) == 3
 
 
 def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_finishes(tmp_path, monkeypatch):
@@ -154,7 +155,7 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         assert grounded["quote"] == valid and grounded["location"]["page"] == 2 and grounded["citation"] == ""
         recovered, = [row for row in result["results"] if row["location"]["page"] == 1]
         assert recovered["extraction_status"] == "trecho_original" and "10%" in recovered["quote"]
-        assert "A busca não encontrou trechos" in recovered["rationale"]
+        assert recovered["verdict"] == "sem atribuição"
         assert invalid_claim not in client.get(report + "/export/json").text
         reused, = [row for row in result["results"] if row["location"]["page"] == 3]
         reviewed = client.put(report + f"/results/{reused['claim_id']}/review",
@@ -176,6 +177,8 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
 
 def test_six_numbered_excerpts_reach_rag_without_copying_the_target_verbatim(tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch)
+    monkeypatch.setattr(judgment, "score_candidates",
+                        lambda query, rows: (rows[0]["document"] if rows else None, {}))
     for key, value in {"LLM_MODEL": "fixture", "LLM_BASE_URL": "https://example.test/v1", "LLM_API_KEY": "local-fixture",
                        "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
         monkeypatch.setenv(key, value)
@@ -244,6 +247,8 @@ def test_six_numbered_excerpts_reach_rag_without_copying_the_target_verbatim(tmp
 
 def test_eight_unlocated_pdf_passages_reach_rag_when_reprocessed(tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch)
+    monkeypatch.setattr(judgment, "score_candidates",
+                        lambda query, rows: (rows[0]["document"] if rows else None, {}))
     for key, value in {"LLM_MODEL": "fixture", "LLM_BASE_URL": "https://example.test/v1", "LLM_API_KEY": "local-fixture",
                        "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
         monkeypatch.setenv(key, value)
@@ -310,16 +315,19 @@ def test_eight_unlocated_pdf_passages_reach_rag_when_reprocessed(tmp_path, monke
         assert worker.process_once()
         report = client.get(f"/audits/{rerun['id']}/export/json").raise_for_status().json()
         assert report["pages_processed"] == 8 and report["corpus_size"] == 1
-        assert report["metrics"]["coverage"] == 87.5 and compared == set(targets)
+        assert report["metrics"]["coverage"] == 50 and compared == set(targets)
         with db.db() as conn:
             pages = {row["number"]: row["text"] for row in conn.execute("SELECT * FROM pages WHERE document=?", (document,))}
         for row in report["results"]:
             location = row["location"]
             assert row["extraction_status"] == "trecho_original"
             assert row["quote"] == pages[location["page"]][location["start"]:location["end"]]
-            assert row["verdict"] == targets[row["quote"]]
-            assert (row["confidence"]["score"] is None) == (row["verdict"] == "indeterminada")
-            assert row["evidence"][0]["document"] == article_id and row["evidence"][0]["quote"] == source_text
+            if targets[row["quote"]] == "sustentada":
+                assert row["verdict"] == "sustentada" and row["confidence"]["score"] is not None
+                assert row["evidence"][0]["document"] == article_id and row["evidence"][0]["quote"] == source_text
+            else:
+                assert row["verdict"] == "sem atribuição" and not row["evidence"]
+                assert row["complementary"][0]["document"] == article_id
 
 
 def test_point_percentages_compare_decimal_formats_without_treating_qualified_numbers_as_exact():
@@ -369,10 +377,11 @@ def test_comparable_named_trials_correct_a_mislabeled_numeric_conflict(monkeypat
 
 
 @pytest.mark.parametrize(("proposed", "scope_match", "expected", "calls"), [
-    ("contraditória", "incompatível", "indeterminada", 1),
-    ("contraditória", "direto", "contraditória", 2),
+    ("contraditória", "incompatível", "sem atribuição", 1),
+    ("contraditória", "direto", "sem atribuição", 1),
     ("sustentada", "parcial", "parcial", 1),
-    ("não sustentada", "direto", "indeterminada", 1),
+    ("sustentada", "incerto", "sem atribuição", 1),
+    ("não sustentada", "direto", "sem atribuição", 1),
 ])
 def test_deep_verdict_checks_scope_and_citation_before_making_a_strong_claim(
     monkeypatch, proposed, scope_match, expected, calls,
@@ -386,17 +395,21 @@ def test_deep_verdict_checks_scope_and_citation_before_making_a_strong_claim(
         evaluations.append(options)
         assert options["target_excerpt"] == CLAIM
         return {"verdict": proposed, "scope_match": scope_match, "evidence": [evidence], "rationale": "Base do ensaio.",
+                "scope_checks": {"measure": "direto", "population": "direto", "conditions": "incerto"},
                 "needs_review": False, "missing_information": []}
 
-    monkeypatch.setattr(deep_analysis, "retrieve", lambda *args, **kwargs: [row])
-    monkeypatch.setattr(deep_analysis, "compare_batch", compare)
-    run = {"project": "research", "corpus": [{"id": "article"}], "bibliography": ""}
+    monkeypatch.setattr(judgment, "retrieve", lambda *args, **kwargs: [row])
+    monkeypatch.setattr(judgment, "compare_batch", compare)
+    monkeypatch.setattr(judgment, "score_candidates", lambda *_: ("article", {}))
+    run = {"project": "research", "corpus": [{"id": "article", "metadata": {}}], "bibliography": ""}
     result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": ""})
-    assert result["verdict"] == expected and result["evidence"] == [evidence]
+    assert result["verdict"] == expected
     assert len(evaluations) == calls
-    assert result["scope_match"] == scope_match
-    if expected == "indeterminada":
-        assert result["confidence"]["score"] is None and result["needs_review"]
+    if expected == "sem atribuição":
+        assert result["confidence"]["score"] is None and result["needs_review"] and not result["evidence"]
+    else:
+        assert result["citation_origin"] == "inferida_rag" and result["needs_review"]
+        assert result["scope_match"] == scope_match and result["evidence"] == [evidence]
 
 
 def test_conflicting_readings_keep_both_evidence_quotes_without_a_conclusive_verdict(monkeypatch):
@@ -415,8 +428,8 @@ def test_conflicting_readings_keep_both_evidence_quotes_without_a_conclusive_ver
                 "needs_review": False, "missing_information": []}
 
     monkeypatch.setattr(deep_analysis, "compare_batch", compare)
-    run = {"project": "research", "corpus": [{"id": row["id"]} for row in rows], "bibliography": ""}
-    result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": ""})
+    run = {"project": "research", "corpus": [{"id": row["id"], "metadata": {"authors": ("Silva" if row["id"] == "0" else "Costa"), "year": 2020}} for row in rows], "bibliography": ""}
+    result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": "(Silva, 2020; Costa, 2020)"})
     assert result["verdict"] == "indeterminada" and result["evidence"] == evidence
     assert "contraditória e sustentada" in result["rationale"] and result["confidence"]["score"] is None
 
@@ -589,3 +602,42 @@ def test_sections_cover_disjoint_ranges_in_a_200_page_thesis(tmp_path, monkeypat
         assert {row["page"] for row in report["style"]["results"]} == {1, 2, 199, 200}
         assert report["scope"]["material_kind"] == "thesis" and report["scope"]["section"]["title"] == "Introdução"
         assert client.get(f"/projects/{project}/audits").json()[0]["scope"]["section"]["title"] == "Introdução"
+
+
+def test_grouped_citation_compares_all_cited_articles(monkeypatch):
+    searched = []
+    row = {"id": "p1", "document": "a", "name": "Artigo", "format": "pdf", "page": 1, "start": 0,
+           "end": len(EVIDENCE), "text": EVIDENCE, "review": False}
+
+    def retrieve(project, query, ids, *args, **kwargs):
+        searched.append(sorted(ids))
+        return [row]
+
+    monkeypatch.setattr(deep_analysis, "retrieve", retrieve)
+    monkeypatch.setattr(deep_analysis, "compare_batch", lambda *args, **kwargs: {
+        "verdict": "sustentada", "scope_match": "direto", "evidence": [{"document": "a", "quote": EVIDENCE}],
+        "rationale": "Base.", "needs_review": False, "missing_information": []})
+    corpus = [{"id": "a", "metadata": {"title": "Estudo do sono", "authors": "Silva, J.", "year": "2020"}},
+              {"id": "b", "metadata": {"title": "Outro", "authors": "Costa, A.", "year": "2019"}},
+              {"id": "c", "metadata": {"title": "Terceiro", "authors": "Souza, M.", "year": "2018"}}]
+    run = {"project": "p", "corpus": corpus, "bibliography": "SILVA, J. Estudo do sono. 2020.\nCOSTA, A. Outro. 2019."}
+    result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": "(SILVA, 2020; COSTA, 2019)"})
+    assert result["citation_status"] == "localizada" and result["verdict"] == "sustentada"
+    assert searched[0] == ["a", "b"]
+
+
+def test_uncited_deep_claim_requires_a_margin_between_articles(monkeypatch):
+    searched = []
+    rows = [{"id": f"p{d}", "document": d, "name": d, "format": "pdf", "page": 1, "start": 0,
+             "end": len(EVIDENCE), "text": EVIDENCE, "review": False, "rerank_score": .91} for d in "dcbae"]
+
+    def retrieve(project, query, ids, *args, **kwargs):
+        searched.append(sorted(ids))
+        return [row for row in rows if row["document"] in ids]
+
+    monkeypatch.setattr(judgment, "retrieve", retrieve)
+    monkeypatch.setattr(judgment, "compare_batch", lambda *args, **kwargs: pytest.fail("Fontes empatadas não podem ser atribuídas."))
+    run = {"project": "p", "corpus": [{"id": d} for d in "abcde"], "bibliography": ""}
+    result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": ""})
+    assert searched == [["a", "b", "c", "d", "e"]]
+    assert result["verdict"] == "sem atribuição" and result["attribution_score"]["margin"] == 0

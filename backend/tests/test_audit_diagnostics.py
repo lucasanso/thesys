@@ -42,6 +42,24 @@ def extraction_case(key, text, *, review=False):
             {'page': 3, 'start': 22, 'end': 22 + len(text), 'text': text, 'review': review})
 
 
+def test_literal_claims_use_only_the_anchor_selection_call(project, monkeypatch):
+    client, key, path = project
+    client.patch(path, json={'consent': True}).raise_for_status()
+    previous_identity = llm.inference_identity()
+    monkeypatch.setenv('LLM_REWRITE_CLAIMS', '0')
+    assert llm.inference_identity() != previous_identity
+    sentence = 'A acurácia medida na amostra aumentou 15%.'
+    run, part = extraction_case(key, sentence)
+
+    def complete(project_id, run_id, step, instruction, payload, schema, *, page):
+        assert step == 'claims'
+        return {'claims': [{'first_span': '1', 'last_span': '1', 'citation': ''}]}
+
+    result, = extraction.draft_claims(run, part, complete=complete)
+    assert result['claim'] == result['quote'] == sentence
+    assert result['location']['start'] == 22
+
+
 @given(st.lists(st.text(alphabet='abcdefghijklmnopqrstuvwxyzáéç .!?\n\t', min_size=0, max_size=36), max_size=95))
 def test_spans_cover_every_nonwhite_character_without_overlap(fragments):
     text = ' '.join(fragments)
@@ -363,7 +381,7 @@ def test_third_reading_breaks_tie_only_when_corresponding_scope_and_document_agr
 
     monkeypatch.setattr(deep_analysis, 'retrieve', lambda *args, **kwargs: [row])
     monkeypatch.setattr(deep_analysis, 'compare_batch', compare)
-    result = deep_analysis.analyze_claim({'project': 'p', 'corpus': [{'id': 'a'}], 'bibliography': ''},
-                                          {'claim': original, 'quote': original, 'citation': ''})
+    result = deep_analysis.analyze_claim({'project': 'p', 'corpus': [{'id': 'a', 'metadata': {'authors': 'Silva', 'year': 2020}}], 'bibliography': ''},
+                                          {'claim': original, 'quote': original, 'citation': '(Silva, 2020)'})
     assert attempts == [(False, False), (True, False), (False, True)]
     assert result['verdict'] == 'sustentada' and len(result['readings']) == 3 and result['evidence'] == [support]

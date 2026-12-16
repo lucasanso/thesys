@@ -5,7 +5,8 @@ import {
   FolderOpen, GitCompareArrows, GripVertical, LibraryBig, LogOut, MessageSquare, Monitor, Moon, Paperclip, Plus, ScanText, Send, Settings2, Sun, Upload, X,
 } from 'lucide-react'
 import {
-  ask, chatSessionHeader, classes, json, maxLibraryPdfs, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
+  ask, chatSessionHeader, citationOrigins, classes, json, maxLibraryPdfs, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
+  type CitationOrigin,
   type ChatAction, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
   type ProviderStatus, type Run, type Source, type UploadResult, type Verdict,
 } from './client'
@@ -18,6 +19,7 @@ import { Tutorial } from './Tutorial'
 import { AnalysisLegend, VerdictBadge, plagiarismRisk, quotedOverlap } from './AnalysisLegend'
 import { DeepAnalysis } from './DeepAnalysis'
 import { PilotPanel } from './PilotPanel'
+import { LibraryCoverage } from './CitationCoverage'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
@@ -443,7 +445,6 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const [kind, setKind] = useState('article')
   const [message, setMessage] = useState('')
   const [entryMode, setEntryMode] = useState<'pdf' | 'text'>('pdf')
-  const [shownKind, setShownKind] = useState<'all' | 'article' | 'thesis'>('all')
   const [shownLanguage, setShownLanguage] = useState('')
   const [shownStatus, setShownStatus] = useState('')
   const [savingText, setSavingText] = useState(false)
@@ -451,6 +452,9 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const [editing, setEditing] = useState<string>()
   const [changingDocuments, setChangingDocuments] = useState<string[]>([])
   const searchInput = useRef<HTMLInputElement>(null)
+  // The document list is the knowledge base: only reference articles. Material sent for analysis and thesis
+  // versions stay out of it (thesis versions are reached through "Comparar versões").
+  const library = documents.filter((doc) => doc.kind === 'article')
   const pdfCounts = new Map<string, number>()
   for (const doc of documents) {
     if (doc.format === 'pdf') pdfCounts.set(doc.status, (pdfCounts.get(doc.status) ?? 0) + 1)
@@ -460,8 +464,8 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const busy = savingText || Boolean(uploadProgress)
   const tooManyFiles = fileCount > maxLibraryPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
-  const filtersActive = Boolean(query.length || shownKind !== 'all' || shownLanguage || shownStatus)
-  const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
+  const filtersActive = Boolean(query.length || shownLanguage || shownStatus)
+  const options = library.filter((doc) =>
     (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) && (!shownStatus || doc.status === shownStatus) &&
     [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, String(doc.metadata.year ?? '')].some((field) => {
       const normalized = searchForm(field ?? '')
@@ -490,7 +494,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   }
 
   function clearFilters() {
-    setFilter(''); setShownKind('all'); setShownLanguage(''); setShownStatus('')
+    setFilter(''); setShownLanguage(''); setShownStatus('')
     searchInput.current?.focus()
   }
 
@@ -552,15 +556,11 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
       {entryMode === 'pdf' && upload?.message && <p className="notice upload-message" role="status">{upload.message}</p>}
       {entryMode === 'text' && message && <p className="notice upload-message" role="status">{message}</p>}
     </Panel>
-    <Panel title="Documentos">
+    <Panel title="Base de conhecimento · artigos de referência">
       <div className="section-flow">
       <div className="library-filters" role="group" aria-label="Filtros da biblioteca">
-      <input ref={searchInput} type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
+      <input ref={searchInput} type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo"
         value={filter} onChange={(e) => setFilter(e.target.value)}/>
-      <select aria-label="Filtrar por tipo" value={shownKind}
-        onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
-        <option value="all">Todos</option><option value="article">Artigos</option><option value="thesis">Teses</option>
-      </select>
       <select aria-label="Filtrar por idioma" value={shownLanguage} onChange={(e) => setShownLanguage(e.target.value)}>
         <option value="">Todos os idiomas</option><option value="pt">Português</option>
         <option value="en">Inglês</option><option value="und">Não identificado</option>
@@ -573,7 +573,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
       </select>
       </div>
       {filtersActive && <div className="filter-summary">
-        <small role="status">{options.length} de {documents.length} documentos</small>
+        <small role="status">{options.length} de {library.length} artigos</small>
         <button type="button" className="text-button" onClick={clearFilters}>Limpar filtros</button>
       </div>}
       {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{filtersActive ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
@@ -584,6 +584,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
               {doc.metadata.language === 'pt' ? ' · Português' : doc.metadata.language === 'en' ? ' · Inglês' : ''}
               {doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
             {Boolean(doc.metadata.review_pages?.length) && <p>Revisar extração nas páginas {doc.metadata.review_pages?.join(', ')}.</p>}
+            {Boolean(doc.metadata.ocr_pages?.length) && <p>Texto reconhecido por {doc.metadata.ocr_engine === 'rocm' ? 'OCR AMD' : 'OCR'} nas páginas {doc.metadata.ocr_pages?.join(', ')}.</p>}
             {doc.error && <p role="status">{doc.error}</p>}</div>
             {status(doc.status)}
           </div>
@@ -650,6 +651,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
   open: (source: Source) => void; showThesis: (finding: ThesisLocation) => void; fail: Fail
 }) {
   const [filter, setFilter] = useState<Verdict | ''>('')
+  const [originFilter, setOriginFilter] = useState<CitationOrigin | ''>('')
   const [pendingOnly, setPendingOnly] = useState(false)
   const [kindFilter, setKindFilter] = useState('')
   const [languageFilter, setLanguageFilter] = useState('')
@@ -674,6 +676,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     return counts
   }, {}))
   const visibleFindings = report?.results.filter((row) => (!filter || row.verdict === filter) &&
+    (!originFilter || row.citation_origin === originFilter) &&
     (!chapter || row.chapter === chapter) && (!problem || problemsFor(row).includes(problem)) &&
     (!hideTechnical || !hasTechnical(row) || row.verdict !== 'indeterminada') &&
     (!pendingOnly || (row.needs_review && !row.review))) ?? []
@@ -687,18 +690,26 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     setRetryingLocations(true)
     try {
       const run = await json<{id: string}>('/audits/' + runId + '/retry-locations' + (part === undefined ? '' : '?part=' + part), token, 'POST')
-      setFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); choose(run.id)
+      setFilter(''); setOriginFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); choose(run.id)
       await refreshHistory()
     } catch (reason) { fail(reason) }
     finally { setRetryingLocations(false) }
   }
 
-  async function download(format: 'csv' | 'json' | 'pdf' | 'docx') {
+  async function download(format: 'csv' | 'json' | 'pdf' | 'docx' | 'pdf-annotated') {
     const query = chapter ? '?chapter=' + encodeURIComponent(chapter) : ''
     const response = await request('/audits/' + runId + '/export/' + format + query, token)
     const url = URL.createObjectURL(await response.blob())
     const link = document.createElement('a')
-    link.href = url; link.download = 'thesys-' + runId + '.' + format; link.click()
+    link.href = url; link.download = 'thesys-' + runId + (format === 'pdf-annotated' ? '-anotado.pdf' : '.' + format); link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  async function downloadDiagnostic() {
+    const response = await request('/audits/' + runId + '/diagnostic', token)
+    const url = URL.createObjectURL(await response.blob())
+    const link = document.createElement('a')
+    link.href = url; link.download = 'thesys-diagnostico-' + runId + '.md'; link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
@@ -711,7 +722,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
   }
   if (runId && !report) return <div className="notice" role="status">Carregando auditoria…</div>
   if (report && runId) return <>
-    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
+    <button className="text-button back" onClick={() => { setFilter(''); setOriginFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
     <div className="page-heading"><div><h1>{deep ? 'Relatório de análise profunda' : comparison ? 'Relatório de análise' : 'Relatório de auditoria'}</h1>
       <p>{documents.find((doc) => doc.id === report.document)?.name}{report.scope.section && ` · ${report.scope.section.title}`} · {report.corpus_size}{' '}
         {comparison ? (report.corpus_size === 1 ? 'fonte selecionada' : 'fontes selecionadas')
@@ -724,14 +735,16 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           <ul>{report.sources?.map((item) => <li key={item.id}>{item.name} · {item.pages} pág.</li>)}</ul></>}
         {deep && <>
           <p>{report.next_part}/{report.total} trechos processados · {report.results.length} avaliações de trechos ou afirmações</p>
-          {report.metrics.total > 0 && <p>{report.metrics.verified} de {report.metrics.total} avaliações com evidência para classificar</p>}
+          {report.metrics.total > 0 && <p>{report.metrics.verified + (report.metrics.uncited_evaluated ?? 0)} de {report.metrics.total} avaliações com evidência para classificar</p>}
         </>}
         {report.comparison && <><p><strong>Classificação geral</strong> <VerdictBadge verdict={report.comparison.verdict}/></p>
           <ConfidenceNote confidence={report.comparison.confidence}/></>}
       </div>
     </Panel> : <div className="cards">
-      <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.verified} afirmações no denominador</small></div>
-      <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified} de {report.metrics.total} afirmações</small></div>
+      <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.iff_denominator ?? report.metrics.verified} afirmações no denominador</small></div>
+      {report.metrics.hallucination_risk && <div className="metric"><span>Possível alucinação</span><strong>{report.metrics.hallucination_risk.alta + report.metrics.hallucination_risk.moderada}</strong><small>{report.metrics.hallucination_risk.alta} de risco alto · {report.metrics.hallucination_risk.moderada} moderado. Alerta de conteúdo sem lastro nas fontes, não indica a autoria</small></div>}
+      {report.metrics.integrity !== undefined && <div className="metric"><span>Integridade das citações</span><strong>{percent(report.metrics.integrity)}</strong><small>Inclui fontes fora do escopo e afirmações sem referência ({report.metrics.assessed ?? 0}){report.metrics.uncited_evaluated ? `; ${report.metrics.uncited_evaluated} sem citação avaliadas na biblioteca` : ''}</small></div>}
+      <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified + (report.metrics.uncited_evaluated ?? 0)} de {report.metrics.total} afirmações</small></div>
       <div className="metric"><span>Páginas processadas</span><strong>{report.pages_processed}/{report.pages_in_scope}</strong><small>{report.pending_review} pendências de revisão</small></div>
     </div>}
     <Panel title="Progresso e escopo" description={report.scope.chapter || (deep ? 'Texto extraível do material' : 'Intervalo selecionado da tese')}>
@@ -760,10 +773,24 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           <button className="secondary" onClick={() => void download('csv').catch(fail)}><ArrowDownToLine size={16}/> CSV</button>
           <button className="secondary" onClick={() => void download('json').catch(fail)}><ArrowDownToLine size={16}/> JSON</button>
           <button className="secondary" onClick={() => void download('pdf').catch(fail)}><ArrowDownToLine size={16}/> PDF</button>
+          {!comparison && documents.some((item) => item.id === report.document && item.format === 'pdf') &&
+            report.results.some((row) => row.citation_origin) &&
+            <button className="secondary" onClick={() => void download('pdf-annotated').catch(fail)}><ArrowDownToLine size={16}/> PDF anotado</button>}
           <button className="secondary" onClick={() => void download('docx').catch(fail)}><ArrowDownToLine size={16}/> DOCX</button>
+          <button className="secondary" title="Resultados, falhas, chamadas ao modelo, tempos e erros do log, para enviar ao suporte"
+            onClick={() => void downloadDiagnostic().catch(fail)}><ArrowDownToLine size={16}/> Relatório de diagnóstico</button>
         </div>
       </div>
     </Panel>
+    {report.metrics.attribution_rate != null && <Panel title="Atribuição de fontes">
+      <p>{percent(report.metrics.attribution_rate)} das afirmações classificadas por origem receberam uma atribuição.</p>
+      <ul>{(Object.entries(citationOrigins) as [CitationOrigin, string][]).map(([origin, label]) =>
+        <li key={origin}>{label} · {report.metrics.citation_origins?.[origin] ?? 0} afirmações
+          {report.metrics.iff_by_origin?.[origin] != null && ` · Índice ${percent(report.metrics.iff_by_origin[origin])}`}</li>)}</ul>
+    </Panel>}
+    {report.bibliography_coverage && <Panel title="Cobertura da bibliografia">
+      <LibraryCoverage coverage={report.bibliography_coverage.library_coverage} pending={report.bibliography_coverage.library_pending}/>
+    </Panel>}
     {deep && !!report.articles?.length && <Panel title="Artigos que fundamentam a análise">
       <ul className="stack">{report.articles.map((article) => <li key={article.document}>
         <SourceLink source={{...article, name: article.title || article.name}} open={open}/>
@@ -783,7 +810,14 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       <div className="finding-controls">
       <div className="distribution">{classes.map((value) => <button data-analysis={value} aria-pressed={filter === value} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
         {value} <strong>{report.metrics.counts[value] ?? 0}</strong></button>)}</div>
-      {(chapters.length > 1 || problemCounts.length > 0) && <div className="button-row">
+      {Boolean(report.metrics.indeterminate_reasons?.length) && <ul className="indeterminate-reasons" aria-label="Motivos das indeterminações">
+        {report.metrics.indeterminate_reasons!.map((item) => <li key={item.code}>{item.label}: <strong>{item.count}</strong></li>)}</ul>}
+      {(chapters.length > 1 || problemCounts.length > 0 || report.results.some((row) => row.citation_origin)) && <div className="button-row">
+        {report.results.some((row) => row.citation_origin) &&
+          <select aria-label="Filtrar por origem da fonte" value={originFilter} onChange={(event) => setOriginFilter(event.target.value as CitationOrigin | '')}>
+            <option value="">Todas as origens</option>{Object.entries(citationOrigins).map(([origin, label]) =>
+              <option key={origin} value={origin}>{label}</option>)}
+          </select>}
         {chapters.length > 1 && <select aria-label="Filtrar por capítulo" value={chapter} onChange={(event) => setChapter(event.target.value)}>
           <option value="">Todos os capítulos</option>{chapters.map(([name, count]) => <option key={name} value={name}>{name} ({count})</option>)}
         </select>}
@@ -798,14 +832,24 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       </div>
       {!visibleFindings.length && <div className="empty"><h3>{comparison ? 'Nenhum trecho neste filtro' : 'Nenhuma afirmação neste filtro'}</h3></div>}
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
-        <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
+        <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small>{row.hallucination_risk && <span className={`risk-badge risk-${row.hallucination_risk}`}>Possível alucinação · risco {row.hallucination_risk}</span>}</div>
+        {Boolean(row.hallucination_signals?.length) && <ul className="risk-signals" aria-label="Sinais de possível alucinação">{row.hallucination_signals!.map((item) => <li key={item.code}>{item.label}</li>)}</ul>}
         <h3>{row.extraction_status === 'trecho_original' ? 'Análise direta do trecho original' : row.claim}</h3>
         <p><strong>Justificativa</strong> {row.rationale}</p>
         {row.extraction_detail && <p><strong>Extração</strong> {row.extraction_detail}</p>}
         {hasTechnical(row) && hasUnlocated && !row.review && <button className="secondary" disabled={retryingLocations}
           onClick={() => void retryLocations(row.part)}>Reprocessar trecho</button>}
         {deep && row.scope_match && row.evidence.length > 0 && <p><strong>Escopo da evidência</strong> {scopeLabels[row.scope_match]}</p>}
-        {row.citation_status && <p><strong>Referência no material</strong> {row.citation_status === 'sem citação' ? 'Sem citação identificada no trecho' :
+        {row.citation_origin && <div>
+          <p><strong>Origem da fonte</strong> {citationOrigins[row.citation_origin]}
+            {(row.citation || row.citation_mention) && ` · ${row.citation || row.citation_mention}`}
+            {row.citation && row.citation_status && ` · ${row.citation_status} na biblioteca`}</p>
+          {row.citation_reason && <p>{row.citation_reason}
+            {row.citation_location && <> <button type="button" className="text-button" onClick={() =>
+              showThesis({location: {...row.citation_location!, document: row.location.document}, quote: row.citation})}>
+              Ver marcador na p. {row.citation_location.page}</button></>}</p>}
+        </div>}
+        {!row.citation_origin && row.citation_status && <p><strong>Referência no material</strong> {row.citation_status === 'sem citação' ? 'Sem citação identificada no trecho' :
           `${row.citation} · ${row.citation_status} na biblioteca`}</p>}
         {row.readings && <details><summary>Leituras divergentes</summary>
           {row.readings.map((item, index) => <p key={index}><strong>{item.verdict}</strong> {item.rationale}</p>)}</details>}

@@ -1,8 +1,10 @@
 """Verify extracted claims against the project's article library."""
-from .audit import fit, indeterminate, normalize, resolve
+from .audit import fit, indeterminate, normalize
+from .citations import resolve_sources
 from .comparison import CAUSAL_CLAIM, compare_batch, find_documented_limit
 from .confidence import estimate_confidence
-from .evidence import OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
+from .evidence import NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
+from .judgment import verify_uncited
 from .llm import Paused
 from .retrieval import query_embedding_scope, retrieve
 
@@ -10,26 +12,36 @@ VERSION = "deep-analysis-1"
 CRITICAL_VERDICTS = {"contraditória", "não sustentada"}
 
 
+def comparable_measure(judgment):
+    checks = judgment.get("scope_checks", {})
+    return checks.get("measure") == "direto" and any(checks.get(key) in {"direto", "parcial"}
+                                                    for key in ("population", "conditions"))
+
+
 def weigh_evidence(judgment, cited):
     match = judgment["scope_match"]
     verdict = judgment["verdict"]
     if verdict == "indeterminada" and not judgment["evidence"]:
         return judgment
-    if match == "direto" and (verdict != "não sustentada" or cited):
+    if not cited and verdict in CRITICAL_VERDICTS:
+        return {**judgment, "verdict": NO_REFERENCE, "needs_review": True,
+                "rationale": "Considere citar uma fonte que sustente a afirmação."}
+    if match == "direto":
         return judgment
     if match == "parcial" and verdict in {"sustentada", "parcial"}:
         if verdict == "parcial":
             return judgment
         return {**judgment, "verdict": "parcial", "needs_review": True,
                 "rationale": "A evidência recuperada cobre apenas parte da afirmação. Confira as demais condições no material original."}
+    if match == "incerto" and verdict in {"sustentada", "parcial"} and not cited and comparable_measure(judgment):
+        return {**judgment, "verdict": "parcial", "needs_review": True,
+                "rationale": judgment["rationale"] + " A medida é comparável. Ainda há incerteza em outra dimensão do escopo."}
     if match == "incompatível":
         reason = "A passagem recuperada trata de população, condições ou medidas diferentes das descritas na afirmação."
         if cited and judgment["evidence"]:
             return {**judgment, "verdict": OUTSIDE_SCOPE, "rationale": reason, "needs_review": True}
     elif verdict == "indeterminada":
         return judgment
-    elif verdict == "não sustentada" and not cited:
-        reason = "A busca não encontrou sustentação no material recuperado. A referência original ainda precisa ser conferida."
     else:
         reason = "As passagens recuperadas não permitem confirmar se as condições da fonte e da afirmação são comparáveis."
     return {**judgment, "verdict": "indeterminada", "rationale": reason}
@@ -50,40 +62,46 @@ def prioritize_sources(rows):
 def analyze_claim(run, claim):
     corpus = run["corpus"]
     if claim.get("extraction_status") == "sem_afirmacao":
-        return indeterminate(claim, "O trecho foi lido, mas não contém uma afirmação factual identificada para verificar.")
+        return indeterminate(claim, "O trecho foi lido, mas não contém uma afirmação factual identificada para verificar.", "sem_afirmacao")
     if claim.get("extraction_status") == "sem_citacao":
         finding = indeterminate({**claim, "citation_status": "sem citação"}, "O modo de auditoria de citações pulou este trecho sem referência.")
         return {**finding, "needs_review": False, "recommendation": "", "assessment": "fora do filtro"}
     citation = claim["citation"]
-    cited = resolve(citation, run["bibliography"] or citation, corpus, choices=run.get("scope", {}).get("citation_choices")) if citation else []
-    citation_status = ("localizada" if len(cited) == 1 else "ambígua" if cited else "não localizada") if citation else "sem citação"
-    claim = {**claim, "citation_status": citation_status}
+    if not citation and corpus:
+        return verify_uncited(run, claim)
+    cited, unresolved = resolve_sources(citation, run.get("bibliography_entries", run["bibliography"]), corpus,
+                                        choices=run.get("scope", {}).get("citation_choices")) if citation else ([], [])
+    ambiguous = any(state == "ambígua" for _, state, _ in unresolved)
+    citation_status = ("localizada" if cited else "ambígua" if ambiguous else "não localizada") if citation else "sem citação"
+    claim = {**claim, "citation_status": citation_status, "citation_documents": cited}
     all_ids = [doc["id"] for doc in corpus]
     query = claim["claim"]
     search_query = query if query == claim["quote"] else f"{query}\n{claim['quote']}"
-    if citation and len(cited) != 1:
-        related = retrieve(run["project"], search_query, all_ids, 20, 6, allow_lexical_fallback=True, passage_size=1400) if all_ids else []
-        reason = "Há mais de um artigo possível para esta citação." if cited else "O artigo citado não está identificado na biblioteca."
-        action = "Escolha o artigo na conferência de referências." if cited else "Importe o artigo citado na Biblioteca."
+    if citation and not cited:
+        related = retrieve(run["project"], search_query, all_ids, 60, 6, allow_lexical_fallback=True,
+                           passage_size=1400, unrestricted=True) if all_ids else []
+        reason = "Há mais de um artigo possível para esta citação." if ambiguous else "O artigo citado não está identificado na biblioteca."
+        action = "Escolha o artigo na conferência de referências." if ambiguous else "Importe o artigo citado na Biblioteca."
         finding = indeterminate(claim, reason)
-        return {**finding, "verdict": "indeterminada" if cited else SOURCE_UNAVAILABLE, "recommendation": action,
+        return {**finding, "verdict": "indeterminada" if ambiguous else SOURCE_UNAVAILABLE, "recommendation": action,
                 "complementary": [{key: row[key] for key in ("document", "name", "page", "format") if key in row} for row in related]}
-    ids = cited or all_ids
+    ids = cited
     if not ids:
         return indeterminate(claim, "A biblioteca do projeto não tem artigos disponíveis para verificar a afirmação.")
     causal = bool(CAUSAL_CLAIM.search(normalize(claim["quote"])))
 
     def evidence_rows(candidate_limit, limit):
         search = search_query
-        if causal and len(cited) == 1 and ids == cited:
+        if causal and len(cited) == 1:
             search += " causalidade desenho observacional causal inference observational design"
-        rows = retrieve(run["project"], search, ids, candidate_limit, limit, allow_lexical_fallback=True, passage_size=1400)
+        rows = retrieve(run["project"], search, ids, candidate_limit, limit,
+                        allow_lexical_fallback=True, passage_size=1400)
         usable = [row for row in rows if not row["review"]]
         return fit(prioritize_sources(usable) if len(ids) > 1 else usable, budget=6800, query=search)
 
-    rows = evidence_rows(20, 8)
+    rows = evidence_rows(20, 8) if ids else []
     if not rows:
-        return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.")
+        return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.", "sem_trechos_recuperados")
 
     original_excerpt = claim.get("extraction_status") == "trecho_original"
 
@@ -92,11 +110,11 @@ def analyze_claim(run, claim):
         result = compare_batch(context, query, evidence, purpose="deep_analysis", second_reading=second_reading,
                                target_excerpt=None if original_excerpt else claim["quote"],
                                **({"tiebreak": True} if tiebreak else {}))
-        uses_citation = len(cited) == 1 and any(item["document"] == cited[0] for item in result["evidence"])
+        uses_citation = any(item["document"] in cited for item in result["evidence"])
         return weigh_evidence(result, uses_citation)
 
     verified_limit = {}
-    if not original_excerpt and causal and len(cited) == 1 and ids == cited:
+    if not original_excerpt and causal and len(cited) == 1:
         for row in rows:
             limit = find_documented_limit(query, claim["quote"], row)
             if limit.get("explicit_limitation"):
@@ -111,12 +129,14 @@ def analyze_claim(run, claim):
         seen = {(row["id"], row["start"], row["end"]) for row in rows}
         has_new_evidence = any((row["id"], row["start"], row["end"]) not in seen for row in expanded)
         explicit_limit = first["verdict"] == "não sustentada" and first.get("explicit_limitation")
-        if first["verdict"] == "não sustentada" and not (has_new_evidence or explicit_limit):
-            return {**indeterminate(claim, "A busca ampliada não trouxe outros trechos da fonte citada para confirmar a falta de sustentação."),
+        if cited and first["verdict"] == "não sustentada" and not (has_new_evidence or explicit_limit):
+            return {**indeterminate(claim, "A busca ampliada não trouxe outros trechos da fonte citada para confirmar a falta de sustentação.", "divergencia_critica"),
                     "evidence": first["evidence"], "scope_match": first["scope_match"]}
-        if first["verdict"] == "contraditória" or has_new_evidence or explicit_limit:
+        if first["verdict"] in CRITICAL_VERDICTS or has_new_evidence:
             judgment = compare(expanded, second_reading=True)
             repeated = first["verdict"] == judgment["verdict"]
+            if not cited and first["verdict"] in CRITICAL_VERDICTS and judgment["verdict"] == "indeterminada":
+                judgment = {**judgment, "rationale": "Uma segunda leitura das passagens não confirmou a classificação inicial."}
         if first["verdict"] != judgment["verdict"] and first["evidence"] and judgment["evidence"]:
             attempts = [first, judgment]
             try:
@@ -144,11 +164,12 @@ def analyze_claim(run, claim):
 
     verdict = judgment["verdict"]
     used = {evidence["document"] for evidence in judgment["evidence"]}
-    used_citation = len(cited) == 1 and cited[0] in used
-    requires_review = bool(judgment["needs_review"] or judgment["missing_information"] or (citation and not used_citation))
+    used_citation = bool(used.intersection(cited))
+    missing_information = [*judgment["missing_information"], *(f"{marker}: referência {state}" for marker, state, _ in unresolved)]
+    requires_review = bool(judgment["needs_review"] or missing_information or (used and not used_citation))
     complementary = {row["document"]: {key: row[key] for key in ("document", "name", "page", "format")}
                      for row in rows if row["document"] not in used}
-    return {**claim, **judgment, **({"readings": readings} if readings else {}),
+    return {**claim, **judgment, **({"readings": readings} if readings else {}), "missing_information": missing_information,
             "assessment": "análise assistida", "severity": "revisão" if verdict != "sustentada" or requires_review else "baixa",
             "needs_review": requires_review or verdict != "sustentada", "complementary": list(complementary.values()),
             "confidence": estimate_confidence(verdict, judgment["evidence"], cited=used_citation,

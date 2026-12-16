@@ -31,6 +31,9 @@ export function ThesisSections({project, documents, articles, token, preview, op
   const [progress, setProgress] = useState('')
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
+  const [inheritanceLimit, setInheritanceLimit] = useState('3')
+  const [citationOnly, setCitationOnly] = useState(false)
+  const validInheritanceLimit = /^\d{1,2}$/.test(inheritanceLimit) && Number(inheritanceLimit) <= 50
   const [prepared, setPrepared] = useState<{body: string; signature: string; estimate: Estimate; title: string}>()
   const controller = useRef<AbortController>(null)
   const submission = useRef<{signature: string; key: string}>(undefined)
@@ -114,7 +117,8 @@ export function ThesisSections({project, documents, articles, token, preview, op
       }
       const section = payload.sections.find((item) => item.id === run)
       if (!section) throw new Error('Selecione uma seção salva.')
-      const body = JSON.stringify({document: documentId, section_id: run, material_kind: 'thesis'})
+      const body = JSON.stringify({document: documentId, section_id: run, material_kind: 'thesis',
+        citation_inheritance_paragraphs: Number(inheritanceLimit), citation_only: citationOnly})
       const signature = JSON.stringify([body, section])
       const estimate = await json<Estimate>(path + '/preview', token, 'POST', JSON.parse(body))
       if (!pending.signal.aborted) setPrepared({body, signature, estimate, title: section.title})
@@ -189,10 +193,21 @@ export function ThesisSections({project, documents, articles, token, preview, op
         </article>
       })}</div>
       {needsConsent && <p className="notice">Autorize o envio de trechos ao modelo. <button className="text-button" onClick={settings}>Revisar consentimento</button></p>}
+      {articles > 0 && <details><summary>Opções de verificação</summary>
+        <label className="toggle"><input type="checkbox" checked={citationOnly} disabled={Boolean(progress)} onChange={(event) => {
+          setCitationOnly(event.target.checked); setPrepared(undefined)
+        }}/> Verificar somente afirmações com citação explícita ou herdada</label>
+        <label>Parágrafos subsequentes que podem herdar a citação inicial da subseção
+          <input type="number" min={0} max={50} value={inheritanceLimit} disabled={Boolean(progress)} onChange={(event) => {
+            setInheritanceLimit(event.target.value); setPrepared(undefined)
+          }}/>
+        </label>
+        {!validInheritanceLimit && <p>Informe um número inteiro entre 0 e 50.</p>}
+      </details>}
       <div className="button-row">
         <button className="secondary" disabled={Boolean(progress)} onClick={addSection}><Plus size={16}/> Adicionar seção</button>
         <button className="secondary" disabled={Boolean(progress)} onClick={() => void save()}>Salvar seções</button>
-        <button className="primary" disabled={Boolean(progress) || needsConsent || !drafts.some((item) => item.id === selected && item.title.trim() && rangesFor(item.pages, total).length)}
+        <button className="primary" disabled={Boolean(progress) || needsConsent || !validInheritanceLimit || !drafts.some((item) => item.id === selected && item.title.trim() && rangesFor(item.pages, total).length)}
           onClick={() => void save(selected)}><ScanText size={16}/> Preparar análise da seção</button>
       </div>
       {prepared && <div className="stack">

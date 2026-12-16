@@ -78,7 +78,9 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
       setProgress('Extraindo o texto…')
       await waitForDocument(project.id, token, uploaded.id, controller.signal)
       const body = JSON.stringify({document: uploaded.id, material_kind: fields.get('material_kind'),
-        language: fields.get('language') || null, profile_confirmed: fields.has('profile'), citation_only: fields.has('citation_only')})
+        language: fields.get('language') || null, profile_confirmed: fields.has('profile'),
+        citation_only: fields.has('citation_only'),
+        citation_inheritance_paragraphs: Number(fields.get('citation_inheritance_paragraphs') ?? 3)})
       if (articles > 0) {
         setProgress('Conferindo referências…')
         const [coverage, estimate] = await Promise.all([
@@ -157,7 +159,12 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
         <details><summary>Opções da estimativa de estilo</summary>
           <label className="toggle"><input type="checkbox" name="profile" disabled={Boolean(progress)}/> Confirmo que o material corresponde ao corpus de calibração acadêmico em português.</label>
         </details>
-        {articles > 0 && <label className="toggle"><input type="checkbox" name="citation_only"/> Verificar somente trechos que citam fontes</label>}
+        {articles > 0 && <details><summary>Opções de verificação</summary>
+          <label className="toggle"><input type="checkbox" name="citation_only" disabled={Boolean(progress)}/> Verificar somente afirmações com citação explícita ou herdada</label>
+          <label>Parágrafos subsequentes que podem herdar a citação inicial da subseção
+            <input type="number" name="citation_inheritance_paragraphs" min={0} max={50} defaultValue={3} required disabled={Boolean(progress)}/>
+          </label>
+        </details>}
         {articles === 0 && <p className="notice">A biblioteca ainda não tem artigos disponíveis. A verificação factual ficará indeterminada.</p>}
         {needsConsent && <p className="notice">Autorize o envio dos trechos ao modelo para verificá-los.
           <button className="text-button" type="button" onClick={settings}>Revisar consentimento <ArrowRight size={15}/></button>
