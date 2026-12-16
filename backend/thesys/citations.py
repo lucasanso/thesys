@@ -386,15 +386,17 @@ def split_citation(citation):
     return expanded or [text]
 
 
-def author_tokens(text):
-    return [word for word in author_words(text).split()
+def author_tokens(text, *, institutional_aliases=True):
+    words = author_words(text) if institutional_aliases else normalized_words(text)
+    return [word for word in words.split()
             if not word.isdecimal() and word not in LINKING_NAMES | NAME_PARTICLES | {"e"}]
 
 
 def matches_author(citation, authors):
     author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
     groups = [author_tokens(group) for group in re.split(r"(?i)\s*(?:&|\band\b|\be\b)\s*", author)]
-    metadata = [author_tokens(group) for group in re.split(r";|\band\b|&", authors)]
+    metadata = [author_tokens(group, institutional_aliases=aliases)
+                for group in re.split(r";|\band\b|&", authors) for aliases in (True, False)]
     for group in groups:
         names = [word for word in group if len(word) > 1]
         initials = [word for word in group if len(word) == 1]
