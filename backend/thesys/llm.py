@@ -5,7 +5,8 @@ import os
 import random
 import re
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 from threading import BoundedSemaphore, Lock
 from urllib.parse import urlparse
@@ -205,7 +206,20 @@ def not_found_reason(name, code, hostname):
     return reason
 
 
+CHAT_CACHE_SESSION = ContextVar("chat_cache_session", default=None)
+
+
+@contextmanager
+def chat_cache_scope(session):
+    token = CHAT_CACHE_SESSION.set(session)
+    try:
+        yield
+    finally:
+        CHAT_CACHE_SESSION.reset(token)
+
+
 def cached_response(project, purpose, revision, payload, *, session=None):
+    session = session or CHAT_CACHE_SESSION.get()
     stages = {"claims-by-span": "claims", "claim-anchors": "claims", "query-en": "query_translation",
               "judgment": "judgment", "comparison": "judgment"}
     identity = [project, purpose, revision,
@@ -219,6 +233,7 @@ def cached_response(project, purpose, revision, payload, *, session=None):
 
 
 def save_response(project, key, data, *, session=None):
+    session = session or CHAT_CACHE_SESSION.get()
     with db() as conn:
         conn.execute("""INSERT OR IGNORE INTO cache(key,project,payload,chat_session)
                         SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM projects WHERE id=? AND consent=1)

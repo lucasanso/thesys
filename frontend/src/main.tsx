@@ -9,14 +9,14 @@ import {
 import {
   ask, chatSessionHeader, citationOrigins, classes, json, maxLibraryPdfs, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
   type CitationOrigin,
-  type ChatAction, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
+  type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
   type ProviderStatus, type Run, type Source, type UploadResult, type Verdict,
 } from './client'
 import './style.css'
 import { StyleResults } from './StyleAnalysis'
 import { RevisionComparison } from './RevisionComparison'
 import { DoiCheck } from './DoiCheck'
-import { ChatSourceList, ChatSources, chatTextLimit } from './ChatSources'
+import { ChatSourceList, ChatSources, chatTextLimit, chatMaterialLimit } from './ChatSources'
 import { Tutorial } from './Tutorial'
 import { AnalysisLegend, VerdictBadge, plagiarismRisk, quotedOverlap } from './AnalysisLegend'
 import { DeepAnalysis } from './DeepAnalysis'
@@ -1027,17 +1027,27 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
 function ChatTurns({items, open}: {items: Conversation[]; open: (source: Source) => void}) {
   return items.map((item, i) => <div className="turn" key={i}>
     <div className="question">{item.question}</div>
-    <AssistantMessage><div className="answer" data-analysis={item.response.analysis?.verdict}>
-      {item.response.analysis && <VerdictBadge verdict={item.response.analysis.verdict}/>}
-      <p>{item.response.analysis && <><strong>Justificativa</strong>{' '}</>}{item.response.text}</p>
-      {item.response.analysis && <ConfidenceNote confidence={item.response.analysis.confidence}/>}
-      {item.response.analysis?.literal_overlap && <LiteralRisk overlap={item.response.analysis.literal_overlap} open={open}/>}
-      {item.response.evidence.map((evidence, j) => <div className="citation" key={j}>
-        <blockquote>{evidence.quote}</blockquote><SourceLink source={evidence} open={open}/>
-      </div>)}
-      {!!item.response.documents?.length && <details className="chat-documents"><summary>Documentos encontrados</summary>
-        <ul>{item.response.documents.map((doc) => <li key={doc.document}><SourceLink source={doc} open={open}/></li>)}</ul>
-      </details>}
+    <AssistantMessage><div className="answer">
+      <p>{item.response.text}</p>
+      {!!item.response.material?.length && <div className="chat-references">
+        <h3>Material analisado</h3>
+        <ul>{item.response.material.map((source) => <li key={source.id}>
+          <button type="button" className="text-button" onClick={() => open(source)}>
+            [{source.id}] {source.name} · {source.format === 'pdf' ? `p. ${source.page}` : `parágrafo ${source.paragraph}, frase ${source.sentence}`}
+            <ArrowUpRight size={14}/>
+          </button>
+        </li>)}</ul>
+      </div>}
+      {!!item.response.evidence?.length && <div className="chat-references">
+        <h3>{item.response.evidence.some((item) => item.id) ? 'Fontes usadas' : 'Trechos da resposta arquivada'}</h3>
+        <ul>{item.response.evidence.map((source, index) => <li key={source.id ?? index}>
+          <button type="button" className="text-button" onClick={() => open(source)}>
+            {source.id && `[${source.id}] `}{[source.authors, source.year, source.title ?? source.name, `p. ${source.page}`].filter(Boolean).join(' · ')}
+            <ArrowUpRight size={14}/>
+          </button>
+          {source.quote && <blockquote>{source.quote}</blockquote>}
+        </li>)}</ul>
+      </div>}
     </div></AssistantMessage>
   </div>)
 }
@@ -1124,7 +1134,6 @@ function Chat({project, token, fail, open}: {
   const [session, setSession] = useState('')
   const [view, setView] = useState<'current' | 'archive'>('current')
   const [question, setQuestion] = useState('')
-  const [action, setAction] = useState<ChatAction>('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [loadingHistory, setLoadingHistory] = useState(true)
   const [historyError, setHistoryError] = useState('')
@@ -1201,7 +1210,7 @@ function Chat({project, token, fail, open}: {
       const response = await request(path + '/archive', token, {method: 'POST', headers: {[chatSessionHeader]: session}})
       const next = await response.json() as {session: string}
       setSession(next.session)
-      setItems([]); setSources([]); setQuestion(''); setAction(''); setSourceText(''); setPasteNotice(''); setShowSources(false)
+      setItems([]); setSources([]); setQuestion(''); setSourceText(''); setPasteNotice(''); setShowSources(false)
       followLatest.current = true
     } catch (reason) { fail(reason) }
     finally { setArchiving(false) }
@@ -1222,11 +1231,10 @@ function Chat({project, token, fail, open}: {
     setSendError('')
     composerInput.current?.focus()
     try {
-      const response = await ask(path, token, sent, session, action, () => {
+      const response = await ask(path, token, sent, session, () => {
         void readSources().then(setSources).catch(() => undefined)
       }, controller.signal)
       setItems((old) => [...old, {question: sent, response}])
-      setAction('')
     } catch (reason) {
       if (controller.signal.aborted) return
       setQuestion((latest) => latest || draft)
@@ -1276,7 +1284,7 @@ function Chat({project, token, fail, open}: {
       <div className="composer">
         {sendError && <p className="notice error" role="alert">{sendError}</p>}
         {pasteNotice && <p className="notice" role="status">{pasteNotice}</p>}
-        {pendingSources && <p className="chat-status" role="status">Aguardando a indexação das fontes.</p>}
+        {pendingSources && <p className="chat-status" role="status">Aguardando a indexação do material para enviar a pergunta.</p>}
         <div className="composer-box">
           <div className="source-menu" ref={sourceMenu}
             onPointerEnter={(event) => { if (event.pointerType === 'mouse') setShowSources(true) }}
@@ -1290,7 +1298,7 @@ function Chat({project, token, fail, open}: {
             <button ref={sourceButton} className="secondary composer-sources" type="button" onClick={(event) => {
               const pointer = event.nativeEvent instanceof PointerEvent ? event.nativeEvent.pointerType : ''
               setShowSources((visible) => pointer === 'mouse' || !visible)
-            }} aria-expanded={showSources} aria-controls={showSources ? 'chat-sources' : undefined}><Paperclip size={16}/> Fontes</button>
+            }} aria-expanded={showSources} aria-controls={showSources ? 'chat-sources' : undefined}><Paperclip size={16}/> <span>Material para análise{sources.length > 0 && ` (${sources.length})`}</span></button>
             {showSources && <ChatSources key={session} project={project.id} path={path} token={token} session={session} sources={sources}
               text={sourceText} setText={setSourceText} disabled={!session || archiving} busy={importing} setBusy={setImporting}
               close={() => { setShowSources(false); sourceButton.current?.focus() }}
@@ -1314,13 +1322,13 @@ function Chat({project, token, fail, open}: {
                 if (question.length - (selectionEnd - selectionStart) + pasted.length <= chatTextLimit) return
                 event.preventDefault()
                 const next = sourceText ? `${sourceText}\n\n${pasted}` : pasted
-                if (next.length > chatTextLimit) {
-                  setPasteNotice('O limite é de 3.000 caracteres por mensagem ou fonte colada. Divida o trecho antes de enviar.')
+                if (next.length > chatMaterialLimit) {
+                  setPasteNotice('O material excede 30.000 caracteres. Divida o texto antes de adicionar.')
                   return
                 }
                 setSourceText(next)
                 setShowSources(true)
-                setPasteNotice('A colagem foi para Fontes. Adicione o texto e escreva a pergunta aqui.')
+                setPasteNotice('A colagem foi para Material para análise. Adicione o texto e escreva a pergunta aqui.')
               }}
               onKeyDown={(event) => {
                 if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
@@ -1331,18 +1339,7 @@ function Chat({project, token, fail, open}: {
           </form>
         </div>
         <div className="composer-hint">
-          <select aria-label="Recurso do chat" value={action} disabled={busy || archiving}
-            onChange={(event) => setAction(event.target.value as ChatAction)}>
-            <option value="">Pergunta livre</option>
-            <optgroup label="Ferramentas locais">
-              <option value="passages">Buscar trechos</option>
-              <option value="references">Listar referências</option>
-            </optgroup>
-            <optgroup label="Habilidades com IA">
-              <option value="synthesis">Sintetizar evidências</option>
-              <option value="compare">Comparar fontes</option>
-            </optgroup>
-          </select>
+          <p>As respostas usam apenas os documentos da sua Biblioteca. O material que você envia é analisado, não usado como fonte.</p>
           <small><span>Enter para enviar · Shift+Enter para nova linha</span>
             <span>{question.length.toLocaleString('pt-BR')}/{chatTextLimit.toLocaleString('pt-BR')}</span></small>
         </div>

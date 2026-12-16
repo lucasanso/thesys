@@ -401,6 +401,10 @@ def test_chat_reports_provider_failure_without_exposing_details(project, monkeyp
                        "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
         monkeypatch.setenv(key, value)
     assert client.patch(path, json={"consent": True}).is_success
+    uploaded = client.post(path + "/text", json={
+        "name": "Teste de conexão", "text": "O teste de conexão registrou o tempo de resposta."
+    }).raise_for_status()
+    assert uploaded.json()["id"] and worker.process_once()
     attempts_made = []
     outbound = httpx.Request("POST", "https://example.test/v1/chat/completions")
 
@@ -421,7 +425,7 @@ def test_chat_reports_provider_failure_without_exposing_details(project, monkeyp
     if http_status is not None:
         assert f"HTTP {http_status}" in detail
     if code == "invalid_json_schema":
-        assert "step=chat param=response_format" in caplog.text
+        assert "step=chat_grounded param=response_format" in caplog.text
     assert "sigilo-detalhe-provedor" not in detail + caplog.text
     assert len(attempts_made) == attempts
     with db.db() as conn:

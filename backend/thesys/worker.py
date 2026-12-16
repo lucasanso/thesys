@@ -20,7 +20,7 @@ from .language import identify_language
 from .llm import (PROMPT_VERSION, Paused, ProviderWaiting, RetryLater, TechnicalFailure, check_provider,
                   digest, inference_identity, model, provider_check_fingerprint, stage_identity)
 from . import provider_recovery
-from .library import SOURCE_KINDS, html_text
+from .library import INDEXED_KINDS, html_text
 from .execution import claim_context, concurrency, env_int, save_terminal, step, transition
 from .findings import indeterminate
 from .literal_overlap import all_matches, excluded_sources
@@ -96,7 +96,7 @@ def finish_document_cancellation(document):
         current = conn.execute("SELECT status FROM documents WHERE id=?", (document["id"],)).fetchone()
     if not current or current["status"] != "cancelling":
         return
-    if document["kind"] in (*SOURCE_KINDS, "chat"):
+    if document["kind"] in INDEXED_KINDS:
         try:
             clear_vectors(document["project"], document["id"])
         except Exception as failure:
@@ -133,11 +133,18 @@ def ingest(doc):
     extracted["metadata"]["language"] = identify_language("\n".join(page["text"][:3000] for page in pages[:4]))
     rows = []
     indexed = []
-    if doc["kind"] in (*SOURCE_KINDS, "chat"):
+    if doc["kind"] in INDEXED_KINDS:
         rows = [(identifier(), doc_id, *chunk) for chunk in chunks(pages)]
         indexed = list(index_texts(rows, extracted["metadata"], pages))
-        clear_vectors(project, doc_id)
-        index_vectors(project, doc_id, rows, checkpoint=checkpoint, texts=indexed)
+        try:
+            clear_vectors(project, doc_id)
+            index_vectors(project, doc_id, rows, checkpoint=checkpoint, texts=indexed)
+        except DocumentCancelled:
+            raise
+        except Exception as failure:
+            if doc["kind"] != "thesis":
+                raise
+            LOG.warning("Vector indexing unavailable for thesis id=%s type=%s", doc_id, type(failure).__name__)
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_document_running(conn, doc_id)
@@ -156,7 +163,7 @@ def ingest(doc):
         ])
         conn.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)", rows)
         conn.executemany("INSERT INTO lexical VALUES (?,?,?)", [(row[0], project, text) for row, text in zip(rows, indexed)])
-        if doc["kind"] in SOURCE_KINDS:
+        if doc["kind"] in INDEXED_KINDS:
             index_summary(conn, project, doc_id, extracted["metadata"], pages)
         conn.execute("UPDATE documents SET status='ready',metadata=? WHERE id=?",
                      (dump(extracted["metadata"]), doc_id))

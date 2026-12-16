@@ -12,6 +12,7 @@ export const citationOrigins = {
 export type CitationOrigin = keyof typeof citationOrigins
 export type Project = {id: string; name: string; consent: number}
 export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string;
+  id?: string; authors?: string | null; year?: number | null; title?: string; paragraph?: number; sentence?: number;
   format?: 'pdf' | 'txt' | 'docx' | 'html'; start?: number; end?: number; rerank_score?: number}
 export type Confidence = {score: number | null; level: string; factors: string[]; method: string}
 export type LiteralOverlap = {excerpt: string; words: number; start: number; end: number; quoted: boolean; source: Source;
@@ -25,7 +26,7 @@ export type LibraryKind = keyof typeof libraryKinds
 export function isLibraryDocument(document: Document) { return Object.hasOwn(libraryKinds, document.kind) }
 export const profiles = {rapido: 'Rápido', padrao: 'Padrão', rigoroso: 'Rigoroso'} as const
 export type Document = {
-  id: string; name: string; kind: LibraryKind | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx' | 'html'; status: string; error?: string
+  id: string; name: string; kind: LibraryKind | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx' | 'html'; status: string; size_bytes?: number | null; error?: string
   metadata: {url?: string; own_work?: boolean; title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; ocr_pages?: number[]; ocr_engine?: 'rocm' | 'tesseract'; language?: 'pt' | 'en' | 'und' }
 }
 export type PageRange = {first: number; last: number}
@@ -90,11 +91,8 @@ export type Pilot = {conclusive_reviewed: number; sample: number; ece_sample: nu
 export type ProviderStatus = {configured: boolean; model?: string; extraction_model?: string; reasoning?: boolean; mode?: string;
   status: 'untested' | 'ok' | 'failed'; detail?: string; checked_at?: string;
   output_profile?: Record<string, {sample: number; p95: number}>}
-export type Answer = {text: string; evidence: Source[];
-  documents?: Source[];
-  analysis?: {verdict: Verdict; confidence: Confidence; literal_overlap?: LiteralOverlap | null}}
-export type Conversation = {question: string; response: Answer}
-export type ChatAction = '' | 'passages' | 'references' | 'synthesis' | 'compare'
+export type Answer = {text: string; evidence: Source[]; material?: Source[]}
+export type Conversation = {id?: number; question: string; response: Answer}
 export type ArchivedConversation = {id: string; title: string | null; archived_at: string; expires_at: string}
 export type ArchiveDetails = ArchivedConversation & {messages: Conversation[]; sources: Document[]}
 export const chatSessionHeader = 'X-Thesys-Chat-Session'
@@ -262,12 +260,12 @@ async function waitForChat(path: string, token: string, job: string, signal?: Ab
   throw new Error('A pergunta continua na fila ou em processamento. Consulte o histórico em instantes.')
 }
 
-export async function ask(path: string, token: string, question: string, session: string, action: ChatAction,
+export async function ask(path: string, token: string, question: string, session: string,
   accepted: () => void, signal?: AbortSignal) {
   const requestKey = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16)).join('-')
   const headers = new Headers({Accept: 'application/json', Prefer: 'respond-async', 'Idempotency-Key': requestKey})
   if (session) headers.set(chatSessionHeader, session)
-  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question, action: action || undefined}), signal})
+  const submit = () => request(path, token, {method: 'POST', headers, body: JSON.stringify({question}), signal})
   const response = await submit().catch((error) => {
     if (!transientFailure(error) || signal?.aborted) throw error
     return submit()

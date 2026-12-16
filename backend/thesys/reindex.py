@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from .db import DATA, db, document_pages, dump, identifier, initialize, original
-from .library import SOURCE_KIND_SQL
+from .library import INDEXED_KIND_SQL
 from .retrieval import index_summary, COLLECTION, chunks as split_chunks, clear_vectors, index_texts, index_vectors, vector_client
 
 
@@ -80,11 +80,13 @@ def rebuild(project=None, *, again=False):
     with db() as conn:
         if project and not conn.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone():
             raise ValueError("Projeto não encontrado.")
-        documents = conn.execute(f"""SELECT id,project,metadata FROM documents WHERE kind IN {SOURCE_KIND_SQL} AND status='ready'
+        documents = conn.execute(f"""SELECT id,project,metadata,
+                                    NOT EXISTS (SELECT 1 FROM chunks WHERE document=d.id) AS unindexed
+                                    FROM documents d WHERE kind IN {INDEXED_KIND_SQL} AND status='ready'
                                     AND (? IS NULL OR project=?) ORDER BY project,id""", (project, project)).fetchall()
     chunks = 0
     for document in documents:
-        changed = rechunk(document) if again else True
+        changed = rechunk(document) if again or document["unindexed"] else True
         with db() as conn:
             rows = [tuple(row) for row in conn.execute("SELECT * FROM chunks WHERE document=? ORDER BY page,start", (document["id"],))]
             pages = document_pages(conn, document["id"])

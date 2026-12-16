@@ -57,9 +57,8 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
             anchor = next(item["id"] for item in payload["thesis_excerpt"] if CLAIM in item["text"])
             result = {"claims": [{"first_span": anchor, "last_span": anchor, "claim": "O grupo treinado apresentou ganho de 12%.",
                                   "citation": "(Silva, 2023)"}]}
-        elif "excerpts" in payload:
-            result = {"text": "A fonte registra ganho de 12%.",
-                      "evidence": [{"chunk_id": payload["excerpts"][0]["chunk_id"], "quote": ARTICLE}]}
+        elif "knowledge_excerpts" in payload:
+            result = {"text": f"{ARTICLE[:-1]} [1].", "coverage": "completa"}
         else:
             rows = payload["cited_evidence"]
             quote = "Trecho inventado que não existe." if len(calls) == 2 else ARTICLE
@@ -161,21 +160,22 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         question = {"question": "grupo treinado"}
         first_chat = client.post(path + "/chat", headers=ALICE, json=question).text
         second_chat = client.post(path + "/chat", headers=ALICE, json=question).text
-        assert "A fonte registra ganho de 12%" in first_chat and first_chat == second_chat
+        assert "ganho de 12%" in first_chat and first_chat == second_chat
         json_chat = client.post(path + "/chat", headers={**ALICE, "Accept": "application/json"}, json=question)
         assert json_chat.is_success and json_chat.headers["Content-Type"].startswith("application/json")
         assert json_chat.json()["evidence"][0]["quote"] == ARTICLE
+        assert "[1]" in json_chat.json()["text"]
         assert json_chat.json()["documents"][0]["document"] == article
         assert client.get(path + "/chat", headers=ALICE).json()[-1]["response"] == json_chat.json()
-        assert len(calls) == 4
+        assert len(calls) == 6
         async_headers = {**ALICE, "Accept": "application/json", "Prefer": "respond-async", "Idempotency-Key": "analysis"}
         prompt = {"question": "O grupo treinado apresentou ganho de 33%.", "mode": "analysis"}
         blocked = client.post(path + "/chat", headers=async_headers, json=prompt)
-        assert blocked.status_code == 422 and "modo Análise" in blocked.json()["detail"]
+        assert blocked.status_code == 422
         assert client.patch(path, headers=ALICE, json={"consent": False}).status_code == 200
         answer = client.post(path + "/chat", headers=ALICE, json=question).text
         assert re.search(r'"type":"answer"', answer) and article in answer
-        assert len(calls) == 4
+        assert len(calls) == 6
         assert client.get(path + "/chat", headers=BOB).status_code == 404
         assert client.delete(path, headers={**ALICE, "X-Thesys-Confirm-Token": ALICE["Authorization"][7:]}).status_code == 204
         assert client.get(run, headers=ALICE).status_code == 404

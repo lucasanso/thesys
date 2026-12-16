@@ -118,3 +118,16 @@ PYTHONPATH=backend python -m thesys.profile_audit perfil --paragraphs 5 --articl
 ```
 
 Para medir as metas de implantação, execute a auditoria com os documentos, o índice, os modelos locais e o provedor da instalação. Consulte o tempo ativo, o tempo em pausa, as falhas e os tempos por etapa no `run_report`.
+
+
+## Qualidade do chat
+
+O CI executa 50 perguntas com respostas simuladas armazenadas no cache. O conjunto cobre perguntas diretas, retomadas, redação, recusa, revisão de conteúdo e revisão de forma.
+
+Para a validação na Biblioteca real, registre as perguntas no projeto com a configuração que será implantada. Anote as respostas com o identificador `id` do histórico em `turn`, copie a pergunta em `question` e classifique o cenário em `category` como `direct`, `follow_up`, `writing`, `uncovered`, `material` ou `form`. Inclua a duração observada em `seconds`. Use a saída `Chat` do log do worker ou a latência observada do começo ao fim, com o mesmo método de medição em todos os casos.
+
+Em `supported`, liste as afirmações da resposta conferidas por uma pessoa e identifique suas evidências com `claim`, `document`, `page` e `quote`. Em `errors`, liste as correções esperadas para o material enviado. O benchmark aceita fragmentos literais das afirmações conferidas e exige que cada um aponte para a página e o trecho anotados.
+
+```sh
+PYTHONPATH=backend THESYS_DATA=/caminho/dos/dados python -m thesys.chat_benchmark ID_DO_PROJETO anotacoes-chat.json --gate
+```

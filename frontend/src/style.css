@@ -271,7 +271,7 @@ summary { color: var(--green); font-size: 14px; font-weight: 650; padding-block:
 .composer-message textarea { flex: 1; min-width: 0; min-height: 44px; max-height: 155px; padding: 10px 8px;
   field-sizing: content; resize: none; border: 0; outline: none; background: transparent; font-size: 16px; line-height: 1.5; }
 .composer-send { flex: none; width: var(--composer-action-size); height: var(--composer-action-size); padding: 0; border-radius: 12px; }
-.composer-sources { flex: none; border: 0; min-height: var(--composer-action-size); padding: 8px; background: transparent; }
+.composer-sources { flex: none; max-width: 31vw; text-align: start; line-height: 1.2; border: 0; min-height: var(--composer-action-size); padding: 8px; background: transparent; }
 .composer-sources[aria-expanded="true"] { background: var(--accent-surface); }
 .source-menu { flex: none; }
 .chat-sources { position: absolute; z-index: 3; bottom: calc(var(--composer-inset) + var(--composer-action-size));
@@ -289,7 +289,11 @@ summary { color: var(--green); font-size: 14px; font-weight: 650; padding-block:
 .chat-source-list li small { flex: none; }
 .chat-archive-list .run-row { display: grid; gap: 4px; overflow-wrap: anywhere; }
 .composer-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
-.composer-hint select { padding: 5px 8px; font-size: 13px; max-width: 100%; }
+.composer-hint p { margin: 0; font-size: 12px; color: var(--muted); }
+.chat-references h3 { font-size: 14px; margin-block: 10px 4px; }
+.chat-references ul { display: grid; gap: 5px; list-style: none; margin: 0; padding: 0; }
+.chat-references button { text-align: start; }
+.chat-references blockquote { margin: 2px 0 5px; padding-inline-start: 8px; border-inline-start: 2px solid var(--line); color: var(--muted); font-size: 13px; }
 .composer-hint small { display: flex; flex: 1; justify-content: end; gap: 12px; font-size: 12px; }
 .toggle { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 9px; }
 .toggle input { margin-top: 3px; accent-color: var(--green); }

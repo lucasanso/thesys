@@ -59,7 +59,7 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         path = f"/projects/{project}"
         assert client.patch(path, json={"consent": True}).is_success
         general = client.post(path + "/chat", headers={"Accept": "application/json"}, json={"question": "Sugira um título"}).json()
-        assert "Uma opção de título" in general["text"] and general["evidence"] == []
+        assert "Não encontrei esse assunto" in general["text"] and general["evidence"] == []
         with pymupdf.open() as pdf:
             pdf.new_page().insert_text((45, 70), EVIDENCE)
             content = pdf.tobytes()
@@ -91,7 +91,7 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         assert report["style"]["results"][0]["estimate"] is None
         assert client.get(path + "/audits").json()[0]["scope"]["language"] == "pt"
         assert len(client.get(path + "/chat").json()) == 1
-        assert len(captured) == 3
+        assert len(captured) == 2
 
 
 def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_finishes(tmp_path, monkeypatch):

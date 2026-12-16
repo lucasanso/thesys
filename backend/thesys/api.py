@@ -30,14 +30,14 @@ from .audit import CLASSES, metrics, split_thesis
 from .audit_export import render_annotated_pdf, render_report
 from .citations import (DEFAULT_INHERITANCE_PARAGRAPHS, DOI, NUMBERED, bibliography_catalog, bibliography_coverage,
                         citation_key, citation_preview, institution_scope, normalized_words)
-from .chat_answers import ChatAction, answer_chat, record_chat
+from .chat_answers import answer_chat, record_chat
 from .chat_sources import clean_chat_archives
 from .comparison import VERSION as COMPARISON_VERSION, comparison_summary, passages, source_batches
 from .confidence import estimate_confidence, extraction_confidence
 from .crossref import CrossrefUnavailable, lookup as lookup_crossref
 from .db import CHAT_RETENTION, create_chat_session, db, document_pages, dump, identifier, initialize, original
 from .deep_analysis import VERSION as DEEP_VERSION
-from .library import SOURCE_KINDS, SOURCE_KIND_SQL
+from .library import CHAT_KNOWLEDGE_KIND_SQL, SOURCE_KINDS, SOURCE_KIND_SQL
 from .execution import audit_progress, transition
 from .telemetry import collect
 from .evidence import quote_span
@@ -162,7 +162,7 @@ class AuditableText(BaseModel):
 
 
 class ChatSourceText(AuditableText):
-    text: str = Field(min_length=1, max_length=3000)
+    text: str = Field(min_length=1, max_length=30000)
 
 
 class Metadata(BaseModel):
@@ -203,10 +203,10 @@ class Scope(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
     question: TRIMMED = Field(min_length=1, max_length=3000)
     language: str = Field(default="português", min_length=2, max_length=40)
-    mode: Literal["question", "analysis"] = "question"
-    action: ChatAction | None = None
 
 
 class ComparisonRequest(BaseModel):
@@ -390,6 +390,7 @@ def delete_project(project: str, user: User, credentials: Annotated[HTTPAuthoriz
 def doc_json(row):
     data = dict(row)
     data.pop("chat_consumed", None)
+    data.pop("chat_removed", None)
     data["metadata"] = json.loads(row["metadata"])
     return data
 
@@ -420,10 +421,11 @@ def save(conn, project, kind, format, name, content, *, session=None):
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
                                 (project, kind, sha)).fetchone()
     if existing:
-        if session is not None and format == "txt" and existing["chat_consumed"]:
-            conn.execute("UPDATE documents SET chat_consumed=0 WHERE id=?", (existing["id"],))
-            return doc_json(existing)
-        if session is None and existing["kind"] == kind and existing["status"] in {"cancelled", "failed"}:
+        if session is not None and existing["chat_removed"]:
+            conn.execute("UPDATE documents SET chat_removed=0 WHERE id=?", (existing["id"],))
+            if existing["status"] not in {"cancelled", "failed"}:
+                return doc_json(existing)
+        if existing["kind"] == kind and existing["status"] in {"cancelled", "failed"}:
             # A cancelled or failed import is not in the library: sending the file again restarts it.
             path = original(project, existing["id"], format)
             if not path.exists():
@@ -1522,7 +1524,7 @@ def history(project: str, user: User, response: Response):
         project_for(conn, project, user)
         session = active_chat(conn, project)
         response.headers[CHAT_SESSION_HEADER] = session
-        rows = conn.execute("SELECT question,response FROM chat WHERE session=? ORDER BY id DESC LIMIT 100", (session,))
+        rows = conn.execute("SELECT id,question,response FROM chat WHERE session=? ORDER BY id DESC LIMIT 100", (session,))
         return list(reversed(chat_turns(rows)))
 
 
@@ -1534,7 +1536,7 @@ def active_chat(conn, project, expected=None):
 
 
 def chat_turns(rows):
-    return [{"question": row["question"], "response": json.loads(row["response"])} for row in rows]
+    return [{"id": row["id"], "question": row["question"], "response": json.loads(row["response"])} for row in rows]
 
 
 ARCHIVE_COLUMNS = """s.id,strftime('%Y-%m-%dT%H:%M:%SZ',s.archived_at) AS archived_at,
@@ -1561,7 +1563,7 @@ def archived_chat(project: str, session: str, user: User):
                                 (project, session, CHAT_RETENTION)).fetchone()
         if archived is None:
             raise HTTPException(404, "Conversa arquivada indisponível ou expirada.")
-        messages = chat_turns(conn.execute("SELECT question,response FROM chat WHERE session=? ORDER BY id", (session,)))
+        messages = chat_turns(conn.execute("SELECT id,question,response FROM chat WHERE session=? ORDER BY id", (session,)))
         return {**dict(archived), "messages": messages, "sources": chat_sources(conn, session)}
 
 
@@ -1580,8 +1582,16 @@ def archive_chat(project: str, user: User, expected: ChatSessionHeader = None):
 
 
 def chat_sources(conn, session):
-    return [doc_json(row) for row in conn.execute("""SELECT * FROM documents WHERE chat_session=?
-                    AND chat_consumed=0 ORDER BY rowid DESC""", (session,))]
+    sources = []
+    for row in conn.execute("""SELECT * FROM documents WHERE chat_session=? AND chat_removed=0
+                              ORDER BY rowid DESC""", (session,)):
+        path = original(row["project"], row["id"], row["format"])
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError:
+            size = None
+        sources.append({**doc_json(row), "size_bytes": size})
+    return sources
 
 
 def project_chat(project, user, expected):
@@ -1613,6 +1623,19 @@ def attach_chat_text(project: str, user: User, request: ChatSourceText, expected
         return save(conn, project, "chat", "txt", request.name, request.text.encode(), session=session)
 
 
+@app.delete("/projects/{project}/chat/sources/{document}", status_code=204)
+def remove_chat_source(project: str, document: str, user: User, expected: ChatSessionHeader = None):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        project_for(conn, project, user)
+        session = active_chat(conn, project, expected)
+        removed = conn.execute("""UPDATE documents SET chat_removed=1 WHERE id=? AND project=? AND chat_session=?""",
+                               (document, project, session)).rowcount
+        if not removed:
+            raise HTTPException(404, "Material não encontrado nesta conversa.")
+    return Response(status_code=204)
+
+
 @app.post("/projects/{project}/chat")
 def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, Header()] = "",
          expected: ChatSessionHeader = None, prefer: Annotated[str, Header()] = "",
@@ -1627,35 +1650,31 @@ def chat(project: str, request: ChatRequest, user: User, accept: Annotated[str, 
                                     (session, idempotency_key)).fetchone()
             if previous:
                 saved = json.loads(previous["payload"])
-                if (saved["question"], saved["language"], saved.get("mode", "question"), saved.get("action")) != (
-                    request.question, request.language, request.mode, request.action
-                ):
+                if (saved["question"], saved["language"]) != (request.question, request.language):
                     raise HTTPException(409, "Esta solicitação já foi usada com outra pergunta.")
                 return JSONResponse({"job": previous["id"]}, status_code=202)
-        if request.mode == "analysis":
-            raise HTTPException(422, "Use o modo Análise para comparar material e fontes fora do chat.")
-        if conn.execute("""SELECT 1 FROM documents WHERE chat_session=? AND chat_consumed=0
+        if conn.execute("""SELECT 1 FROM documents WHERE chat_session=? AND chat_removed=0
                           AND status IN ('queued','running') LIMIT 1""",
                         (session,)).fetchone():
-            raise HTTPException(409, "Aguarde a indexação das fontes desta conversa antes de enviar a pergunta.")
+            raise HTTPException(409, "Aguarde a indexação do material desta conversa antes de enviar a pergunta.")
         docs = [row[0] for row in conn.execute(
-            f"""SELECT id FROM documents WHERE project=? AND status='ready'
-               AND (kind IN {SOURCE_KIND_SQL} OR (chat_session=? AND chat_consumed=0))""", (project, session)
+            f"""SELECT id FROM documents WHERE project=? AND status='ready' AND chat_session IS NULL
+               AND kind IN {CHAT_KNOWLEDGE_KIND_SQL}""", (project,)
         )]
-        # Keep the saved source IDs readable for this answer and its history only.
-        conn.execute("""UPDATE documents SET chat_consumed=1 WHERE chat_session=? AND format='txt'
-                        AND status='ready' AND chat_consumed=0""", (session,))
+        materials = [row[0] for row in conn.execute("""SELECT id FROM documents WHERE chat_session=?
+                                                     AND status='ready' AND chat_removed=0 ORDER BY rowid""", (session,))]
+        aliases = project_aliases(conn, project)
         if asynchronous:
             job = identifier()
             payload = {"question": request.question, "language": request.language, "documents": docs,
-                       "mode": request.mode, "action": request.action}
+                       "materials": materials, "institution_aliases": aliases}
             conn.execute("INSERT INTO chat_jobs(id,project,session,request_key,payload) VALUES (?,?,?,?,?)",
                          (job, project, session, idempotency_key or job, dump(payload)))
             return JSONResponse({"job": job}, status_code=202)
 
     def answer():
         result = answer_chat(project, session, request.question, request.language, docs, bool(owned["consent"]),
-                             identifier(), mode=request.mode, action=request.action)
+                             identifier(), materials=materials, aliases=aliases)
         with db() as conn:
             record_chat(conn, project, session, request.question, result)
         return result

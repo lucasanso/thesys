@@ -3,6 +3,9 @@ import re
 from html.parser import HTMLParser
 
 SOURCE_KINDS = ("article", "relatorio_institucional", "documento_oficial", "pagina_web", "livro")
+INDEXED_KINDS = (*SOURCE_KINDS, "thesis")
+INDEXED_KIND_SQL = "(" + ",".join(f"'{kind}'" for kind in INDEXED_KINDS) + ")"
+CHAT_KNOWLEDGE_KIND_SQL = "('article','thesis')"
 SOURCE_KIND_SQL = "(" + ",".join(f"'{kind}'" for kind in SOURCE_KINDS) + ")"
 
 

@@ -73,7 +73,9 @@ O relatório da **Análise profunda** apresenta sinais estilísticos e um índic
 
 ### Consultar documentos no chat
 
-Passe o mouse sobre **Fontes** ao lado do campo de mensagem, ou acione o botão por toque ou teclado. PDFs e DOCX ficam disponíveis para toda a conversa. Um texto adicionado pelo painel serve de fonte para a próxima mensagem e sai da lista ao enviar. As citações da resposta continuam consultáveis no histórico. Uma colagem longa na caixa de pergunta é encaminhada para esse painel. Depois da indexação, o chat consulta as fontes disponíveis e os artigos da biblioteca do projeto. Quando a busca não sustenta a pergunta, o chat indica evidência insuficiente.
+Abra **Material para análise** no chat para colar um trecho ou anexar um PDF ou DOCX. Cada material permanece ativo na conversa até ser removido. Colagens acima do limite do campo de pergunta são encaminhadas ao painel de material.
+
+Faça perguntas, peça trechos, referências, comparações ou sugestões de texto em linguagem natural. O chat usa os artigos e as teses indexados na Biblioteca para fundamentar as respostas. O material enviado pode ser o objeto da revisão. Os marcadores da resposta abrem a passagem da Biblioteca ou apontam para o trecho do material analisado. Uma revisão exclusivamente de forma informa quando o conteúdo não foi conferido.
 
 No **Chat**, faça perguntas, peça sugestões ou trabalhe em rascunhos. Para perguntas sobre artigos, abra os links em **Documentos encontrados**. Cada mensagem e cada fonte colada no chat aceita até 3.000 caracteres. O campo de mensagem é limpo ao enviar e **Fontes** fecha após uma importação aceita.
 

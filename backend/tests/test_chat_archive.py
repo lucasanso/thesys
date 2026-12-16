@@ -2,13 +2,12 @@ import io
 import json
 import sqlite3
 import time
-from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pymupdf
 from fastapi.testclient import TestClient
 
-from thesys import api, db, llm, worker
+from thesys import api, db, worker
 from thesys.chat_sources import clean_chat_archives
 from thesys.llm import save_response
 
@@ -65,7 +64,7 @@ def test_sources_and_history_stay_in_their_session_and_expire(tmp_path, monkeypa
         queued = client.post(path, headers=submit_headers, json={"question": "Cedrom"})
         assert queued.status_code == 202
         job = queued.json()["job"]
-        assert {row["format"] for row in client.get(path + "/sources", headers=headers).json()} == {"pdf", "docx"}
+        assert {row["format"] for row in client.get(path + "/sources", headers=headers).json()} == {"pdf", "docx", "txt"}
         assert client.post(path, headers=submit_headers, json={"question": "Cedrom"}).json()["job"] == job
         assert client.post(path, headers=submit_headers, json={"question": "Pergunta diferente"}).status_code == 409
         detail_job = path + "/jobs/" + job
@@ -75,23 +74,21 @@ def test_sources_and_history_stay_in_their_session_and_expire(tmp_path, monkeypa
         processed = client.get(detail_job).json()
         assert processed["status"] == "completed"
         grounded = processed["response"]
-        assert any(word_text == quote["quote"] and quote["format"] == "docx" for quote in grounded["evidence"])
-        assert any(quote["document"] == text_id for quote in grounded["evidence"])
+        assert not grounded["evidence"] and "Cedrom".casefold() in grounded["text"].casefold()
         assert client.get(f"/documents/{text_id}/pages/1").json()["text"] == note["text"]
-        with db.db() as conn:
-            conn.execute("ALTER TABLE documents DROP COLUMN chat_consumed")
+        assert next(row["size_bytes"] for row in sources if row["id"] == text_id) == len(note["text"].encode())
+
         db.initialize()
-        assert {row["format"] for row in client.get(path + "/sources", headers=headers).json()} == {"pdf", "docx"}
-        second = client.post(path, headers={**headers, "Accept": "application/json"}, json={"question": "Cedrom"}).json()
-        assert {quote["document"] for quote in second["evidence"]} == {word_id}
-        reused = client.post(path + "/sources/text", headers=headers, json=note).json()
-        assert reused["id"] == text_id and not reused.get("duplicate")
-        assert client.post(path, headers=submit_headers, json={"question": "Cedrom"}).json()["job"] == job
-        db.initialize()
-        assert any(row["id"] == text_id for row in client.get(path + "/sources", headers=headers).json())
-        third = client.post(path, headers={**headers, "Accept": "application/json"}, json={"question": "Cedrom"}).json()
-        assert any(quote["document"] == text_id for quote in third["evidence"])
-        assert {row["format"] for row in client.get(path + "/sources", headers=headers).json()} == {"pdf", "docx"}
+        second = client.post(path, headers={**headers, "Accept": "application/json"},
+                             json={"question": "Corrija a gramática"}).json()
+        assert second["coverage"] == "forma" and any(row["document"] == text_id for row in second["material"])
+        assert client.delete(path + "/sources/" + text_id, headers=OTHER).status_code == 404
+        assert client.delete(path + "/sources/" + text_id, headers=headers).status_code == 204
+        third = client.post(path, headers={**headers, "Accept": "application/json"},
+                            json={"question": "Corrija a gramática"}).json()
+        assert third["coverage"] == "forma" and all(row["document"] != text_id for row in third["material"])
+        assert client.get(f"/documents/{text_id}/pages/1").json()["text"] == note["text"]
+
         assert client.get(f"/documents/{word_id}/pages/1").json()["text"] == word_text
         assert client.patch(f"/projects/{project}", json={"consent": True}).is_success
         save_response(project, "chat-cache", {"text": "Resposta privada", "evidence": []}, session=active)
@@ -104,7 +101,7 @@ def test_sources_and_history_stay_in_their_session_and_expire(tmp_path, monkeypa
         assert client.get(path + "/sources").json() == []
         assert client.get(path).json() == []
         unrelated = client.post(path, headers={SESSION_HEADER: new, "Accept": "application/json"}, json={"question": "Cedrom"}).json()
-        assert not unrelated["evidence"] and "Evidência insuficiente" in unrelated["text"]
+        assert not unrelated["evidence"] and "Não encontrei esse assunto" in unrelated["text"]
         summaries = client.get(path + "/archive").json()
         assert len(summaries) == 1 and summaries[0]["title"] == "Cedrom"
         detail = path + "/archive/" + active
@@ -140,7 +137,7 @@ def test_chat_limits_messages_and_pasted_sources(tmp_path, monkeypatch):
     with TestClient(api.app, headers=AUTH) as client:
         project = client.post("/projects", json={"name": "Pesquisa"}).json()["id"]
         path = f"/projects/{project}/chat"
-        source = {"name": "Trecho", "text": "í" * 3000}
+        source = {"name": "Trecho", "text": "í" * 30000}
         assert client.post(path, json={"question": "á" * 3001}).status_code == 422
         assert client.post(path, json={"question": "á" * 3000}).is_success
         assert client.post(path + "/sources/text", json={**source, "text": source["text"] + "x"}).status_code == 422
@@ -149,58 +146,13 @@ def test_chat_limits_messages_and_pasted_sources(tmp_path, monkeypatch):
         assert client.get(path).json()[0]["question"] == "á" * 3000
 
 
-def test_chat_tools_and_skills_use_short_literal_sources_and_reuse_validated_answers(tmp_path, monkeypatch):
+def test_chat_rejects_retired_options(tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch)
-    for name, value in {"LLM_MODEL": "fixture", "LLM_BASE_URL": "https://example.test/v1", "LLM_API_KEY": "local-fixture",
-                        "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
-        monkeypatch.setenv(name, value)
-    calls = []
-    relevant = "Cedrom melhorou a medida observada em 7% durante o ensaio."
-    source = ("Dados preliminares e observações adicionais da equipe. " * 36) + relevant
-
-    def complete(**request):
-        payload = json.loads(request["messages"][1]["content"])
-        calls.append(payload["action"])
-        assert request["max_completion_tokens"] <= 2000
-        assert len(payload["excerpts"]) <= 4 and all(len(row["text"]) <= 1200 for row in payload["excerpts"])
-        row = next(row for row in payload["excerpts"] if relevant in row["text"])
-        result = {"text": "Os trechos disponíveis descrevem a melhora de 7%.",
-                  "evidence": [{"chunk_id": row["chunk_id"], "quote": relevant}]}
-        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=190, completion_tokens=45),
-                               choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(result)))])
-
-    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
-    monkeypatch.setattr(llm, "OpenAI", lambda **_: sdk)
-    with TestClient(api.app, headers={**AUTH, "Accept": "application/json"}) as client:
-        project = client.post("/projects", json={"name": "Ferramentas do chat"}).json()["id"]
-        project_path = f"/projects/{project}"
-        path = project_path + "/chat"
-        uploaded = client.post(path + "/sources/files", files=[
-            ("files", ("Cedrom.docx", docx(source), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
-            ("files", ("Outro.docx", docx("O ensaio controlado Cedrom observou variação nas medições."),
-                       "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
-        ])
-        assert uploaded.status_code == 202 and worker.process_once() and worker.process_once()
-        assert client.patch(project_path, json={"consent": True}).is_success
-        passages = client.post(path, json={"question": "Cedrom", "action": "passages"}).json()
-        assert len(passages["documents"]) == 2 and any(relevant in row["quote"] for row in passages["evidence"])
-        references = client.post(path, json={"question": "Cedrom.docx", "action": "references"}).json()
-        assert references["documents"][0]["name"] == "Cedrom.docx" and not references["evidence"]
-        assert not calls
-
-        synthesis = {"question": "Cedrom", "action": "synthesis"}
-        result = client.post(path, json=synthesis).json()
-        match, = result["evidence"]
-        assert match["quote"] == relevant and source[match["start"]:match["end"]] == relevant
-        assert client.post(path, json=synthesis).json() == result and calls == ["synthesis"]
-        headers = {"Prefer": "respond-async", "Idempotency-Key": "compare-cedrom"}
-        queued = client.post(path, headers=headers, json={**synthesis, "action": "compare"})
-        assert queued.status_code == 202 and worker.process_once()
-        assert client.post(path, headers=headers, json=synthesis).status_code == 409
-        done = client.get(path + "/jobs/" + queued.json()["job"]).json()
-        assert done["status"] == "completed" and done["response"]["evidence"][0]["quote"] == relevant
-        assert calls == ["synthesis", "compare"]
-        assert client.get(path, headers=OTHER).status_code == 404
+    with TestClient(api.app, headers=AUTH) as client:
+        project = client.post("/projects", json={"name": "Pesquisa"}).json()["id"]
+        path = f"/projects/{project}/chat"
+        for options in ({"action": "passages"}, {"mode": "analysis"}):
+            assert client.post(path, json={"question": "Cedrom", **options}).status_code == 422
 
 
 def test_legacy_chat_history_migrates_once_and_expires_while_idle(tmp_path, monkeypatch):
