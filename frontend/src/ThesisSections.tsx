@@ -32,6 +32,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
   const [inheritanceLimit, setInheritanceLimit] = useState('3')
+  const [profile, setProfile] = useState('padrao')
   const [citationOnly, setCitationOnly] = useState(false)
   const validInheritanceLimit = /^\d{1,2}$/.test(inheritanceLimit) && Number(inheritanceLimit) <= 50
   const [prepared, setPrepared] = useState<{body: string; signature: string; estimate: Estimate; title: string}>()
@@ -118,7 +119,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
       const section = payload.sections.find((item) => item.id === run)
       if (!section) throw new Error('Selecione uma seção salva.')
       const body = JSON.stringify({document: documentId, section_id: run, material_kind: 'thesis',
-        citation_inheritance_paragraphs: Number(inheritanceLimit), citation_only: citationOnly})
+        citation_inheritance_paragraphs: Number(inheritanceLimit), citation_only: citationOnly, profile})
       const signature = JSON.stringify([body, section])
       const estimate = await json<Estimate>(path + '/preview', token, 'POST', JSON.parse(body))
       if (!pending.signal.aborted) setPrepared({body, signature, estimate, title: section.title})
@@ -194,6 +195,9 @@ export function ThesisSections({project, documents, articles, token, preview, op
       })}</div>
       {needsConsent && <p className="notice">Autorize o envio de trechos ao modelo. <button className="text-button" onClick={settings}>Revisar consentimento</button></p>}
       {articles > 0 && <details><summary>Opções de verificação</summary>
+        <label>Modo de verificação<select value={profile} onChange={(event) => { setProfile(event.target.value); setPrepared(undefined) }} disabled={Boolean(progress)}>
+          <option value="rapido">Rápido</option><option value="padrao">Padrão</option><option value="rigoroso">Rigoroso</option>
+        </select></label>
         <label className="toggle"><input type="checkbox" checked={citationOnly} disabled={Boolean(progress)} onChange={(event) => {
           setCitationOnly(event.target.checked); setPrepared(undefined)
         }}/> Verificar somente afirmações com citação explícita ou herdada</label>
@@ -212,7 +216,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
       </div>
       {prepared && <div className="stack">
         <h3>{prepared.title}</h3>
-        <CitationCoverage key={documentId} token={token} path={`/projects/${project.id}/documents/${documentId}/citations`}/>
+        <CitationCoverage key={documentId + prepared.body} initial={prepared.estimate.citation_check} token={token} path={`/projects/${project.id}/documents/${documentId}/citations`}/>
         <RunEstimate estimate={prepared.estimate}/>
         <button className="primary" disabled={Boolean(progress) || needsConsent} onClick={() => void queue()}>Iniciar análise da seção</button>
       </div>}

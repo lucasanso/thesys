@@ -5,13 +5,21 @@ import os
 import random
 import re
 import time
+from contextlib import nullcontext
+from functools import lru_cache
+from threading import BoundedSemaphore, Lock
 from urllib.parse import urlparse
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, Omit, OpenAI
 
 from .db import CHAT_RETENTION, db, dump, identifier
+from .evidence import quote_span
+from .telemetry import measure, record
+from .execution import CLAIM, env_int, save_terminal
+from . import provider_recovery
 
 LOG = logging.getLogger(__name__)
+REQUEST_LOCKS = tuple(Lock() for _ in range(64))
 PROMPT_VERSION = "2026-12-audit-2"
 MAX_OUTPUT = int(os.environ.get("LLM_MAX_OUTPUT", "8000"))
 MAX_INPUT = int(os.environ.get("LLM_MAX_INPUT", "36000"))
@@ -43,6 +51,31 @@ class Paused(RuntimeError):
 
 class ProviderError(Paused):
     code = "falha_provedor"
+
+
+class RetryLater(ProviderError):
+    code = "falha_transitoria"
+
+    def __init__(self, detail, delay):
+        super().__init__(detail)
+        self.delay = delay
+
+
+class ProviderWaiting(ProviderError):
+    code = "aguardando_provedor"
+
+
+class TechnicalFailure(Paused):
+    code = "falha_tecnica"
+
+
+class ContextFailure(TechnicalFailure):
+    code = "contexto_excedido"
+
+
+@lru_cache
+def request_slots(limit):
+    return BoundedSemaphore(limit)
 
 
 class InvalidJSON(Paused):
@@ -139,6 +172,16 @@ def inference_identity():
     return identity if enabled("LLM_REWRITE_CLAIMS", True) else (*identity, "literal-claims")
 
 
+def stage_identity(name):
+    endpoint = provider_endpoint()
+    extraction = name in {"claims", "rewrite_claims", "provider_health_claims"}
+    revision = "LLM_CLAIMS_MODEL_REVISION" if extraction and os.environ.get("LLM_CLAIMS_MODEL") else "LLM_MODEL_REVISION"
+    identity = [endpoint.geturl(), openai_routing(endpoint.hostname), settings(name), os.environ.get(revision, "")]
+    if extraction:
+        identity.append(enabled("LLM_REWRITE_CLAIMS", True))
+    return identity
+
+
 def legacy_inference_identity():
     routing = openai_routing(provider_endpoint().hostname)
     return None if any(routing) else inference_identity()[:4]
@@ -163,7 +206,10 @@ def not_found_reason(name, code, hostname):
 
 
 def cached_response(project, purpose, revision, payload, *, session=None):
-    identity = [project, purpose, revision, inference_identity(), payload]
+    stages = {"claims-by-span": "claims", "claim-anchors": "claims", "query-en": "query_translation",
+              "judgment": "judgment", "comparison": "judgment"}
+    identity = [project, purpose, revision,
+                stage_identity(stages[purpose]) if purpose in stages else inference_identity(), payload]
     if session is not None:
         identity.append(session)
     key = digest(identity)
@@ -220,9 +266,66 @@ def check_provider(project):
                       {"status": "ok"}, object_schema(status=expected), max_output=1024)
         if result != {"status": "ok"}:
             raise InvalidJSON()
+    provider_recovery.clear(provider_check_fingerprint())
 
 
-def call(project, run, name, instruction, payload, schema, *, max_output=None, page=None):
+def llm_stage(name):
+    return {"claims": "extracao_llm", "rewrite_claims": "reescrita_llm"}.get(name, "julgamento_llm")
+
+
+def valid_schema(value, schema):
+    expected = schema.get("type")
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if expected == "object":
+        if not isinstance(value, dict) or any(key not in value for key in schema.get("required", ())):
+            return False
+        properties = schema.get("properties", {})
+        if schema.get("additionalProperties") is False and value.keys() - properties.keys():
+            return False
+        return all(valid_schema(value[key], rule) for key, rule in properties.items() if key in value)
+    if expected == "array":
+        return isinstance(value, list) and len(value) <= schema.get("maxItems", len(value)) and all(
+            valid_schema(item, schema.get("items", {})) for item in value)
+    if expected == "string":
+        return isinstance(value, str) and (bool(value.strip()) or not schema.get("required_text"))
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected in {"number", "integer"}:
+        return type(value) in ({int, float} if expected == "number" else {int})
+    return True
+
+
+def valid_cache_response(value, schema, payload):
+    if not isinstance(value, dict) or not valid_schema(value, schema):
+        return False
+    if not all("claim" not in item or bool(item["claim"].strip()) for item in value.get("claims", []) if isinstance(item, dict)):
+        return False
+    evidence = value.get("evidence", [])
+    if "query" in value and not str(value["query"]).strip():
+        return False
+    if "evidence" in value and not evidence and value.get("verdict") not in {None, "indeterminada"}:
+        return False
+    sources = payload.get("sources", payload.get("cited_evidence", [])) if isinstance(payload, dict) else []
+    available = {item["chunk_id"]: item["text"] for item in sources
+                 if isinstance(item, dict) and "chunk_id" in item and "text" in item}
+    return not evidence or all(item.get("chunk_id") in available and
+                              quote_span(available[item["chunk_id"]], item.get("quote", "")) for item in evidence)
+
+
+def configure_request(project, run, name, instruction, payload, schema, *, max_output=None, page=None):
+    lock = nullcontext()
+    if CLAIM.get():
+        bucket = int(digest([project, name, instruction, payload, schema, max_output])[:8], 16) % len(REQUEST_LOCKS)
+        lock = REQUEST_LOCKS[bucket]
+    with lock, request_slots(env_int("LLM_CONCURRENCY", 4)):
+        return request(project, run, name, instruction, payload, schema, max_output=max_output, page=page)
+
+
+call = configure_request
+
+
+def request(project, run, name, instruction, payload, schema, *, max_output=None, page=None):
     parsed = provider_endpoint()
     key = os.environ.get("LLM_API_KEY", "").strip()
     selected, stage_limit, mode, reasoning = settings(name)
@@ -245,35 +348,56 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None, p
     serialized = IDENTIFIERS.sub("[identificador omitido]", dump(payload))
     upper_input = len(serialized.encode()) + len(instruction.encode()) + len(dump(schema).encode()) + 512
     if upper_input > MAX_INPUT:
-        raise Paused("O contexto excede o limite da API. Aumente o limite ou reduza o escopo.")
+        raise ContextFailure("O contexto excede o limite da API. Aumente o limite ou reduza o escopo.")
     output_limit = stage_limit if max_output is None else min(stage_limit, max_output)
     reserve = (upper_input * price_in + output_limit * price_out) / 1_000_000
     timeout = float(os.environ.get("LLM_TIMEOUT", "45")) + max(0, output_limit - 2400) / 100
     client = None
+    auditing = CLAIM.get()
+    health = name.startswith("provider_health")
+    # Only audit content uses the durable raw cache. Chat caches have session-specific retention.
+    fingerprint = provider_check_fingerprint() if auditing or health else None
     effort = (name in {"claims", "rewrite_claims"} or name.startswith("provider_health")) and reasoning
+    request_key = digest(["raw-audit-call-v2", project, stage_identity(name), name, instruction,
+                          serialized, schema, mode, output_limit, effort]) if auditing and not health else None
     for attempt in range(3):
         usage_id = identifier()
         with db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
             state = conn.execute("SELECT status FROM audits WHERE id=? AND project=?", (run, project)).fetchone()
             if state and state[0] != "running":
                 raise Paused("A execução foi interrompida antes da próxima chamada.")
             allowed = conn.execute("SELECT consent FROM projects WHERE id=?", (project,)).fetchone()
-            if not allowed or (not name.startswith("provider_health") and not allowed[0]):
+            if not allowed or (not health and not allowed[0]):
                 raise Paused("Autorize o envio de trechos na configuração do projeto.")
-            spent = conn.execute("""
-                SELECT coalesce(sum(CASE WHEN status IN ('pending','unknown') THEN reserved ELSE cost END),0)
-                       + (SELECT cost FROM retired_spend WHERE singleton=1)
-                FROM usage
-            """).fetchone()[0]
-            if spent + reserve > budget:
-                raise Paused("Orçamento da API esgotado para novas solicitações.")
+            if request_key:
+                saved = conn.execute("SELECT payload FROM cache WHERE key=? AND project=?", (request_key, project)).fetchone()
+                if saved:
+                    record("cache_llm", 0)
+                    return json.loads(saved[0])
+                if breaker := provider_recovery.blocked(fingerprint):
+                    raise ProviderWaiting(breaker["detail"])
+                audit, claim, _, _ = auditing
+                count = conn.execute("""SELECT attempts FROM claim_steps WHERE audit=? AND claim_id=?
+                                        AND step='chamadas_llm' AND key=''""", (audit, claim)).fetchone()
+                if count and count[0] >= env_int("MAX_ATTEMPTS_PER_CLAIM", 4):
+                    raise TechnicalFailure("O limite de chamadas desta afirmação foi atingido.")
             if client is None:
                 client = OpenAI(base_url=parsed.geturl(), api_key=key, timeout=timeout, max_retries=0,
                                 default_headers={"OpenAI-Organization": organization or Omit(),
                                                  "OpenAI-Project": provider_project or Omit()})
-            conn.execute("INSERT INTO usage(id,project,run,model,provider,reserved,status,step) VALUES (?,?,?,?,?,?,'pending',?)",
-                         (usage_id, project, run, selected, parsed.hostname, reserve, name))
+            with measure("espera_banco"):
+                inserted = conn.execute("""INSERT INTO usage(id,project,run,model,provider,reserved,status,step)
+                    SELECT ?,?,?,?,?,?,'pending',?
+                    WHERE ? + (SELECT coalesce(sum(CASE WHEN status IN ('pending','unknown') THEN reserved ELSE cost END),0)
+                               FROM usage) + (SELECT cost FROM retired_spend WHERE singleton=1) <= ?
+                      AND NOT EXISTS(SELECT 1 FROM audits WHERE id=? AND project=? AND status!='running')
+                      AND EXISTS(SELECT 1 FROM projects WHERE id=? AND (? OR consent=1))""",
+                     (usage_id, project, run, selected, parsed.hostname, reserve, name, reserve, budget, run, project,
+                      project, int(health))).rowcount
+                if not inserted:
+                    raise Paused("Sem orçamento para nova solicitação, consentimento revogado ou execução interrompida.")
+                if request_key:
+                    save_terminal(conn, audit, claim, "chamadas_llm", "running", None)
 
         started = time.monotonic()
         options = {"max_completion_tokens": output_limit}
@@ -294,6 +418,7 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None, p
                 ], **options,
             )
         except (APIStatusError, APIConnectionError) as exc:
+            record(llm_stage(name), time.monotonic() - started)
             status = getattr(exc, "status_code", None)
             code = getattr(exc, "code", None)
             normalized_code = code.casefold() if isinstance(code, str) else ""
@@ -313,7 +438,9 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None, p
                 if effort and parameter == "reasoning_effort":
                     effort = False
                     continue
-            if attempt == 2 or known_code in QUOTA_ERRORS or (status and status != 429 and status < 500):
+            transient = not status or status == 429 and known_code not in QUOTA_ERRORS or status >= 500
+            permanent = status in {401, 403, 404} or known_code in QUOTA_ERRORS
+            if attempt == 2 or permanent or (status and status != 429 and status < 500) or auditing:
                 if status is not None:
                     reason = (not_found_reason(name, normalized_code, parsed.hostname)
                               if status == 404 or known_code in NOT_FOUND_ERRORS else PROVIDER_ERRORS.get(known_code))
@@ -325,23 +452,53 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None, p
                     reason = "O provedor não respondeu dentro do tempo limite. Tente novamente em instantes."
                 else:
                     reason = "O Thesys não conseguiu se conectar ao provedor da API. Confira a rede e o endereço do provedor."
-                raise ProviderError(f"{reason} O progresso foi preservado.") from None
-            time.sleep(2 ** attempt + random.random())
+                detail = f"{reason} O progresso foi preservado."
+                if auditing:
+                    if permanent or transient:
+                        count = count[0] if request_key and count else 0
+                        delay = provider_recovery.retry_after(getattr(exc, "response", None).headers
+                                                              if getattr(exc, "response", None) is not None else {},
+                                                              min(30, 2 ** min(count, 5)) + random.random())
+                        opened = provider_recovery.failure(fingerprint, detail, permanent, delay=delay)
+                        if opened:
+                            raise ProviderWaiting(detail) from None
+                        raise RetryLater(detail, delay) from None
+                    if status == 413 or known_code == "context_length_exceeded":
+                        raise ContextFailure(detail) from None
+                    if status in {400, 422}:
+                        raise TechnicalFailure(detail) from None
+                raise ProviderError(detail) from None
+            with measure("espera_retry"):
+                time.sleep(2 ** attempt + random.random())
             continue
 
+        record(llm_stage(name), time.monotonic() - started)
         used = result.usage
         tokens_in = used.prompt_tokens if used else 0
         tokens_out = used.completion_tokens if used else 0
         cost = (tokens_in * price_in + tokens_out * price_out) / 1_000_000
-        with db() as conn:
-            conn.execute("UPDATE usage SET status=?,input=?,output=?,cost=?,latency=? WHERE id=?",
-                         ("recorded" if used else "unknown", tokens_in, tokens_out, cost,
-                          int((time.monotonic() - started) * 1000), usage_id))
         choice = next(iter(result.choices or ()), None)
         finish = getattr(choice, "finish_reason", None)
         reasoning_tokens = getattr(getattr(used, "completion_tokens_details", None), "reasoning_tokens", None)
         message = getattr(choice, "message", None)
         refusal = bool(getattr(message, "refusal", None))
+        parsed_result = None
+        if finish != "length" and not refusal and finish != "content_filter":
+            try:
+                parsed_result = parse_object(getattr(message, "content", None))
+            except InvalidJSON:
+                pass
+        cacheable = bool(request_key and valid_cache_response(parsed_result, schema, payload))
+        status = "unknown" if not used else "invalid" if request_key and not cacheable else "recorded"
+        with db() as conn:
+            conn.execute("UPDATE usage SET status=?,input=?,output=?,cost=?,latency=? WHERE id=?",
+                         (status, tokens_in, tokens_out, cost, int((time.monotonic() - started) * 1000), usage_id))
+            if cacheable:
+                conn.execute("""INSERT OR IGNORE INTO cache(key,project,payload)
+                                SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM projects WHERE id=? AND consent=1)""",
+                             (request_key, project, dump(parsed_result), project))
+        if auditing and not health:
+            provider_recovery.clear(fingerprint, only_closed=True)
         LOG.info("LLM %s", dump({"run_id": run, "page": page, "step": name, "finish_reason": finish,
                                 "completion_tokens": tokens_out, "reasoning_tokens": reasoning_tokens,
                                 "refusal": refusal, "response_mode": mode}))
@@ -349,4 +506,6 @@ def call(project, run, name, instruction, payload, schema, *, max_output=None, p
             raise Truncated()
         if refusal or finish == "content_filter":
             raise Refused()
-        return parse_object(getattr(message, "content", None))
+        if parsed_result is None:
+            raise InvalidJSON()
+        return parsed_result

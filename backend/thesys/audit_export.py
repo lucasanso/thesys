@@ -53,6 +53,24 @@ def report_sections(report):
     yield 1, "Relatório de auditoria Thesys"
     yield 0, f"Páginas processadas: {report['pages_processed']} de {report['pages_in_scope']}"
     yield 0, f"Modelo: {report.get('model') or 'análise local'}"
+    if profile := report.get("scope", {}).get("profile"):
+        yield 0, f"Modo de execução: {profile}"
+    if overlaps := report.get("literal_check"):
+        yield 2, "Coincidências literais"
+        yield 0, "Uma coincidência textual é um indício que exige avaliação humana."
+        for item in overlaps.get("excluded", []):
+            yield 0, f"{item['name']} foi excluído da comparação ({item['reason']})."
+        seen = defaultdict(list)
+        for overlap in overlaps.get("matches", []):
+            seen[overlap["source"]["name"]].append(overlap)
+        for title, matches in seen.items():
+            yield 3, title
+            for match in matches:
+                page = match.get("location", {}).get("page", "—")
+                label = "Risco de plágio" if match.get("risk") else "Coincidência literal"
+                portion = f" · {match['coverage']}% do parágrafo" if "coverage" in match else ""
+                yield 0, f"{label} · p. {page} · {match['words']} palavras{portion}"
+                yield 0, match["excerpt"]
     for verdict, count in report['metrics']['counts'].items():
         if count:
             yield 0, f"{verdict.capitalize()}: {count}"
@@ -74,6 +92,12 @@ def report_sections(report):
                 yield 0, f"Trecho original: {row['quote']}"
             for source in row['evidence']:
                 yield 0, f"{source['name']} · p. {source['page']}: {source['quote']}"
+            if alternative := row.get("alternative_support"):
+                yield 0, f"Sustentação alternativa ({alternative['verdict']}): {alternative['citation_reason']}"
+                for source in alternative["evidence"]:
+                    yield 0, f"{source['name']} · p. {source['page']}: {source['quote']}"
+            if row.get("official_url"):
+                yield 0, row["official_url"]
             if row['review']:
                 yield 0, f"Revisão humana ({row['review']['verdict']}): {row['review']['note']}"
 

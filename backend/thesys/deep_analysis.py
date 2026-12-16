@@ -1,11 +1,11 @@
 """Verify extracted claims against the project's article library."""
 from .audit import fit, indeterminate, normalize
-from .citations import resolve_sources
+from .execution import CLAIM, claim_profile, step
 from .comparison import CAUSAL_CLAIM, compare_batch, find_documented_limit
 from .confidence import estimate_confidence
 from .evidence import NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
-from .judgment import verify_uncited
-from .llm import Paused
+from .judgment import citation_sources, official_reference, unresolved_citation, verify_uncited
+from .llm import Paused, ProviderError, TechnicalFailure, inference_identity
 from .retrieval import query_embedding_scope, retrieve
 
 VERSION = "deep-analysis-1"
@@ -69,8 +69,7 @@ def analyze_claim(run, claim):
     citation = claim["citation"]
     if not citation and corpus:
         return verify_uncited(run, claim)
-    cited, unresolved = resolve_sources(citation, run.get("bibliography_entries", run["bibliography"]), corpus,
-                                        choices=run.get("scope", {}).get("citation_choices")) if citation else ([], [])
+    cited, unresolved = citation_sources(run, citation) if citation else ([], [])
     ambiguous = any(state == "ambígua" for _, state, _ in unresolved)
     citation_status = ("localizada" if cited else "ambígua" if ambiguous else "não localizada") if citation else "sem citação"
     claim = {**claim, "citation_status": citation_status, "citation_documents": cited}
@@ -78,13 +77,7 @@ def analyze_claim(run, claim):
     query = claim["claim"]
     search_query = query if query == claim["quote"] else f"{query}\n{claim['quote']}"
     if citation and not cited:
-        related = retrieve(run["project"], search_query, all_ids, 60, 6, allow_lexical_fallback=True,
-                           passage_size=1400, unrestricted=True) if all_ids else []
-        reason = "Há mais de um artigo possível para esta citação." if ambiguous else "O artigo citado não está identificado na biblioteca."
-        action = "Escolha o artigo na conferência de referências." if ambiguous else "Importe o artigo citado na Biblioteca."
-        finding = indeterminate(claim, reason)
-        return {**finding, "verdict": "indeterminada" if ambiguous else SOURCE_UNAVAILABLE, "recommendation": action,
-                "complementary": [{key: row[key] for key in ("document", "name", "page", "format") if key in row} for row in related]}
+        return unresolved_citation(run, claim, unresolved)
     ids = cited
     if not ids:
         return indeterminate(claim, "A biblioteca do projeto não tem artigos disponíveis para verificar a afirmação.")
@@ -94,8 +87,9 @@ def analyze_claim(run, claim):
         search = search_query
         if causal and len(cited) == 1:
             search += " causalidade desenho observacional causal inference observational design"
-        rows = retrieve(run["project"], search, ids, candidate_limit, limit,
-                        allow_lexical_fallback=True, passage_size=1400)
+        rows = step("evidencias_recuperadas", [run.get("index_identity"), search, ids, candidate_limit, limit],
+                    lambda: retrieve(run["project"], search, ids, candidate_limit, limit,
+                                     allow_lexical_fallback=True, passage_size=1400))
         usable = [row for row in rows if not row["review"]]
         return fit(prioritize_sources(usable) if len(ids) > 1 else usable, budget=6800, query=search)
 
@@ -107,9 +101,12 @@ def analyze_claim(run, claim):
 
     def compare(evidence, *, second_reading=False, tiebreak=False):
         context = {**run, "current_page": claim.get("location", {}).get("page")}
-        result = compare_batch(context, query, evidence, purpose="deep_analysis", second_reading=second_reading,
-                               target_excerpt=None if original_excerpt else claim["quote"],
-                               **({"tiebreak": True} if tiebreak else {}))
+        stage = "desempate" if tiebreak else "segunda_leitura" if second_reading else "primeira_leitura"
+        result = step(stage, [inference_identity(), run.get("prompt"), query, claim["quote"], evidence, original_excerpt],
+                      lambda: compare_batch(context, query, evidence, purpose="deep_analysis", second_reading=second_reading,
+                                            target_excerpt=None if original_excerpt else claim["quote"],
+                                            **({"tiebreak": True} if tiebreak else {})),
+                      accept=lambda value: value["verdict"] != "indeterminada")
         uses_citation = any(item["document"] in cited for item in result["evidence"])
         return weigh_evidence(result, uses_citation)
 
@@ -142,6 +139,8 @@ def analyze_claim(run, claim):
             try:
                 third = compare(expanded, tiebreak=True)
                 attempts.append(third)
+            except (ProviderError, TechnicalFailure):
+                raise
             except Paused:
                 third = None
             readings = [{key: item[key] for key in ("verdict", "rationale", "scope_match")} for item in attempts]
@@ -169,7 +168,10 @@ def analyze_claim(run, claim):
     requires_review = bool(judgment["needs_review"] or missing_information or (used and not used_citation))
     complementary = {row["document"]: {key: row[key] for key in ("document", "name", "page", "format")}
                      for row in rows if row["document"] not in used}
-    return {**claim, **judgment, **({"readings": readings} if readings else {}), "missing_information": missing_information,
+    deferred = CLAIM.get() is not None and claim_profile() != "rigoroso" and any(doc["id"] not in cited for doc in corpus)
+    return {**claim, **judgment, **official_reference(run, claim, cited),
+            **({"readings": readings} if readings else {}), "missing_information": missing_information,
+            "complementary_pending": deferred,
             "assessment": "análise assistida", "severity": "revisão" if verdict != "sustentada" or requires_review else "baixa",
             "needs_review": requires_review or verdict != "sustentada", "complementary": list(complementary.values()),
             "confidence": estimate_confidence(verdict, judgment["evidence"], cited=used_citation,

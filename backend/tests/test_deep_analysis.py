@@ -109,7 +109,7 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         if retry_started or unaffected in payload["thesis_excerpt"][0]["text"]:
             return {"claims": [{"claim": payload["thesis_excerpt"][0]["text"], "first_span": "1", "last_span": "1",
                                 "citation": ""}]}
-        if len(attempts) == 1:
+        if payload["thesis_excerpt"][0]["text"].startswith("A taxa"):
             return {"claims": [invalid]}
         return {"claims": [{"claim": valid, "first_span": "1", "last_span": "1", "citation": "Autor inexistente, 2020"},
                            invalid]}
@@ -146,7 +146,7 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         assert client.get(report + "/results").json()["status"] == "paused"
         assert client.post(report + "/resume").status_code == 202 and worker.process_once()
         result = client.get(report + "/results").json()
-        assert result["status"] == "completed" and result["pages_processed"] == 3
+        assert result["status"] == "concluida_com_pendencias" and result["pages_processed"] == 3
         assert len(attempts) == 3
         pending = [row for row in result["results"] if row.get("extraction_status") == "localizacao_nao_confirmada"]
         assert {row["location"]["page"] for row in pending} == {2}

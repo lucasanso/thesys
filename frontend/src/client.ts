@@ -12,26 +12,39 @@ export const citationOrigins = {
 export type CitationOrigin = keyof typeof citationOrigins
 export type Project = {id: string; name: string; consent: number}
 export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string;
-  format?: 'pdf' | 'txt' | 'docx'; start?: number; end?: number; rerank_score?: number}
+  format?: 'pdf' | 'txt' | 'docx' | 'html'; start?: number; end?: number; rerank_score?: number}
 export type Confidence = {score: number | null; level: string; factors: string[]; method: string}
 export type LiteralOverlap = {excerpt: string; words: number; start: number; end: number; quoted: boolean; source: Source;
+  type?: string; risk?: boolean; coverage?: number;
   location?: {document: string; page: number; start: number; end: number}}
+export const libraryKinds = {
+  article: 'Artigo científico', relatorio_institucional: 'Relatório institucional',
+  documento_oficial: 'Documento oficial', pagina_web: 'Página web', livro: 'Livro',
+} as const
+export type LibraryKind = keyof typeof libraryKinds
+export function isLibraryDocument(document: Document) { return Object.hasOwn(libraryKinds, document.kind) }
+export const profiles = {rapido: 'Rápido', padrao: 'Padrão', rigoroso: 'Rigoroso'} as const
 export type Document = {
-  id: string; name: string; kind: 'article' | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
-  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; ocr_pages?: number[]; ocr_engine?: 'rocm' | 'tesseract'; language?: 'pt' | 'en' | 'und' }
+  id: string; name: string; kind: LibraryKind | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx' | 'html'; status: string; error?: string
+  metadata: {url?: string; own_work?: boolean; title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; ocr_pages?: number[]; ocr_engine?: 'rocm' | 'tesseract'; language?: 'pt' | 'en' | 'und' }
 }
 export type PageRange = {first: number; last: number}
 export type ThesisSection = {id: string; title: string; ranges: PageRange[]}
 export type Run = {
   id: string; status: string; scope: {first: number; last: number; chapter: string; paragraph_first: number; paragraph_last: number;
-    mode?: 'analysis' | 'deep'; source_pages?: number; source_batches?: number;
+    mode?: 'analysis' | 'deep'; profile?: keyof typeof profiles; source_pages?: number; source_batches?: number;
     material_kind?: 'thesis' | 'article' | 'other'; language?: 'pt' | 'en' | 'und'; section?: ThesisSection}
+  progress?: {stage: string; processed: number; total: number | null; total_estimated: boolean;
+    remaining_seconds: number | null; paused_seconds: number; current_pause_seconds: number}
   document: string; next_part: number; total: number; error?: string; created: string; model: string; corpus_size: number
 }
 export type Finding = {
   claim_id: string; claim: string; quote: string; verdict: Verdict; rationale: string;
   location: {page: number; document: string; start?: number; end?: number}
   issue_types: string[]; recommendation: string; evidence: Source[]; citation: string; complementary: Source[]
+  complementary_pending?: boolean; official_url?: string; processing_status?: string;
+  citation_diagnostics?: {citation: string; reason: string}[];
+  alternative_support?: {verdict: Verdict; evidence: Source[]; citation_reason: string};
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]; citation_status?: string
   citation_origin?: CitationOrigin; citation_reason?: string; citation_mention?: string
   citation_location?: {page: number; start: number; end: number}
@@ -55,8 +68,9 @@ export type Report = Run & {
     iff_by_origin?: Partial<Record<CitationOrigin, number | null>>; attribution_rate?: number | null;
     indeterminate_reasons?: {code: string; label: string; count: number}[]}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
-  usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}
-  literal_check?: {checked_parts: number; matches: LiteralOverlap[]}
+  usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number; reserved_usd?: number; failed_calls?: number}
+  literal_check?: {checked_parts: number; matches: LiteralOverlap[]; excluded?: {document: string; name: string; reason: string}[]}
+  unlocated_citations?: {reasons: Record<string, number>; frequent: [string, number][]; claims_with_citation: number; claims_with_source: number}
   comparison?: {verdict: Verdict; confidence: Confidence}
   sources?: {id: string; name: string; pages: number}[]
   articles?: (Source & {title?: string; doi?: string})[]
@@ -64,11 +78,11 @@ export type Report = Run & {
   technical_health?: {affected_parts: number; percentage: number; alert: boolean; issues: Record<string, number>}
   pilot?: Pilot
 }
-export type CitationCheck = {counts: {located: number; ambiguous: number; missing: number}; truncated: boolean;
-  pending: {citation: string; pages: number[]; status: 'ambiguous' | 'missing'; candidates: {id: string; name: string}[]}[];
+export type CitationCheck = {counts: {located: number; ambiguous: number; missing: number}; truncated: boolean; coverage_percent?: number | null;
+  pending: {citation: string; pages: number[]; status: 'ambiguous' | 'missing'; reason?: string; candidates: {id: string; name: string}[]}[];
   bibliography?: Partial<BibliographyAvailability> & {entries: number; missing_count: number; unused_count: number; dois: string[]; unused: string[];
     missing: {citation: string; pages: number[]}[]; mismatches: {citation: string; reason: string; suggestion: string}[]} | null}
-export type Estimate = {parts: number; sample: number; seconds: number | null; cost_usd: number | null}
+export type Estimate = {parts: number; sample: number; seconds: number | null; cost_usd: number | null; citation_check?: CitationCheck}
 export type Pilot = {conclusive_reviewed: number; sample: number; ece_sample: number; completed: boolean;
   metrics: Record<string, {value: number | boolean | null; target: number | boolean; direction: 'max' | 'min'; passed: boolean | null}>;
   record: {manual_seconds: number; tool_seconds: number; citations_present: number; citations_correct: number;

@@ -288,7 +288,7 @@ def test_missing_cited_source_never_uses_a_complementary_article_as_a_verdict(mo
     monkeypatch.setattr(deep_analysis, 'compare_batch', lambda *args, **kwargs: pytest.fail('Outro artigo foi enviado ao juiz'))
     finding = deep_analysis.analyze_claim({'project': 'x', 'bibliography': '', 'corpus': [{'id': 'other', 'metadata': {}}]},
                                          {'claim': 'O grupo melhorou.', 'quote': 'O grupo melhorou (Silva, 2020).', 'citation': 'Silva, 2020'})
-    assert finding['verdict'] == 'fonte não disponível' and finding['complementary'] == [related] and not finding['evidence']
+    assert finding['verdict'] == 'fonte não disponível' and not finding['evidence'] and 'alternative_support' not in finding
 
 
 def test_indeterminate_without_literal_evidence_keeps_the_models_specific_reason(monkeypatch):

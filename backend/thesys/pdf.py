@@ -72,7 +72,9 @@ def layout_features(page, blocks):
     if not sizes:
         return {}
     body_size = median(sizes)
-    markers, notes, headings, captions = [], [], [], []
+    markers, notes, headings, captions, quotes, margins = [], [], [], [], [], []
+    body_margin = median(block[0] for block in blocks if block[6] == 0)
+
     offset = 0
     for block in blocks:
         if block[6] != 0:
@@ -101,6 +103,11 @@ def layout_features(page, blocks):
                     and spans and all(span["flags"] & pymupdf.TEXT_FONT_BOLD for span in spans)
                     and median(span["size"] for span in spans) >= body_size * 1.08):
                 headings.append({"start": offset, "title": text})
+        if (spans and len(text.split()) >= 15 and block[0] - body_margin >= 24
+                and median(span["size"] for span in spans) <= body_size * .92):
+            quotes.append({"start": offset, "end": offset + len(text)})
+        if block[3] < page.rect.y0 + page.rect.height * .07 or block[1] > page.rect.y0 + page.rect.height * .94:
+            margins.append({"start": offset, "end": offset + len(text)})
         if CAPTION.match(text):
             captions.append({"start": offset, "end": offset + len(text), "text": text[:600], "bbox": block[:4]})
         offset += len(text) + 2
@@ -112,7 +119,7 @@ def layout_features(page, blocks):
             if matches:
                 rows = [" | ".join(" ".join(cell.split()) if cell else "" for cell in row) for row in table.extract()]
                 tables.append({"start": matches[0][0], "end": matches[0][1], "text": "\n".join(rows)[:2400]})
-    return {"superscripts": markers, "footnotes": notes, "headings": headings, "tables": tables,
+    return {"superscripts": markers, "footnotes": notes, "headings": headings, "tables": tables, "quotes": quotes, "margins": margins,
             "captions": [{key: value for key, value in item.items() if key != "bbox"} for item in captions]}
 
 

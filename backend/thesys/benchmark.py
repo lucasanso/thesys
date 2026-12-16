@@ -36,16 +36,17 @@ def interval(samples):
 def score(items):
     hits = [item["recall"] for item in items if item["recall"] is not None]
     top_eight = [item["recall_at_8"] for item in items if item.get("recall_at_8") is not None]
+    top_three = [item["hit_at_3"] for item in items if item.get("hit_at_3") is not None]
     pairs = [(item["verdict"], item["prediction"]) for item in items]
     macro, contradiction, supported = classification(pairs)
     undecided = sum(item["prediction"] == "indeterminada" for item in items) / len(items) if items else None
     return (sum(hits) / len(hits) if hits else None, sum(top_eight) / len(top_eight) if top_eight else None, macro,
-            contradiction, supported, undecided)
+            contradiction, supported, undecided, sum(top_three) / len(top_three) if top_three else None)
 
 
 def aggregate(items):
     names = ("recall_at_20", "recall_at_8", "macro_f1", "contradiction_precision", "supported_precision",
-             "indeterminate_rate")
+             "indeterminate_rate", "hit_at_3")
     rng = random.Random(4680)
     by_group = {}
     for item in items:
@@ -62,6 +63,7 @@ def aggregate(items):
     for name in ("claim_extracted", "citation_detected", "source_resolved"):
         sample = [item[name] for item in items if item.get(name) is not None]
         stages[name] = {"sample": len(sample), "rate": sum(sample) / len(sample) if sample else None}
+    measured = score(items)
     return {"sample": len(items), "retrieval_sample": sum(item["recall"] is not None for item in items), "stages": stages,
             "groups": len(groups), "missing_predictions": sum(item["prediction"] is None for item in items),
             "confidence_bands": bands, "fallback_rate": sum(bool(item.get("fallback")) for item in items) / len(items) if items else None,
@@ -69,11 +71,11 @@ def aggregate(items):
                                                   if item["prediction"] == "indeterminada")),
             "ece": expected_error([(item["confidence"] / 100, item["prediction"] == item["verdict"])
                                    for item in items if item.get("confidence") is not None]),
-            "metrics": {name: {"value": score(items)[index], "ci_95": interval([draw[index] for draw in draws])}
+            "metrics": {name: {"value": measured[index], "ci_95": interval([draw[index] for draw in draws])}
                         for index, name in enumerate(names)}}
 
 
-def run_benchmark(project, annotation, *, calibrate=False):
+def run_benchmark(project, annotation, *, calibrate=False, search="annotated"):
     with db() as conn:
         run = conn.execute("SELECT corpus,status FROM audits WHERE id=? AND project=?",
                            (annotation["audit"], project)).fetchone()
@@ -97,7 +99,9 @@ def run_benchmark(project, annotation, *, calibrate=False):
         if item["verdict"] not in CLASSES:
             raise ValueError(f"Classificação inválida: {item['verdict']}")
         explicit = item.get("cited_documents", [])
-        unrestricted = item.get("unrestricted", not explicit)
+        if search == "cited" and not explicit:
+            continue
+        unrestricted = search == "unrestricted" or search == "annotated" and item.get("unrestricted", not explicit)
         docs = sorted(document_ids) if unrestricted else explicit
         expected = {(page["document"], page["page"]) for page in item["evidence"]}
         if set(explicit) - document_ids or any(doc not in docs for doc, _ in expected):
@@ -108,6 +112,8 @@ def run_benchmark(project, annotation, *, calibrate=False):
                               unrestricted=unrestricted) if expected else []
         locations = {(row["document"], row["page"]) for row in candidates}
         first_pages = {(row["document"], row["page"]) for row in candidates[:8]}
+        top_documents = list(dict.fromkeys(row["document"] for row in candidates))[:3]
+        hit_at_3 = bool(set(top_documents) & {doc for doc, _ in expected}) if expected and unrestricted else None
         prediction = predictions.get(item.get("claim_id"), {})
         anchor = item.get("target")
         if not prediction and anchor:
@@ -119,7 +125,7 @@ def run_benchmark(project, annotation, *, calibrate=False):
         if origin is not None and origin not in CITATION_ORIGINS:
             raise ValueError(f"Origem de citação inválida: {origin}")
         confidence = prediction.get("confidence", {})
-        cases.append({**item, "recall": len(locations & expected) / len(expected) if expected else None,
+        cases.append({**item, "search": "unrestricted" if unrestricted else "cited", "hit_at_3": hit_at_3, "recall": len(locations & expected) / len(expected) if expected else None,
                       "recall_at_8": len(first_pages & expected) / len(expected) if expected else None,
                       "prediction": prediction.get("verdict"), "confidence": confidence.get("score"),
                       "claim_extracted": bool(prediction and quote_span(prediction.get("quote", ""), anchor["quote"])) if anchor else None,
@@ -137,7 +143,7 @@ def run_benchmark(project, annotation, *, calibrate=False):
                 "revision": os.environ.get("LLM_MODEL_REVISION", "")}
     subsets = {}
     for item in cases:
-        for field in ("language", "type", "citation_origin"):
+        for field in ("search", "language", "type", "citation_origin"):
             if field in item:
                 subsets.setdefault(f"{field}:{item[field]}", []).append(item)
     return {"overall": aggregate(cases), "subsets": {label: aggregate(items) for label, items in subsets.items()}}
@@ -191,6 +197,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project")
     parser.add_argument("annotations", type=Path, nargs="?")
+    parser.add_argument("--search", choices=("annotated", "cited", "unrestricted"), default="annotated")
     parser.add_argument("--max-fallback", type=float)
     parser.add_argument("--max-ece", type=float)
     parser.add_argument("--min-recall-at-8", type=float)
@@ -210,7 +217,7 @@ def main():
         return
     if args.annotations is None:
         parser.error("indique um arquivo de anotações ou --from-reviews")
-    result = run_benchmark(args.project, json.loads(args.annotations.read_text()), calibrate=args.calibrate)
+    result = run_benchmark(args.project, json.loads(args.annotations.read_text()), calibrate=args.calibrate, search=args.search)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if args.calibrate:
         raise SystemExit(0 if result["ece"] <= .10 else 1)

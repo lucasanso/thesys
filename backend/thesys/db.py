@@ -137,6 +137,9 @@ def initialize():
         CREATE VIRTUAL TABLE IF NOT EXISTS lexical USING fts5(
             id UNINDEXED, project UNINDEXED, text, tokenize='unicode61 remove_diacritics 2'
         );
+        CREATE VIRTUAL TABLE IF NOT EXISTS article_summaries USING fts5(
+            document UNINDEXED, project UNINDEXED, text, tokenize='unicode61 remove_diacritics 2'
+        );
         CREATE TABLE IF NOT EXISTS audits (
             id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
             document TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, scope TEXT NOT NULL,
@@ -154,6 +157,35 @@ def initialize():
             audit TEXT NOT NULL REFERENCES audits ON DELETE CASCADE,
             part INTEGER NOT NULL, payload TEXT NOT NULL, drafts TEXT,
             PRIMARY KEY(audit, part)
+        );
+        CREATE TABLE IF NOT EXISTS project_institutions (
+            project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+            aliases TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS claim_steps (
+            audit TEXT NOT NULL REFERENCES audits ON DELETE CASCADE,
+            claim_id TEXT NOT NULL, step TEXT NOT NULL, key TEXT NOT NULL,
+            status TEXT NOT NULL, payload TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+            updated REAL NOT NULL, not_before REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY(audit,claim_id,step,key)
+        );
+        CREATE INDEX IF NOT EXISTS claim_steps_due ON claim_steps(audit,status,not_before);
+        CREATE TABLE IF NOT EXISTS audit_activity (
+            audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE,
+            status TEXT NOT NULL, since REAL NOT NULL, active REAL NOT NULL DEFAULT 0,
+            paused REAL NOT NULL DEFAULT 0, stage TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS provider_breakers (
+            fingerprint TEXT PRIMARY KEY, failures INTEGER NOT NULL, first_failure REAL NOT NULL,
+            opened REAL, probe_at REAL, detail TEXT NOT NULL, permanent INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS inference_cache (
+            key TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            payload TEXT NOT NULL, created REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS inference_cache_age ON inference_cache(created);
+        CREATE TABLE IF NOT EXISTS job_heartbeats (
+            lane TEXT NOT NULL, job TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(lane,job)
         );
         CREATE TABLE IF NOT EXISTS audit_bibliography (
             audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE, entries TEXT NOT NULL

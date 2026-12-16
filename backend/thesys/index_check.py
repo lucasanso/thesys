@@ -8,6 +8,7 @@ import json
 import os
 from collections import Counter
 
+from .library import SOURCE_KIND_SQL
 from .db import db
 from .retrieval import COLLECTION, EMBEDDING, REFERENCES, semantic_ids, vector_client
 
@@ -46,8 +47,8 @@ def probe(project, document, rows):
 
 def check_project(project, out):
     with db() as conn:
-        documents = conn.execute("""SELECT id, name, status, error, metadata FROM documents
-                                    WHERE project=? AND kind='article' ORDER BY name""", (project,)).fetchall()
+        documents = conn.execute(f"""SELECT id, name, status, error, metadata FROM documents
+                                    WHERE project=? AND kind IN {SOURCE_KIND_SQL} ORDER BY name""", (project,)).fetchall()
         stats = {}
         for doc in documents:
             pages = conn.execute("SELECT number, review, length(text) AS size, text FROM pages WHERE document=?",

@@ -1,3 +1,5 @@
+import {isLibraryDocument, libraryKinds, profiles, type LibraryKind} from './client'
+import {citationReasons} from './CitationCoverage'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -24,7 +26,17 @@ import { LibraryCoverage } from './CitationCoverage'
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const stateLabels: Record<string, string> = {
   queued: 'Na fila', running: 'Em andamento', ready: 'Disponível', completed: 'Concluída',
+  aguardando_provedor: 'Aguardando o provedor', retry_wait: 'Aguardando nova tentativa',
+  concluida_com_pendencias: 'Concluída com pendências',
   cancelling: 'Cancelando', cancelled: 'Cancelada', paused: 'Pausada', failed: 'Falhou',
+}
+const activeAuditStates = ['queued', 'running', 'aguardando_provedor', 'retry_wait']
+const auditStageLabels: Record<string, string> = {extracao_llm: 'Extração de afirmações', julgamento_llm: 'Verificação de afirmações'}
+const overlapLabels: Record<string, string> = {
+  citacao_direta_marcada: 'Citação direta com crédito',
+  citacao_literal_com_credito: 'Citação com crédito. Marque a citação direta',
+  linguagem_padrao: 'Linguagem padrão', coincidencia_sem_credito: 'Coincidência sem crédito',
+  coincidencia_extensa: 'Coincidência extensa sem crédito',
 }
 const activeDocumentStates = ['queued', 'running', 'cancelling']
 const primaryTabs = [
@@ -90,10 +102,11 @@ function LiteralRisk({overlap, open, showThesis}: {
   overlap: LiteralOverlap; open: (source: Source) => void; showThesis?: (finding: ThesisLocation) => void
 }) {
   const location = overlap.location
-  const label = overlap.quoted ? quotedOverlap : plagiarismRisk
+  const label = overlap.type ? overlap.risk ? plagiarismRisk : 'Coincidência literal' : overlap.quoted ? quotedOverlap : plagiarismRisk
   return <div className="literal-risk" data-analysis={label}>
     <strong>{label}</strong>
-    <p>{overlap.words} palavras consecutivas coincidem com um artigo da biblioteca. Confira a atribuição no original.</p>
+    {overlap.type && <p>{overlapLabels[overlap.type]}</p>}
+    <p>{overlap.words} palavras consecutivas{overlap.coverage !== undefined && ` · ${percent(overlap.coverage)} do parágrafo`}. Confira a atribuição no original.</p>
     <blockquote>{overlap.source.quote}</blockquote>
     <SourceLink source={overlap.source} open={open}/>
     {location && showThesis && <button className="text-button" onClick={() => showThesis({location, quote: overlap.excerpt})}>
@@ -101,6 +114,26 @@ function LiteralRisk({overlap, open, showThesis}: {
     </button>}
   </div>
 }
+function ComplementarySources({audit, claim, token, open}: {audit: string; claim: string; token: string; open: (source: Source) => void}) {
+  const [sources, setSources] = useState<Source[]>()
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  async function load() {
+    if (sources || loading) return
+    setLoading(true); setError('')
+    try { setSources(await json(`/audits/${audit}/results/${claim}/complementary`, token)) }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Falha ao buscar leituras complementares.') }
+    finally { setLoading(false) }
+  }
+  return <details onToggle={(event) => { if (event.currentTarget.open) void load() }}>
+    <summary>Leituras complementares</summary>
+    {loading && <p role="status">Buscando fontes…</p>}
+    {error && <p role="alert">{error}</p>}
+    {sources?.map((item) => <SourceLink key={item.document + item.page} source={item} open={open}/>)}
+    {sources?.length === 0 && <p>Nenhuma leitura complementar encontrada.</p>}
+  </details>
+}
+
 function Panel({children, title, description, action}: {children: ReactNode; title: string; description?: string; action?: ReactNode}) {
   return <section className="panel"><div className="panel-head"><div><h2>{title}</h2>{description && <p>{description}</p>}</div>{action}</div>{children}</section>
 }
@@ -146,9 +179,9 @@ function App() {
   const current = useRef({project: '', run: '', session: 0, documentsRequest: 0, runsRequest: 0, reportRequest: 0})
   const project = projects.find((item) => item.id === projectId)
   const [documentSource, setDocumentSource] = useState<{name: string; text: string; page: number; chat?: boolean}>()
-  const reportNeedsPolling = !report || ['queued', 'running'].includes(report.status)
+  const reportNeedsPolling = !report || activeAuditStates.includes(report.status)
   const documentWork = documents.some((doc) => activeDocumentStates.includes(doc.status))
-  const auditWork = runs.some((run) => run.status === 'queued' || run.status === 'running')
+  const auditWork = runs.some((run) => activeAuditStates.includes(run.status))
 
   const fail = useCallback((failure: unknown) => {
     setError(failure instanceof Error ? failure.message : 'Não foi possível concluir a operação.')
@@ -311,7 +344,7 @@ function App() {
   const chatOpen = Boolean(project && tab === 'chat')
   const refreshError = ['overview', 'library', 'audit', 'deep', 'revisions'].includes(tab) ? documentsRefreshError : undefined
   const auditRefreshError = tab === 'overview' || tab === 'audit' ? runsRefreshError : undefined
-  const articleCount = documents.filter((item) => item.kind === 'article' && item.status === 'ready').length
+  const articleCount = documents.filter((item) => isLibraryDocument(item) && item.status === 'ready').length
   function navigate(target: Tab) {
     if (target === 'audit' || tab === 'audit') closeRun()
     setTab(target); setError('')
@@ -372,7 +405,7 @@ function App() {
           }}/>
         : !project ? <section className="empty large"><Mark/><h1>Seu espaço de pesquisa</h1><p>Crie um projeto para organizar suas fontes e auditar a tese.</p><button className="primary" onClick={() => setNewProject(true)}><Plus size={17}/> Criar projeto</button></section>
         : tab === 'overview' ? <Overview project={project} documents={documents} runs={runs} go={navigate} openRun={openRun}/>
-        : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reloadDocuments} fail={fail} open={setSource}
+        : tab === 'library' ? <Library key={projectId} project={project} documents={documents} token={token} refresh={reloadDocuments} fail={fail} open={openChatSource}
           upload={pdfUploads[projectId]} importPdfs={importPdfs}
           compare={() => navigate('revisions')}/>
         : tab === 'chat' ? <Chat key={projectId} project={project} token={token} fail={fail} open={openChatSource}/>
@@ -446,6 +479,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const [message, setMessage] = useState('')
   const [entryMode, setEntryMode] = useState<'pdf' | 'text'>('pdf')
   const [shownLanguage, setShownLanguage] = useState('')
+  const [shownKind, setShownKind] = useState('')
   const [shownStatus, setShownStatus] = useState('')
   const [savingText, setSavingText] = useState(false)
   const [fileCount, setFileCount] = useState(0)
@@ -454,7 +488,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const searchInput = useRef<HTMLInputElement>(null)
   // The document list is the knowledge base: only reference articles. Material sent for analysis and thesis
   // versions stay out of it (thesis versions are reached through "Comparar versões").
-  const library = documents.filter((doc) => doc.kind === 'article')
+  const library = documents.filter(isLibraryDocument)
   const pdfCounts = new Map<string, number>()
   for (const doc of documents) {
     if (doc.format === 'pdf') pdfCounts.set(doc.status, (pdfCounts.get(doc.status) ?? 0) + 1)
@@ -464,9 +498,9 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const busy = savingText || Boolean(uploadProgress)
   const tooManyFiles = fileCount > maxLibraryPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
-  const filtersActive = Boolean(query.length || shownLanguage || shownStatus)
+  const filtersActive = Boolean(query.length || shownLanguage || shownStatus || shownKind)
   const options = library.filter((doc) =>
-    (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) && (!shownStatus || doc.status === shownStatus) &&
+    (!shownKind || doc.kind === shownKind) && (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) && (!shownStatus || doc.status === shownStatus) &&
     [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, String(doc.metadata.year ?? '')].some((field) => {
       const normalized = searchForm(field ?? '')
       return query.every((word) => normalized.includes(word))
@@ -494,7 +528,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   }
 
   function clearFilters() {
-    setFilter(''); setShownLanguage(''); setShownStatus('')
+    setFilter(''); setShownLanguage(''); setShownStatus(''); setShownKind('')
     searchInput.current?.focus()
   }
 
@@ -519,8 +553,10 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
       </div>
       {entryMode === 'pdf' ?
         <form className="stack" onSubmit={importDocs}>
-          <label>Tipo de documento<select name="kind" value={kind} disabled={busy || pendingPdfs > 0} onChange={(e) => setKind(e.target.value)}><option value="article">Artigos científicos</option><option value="thesis">Tese</option></select></label>
-          <label>Arquivos PDF<input type="file" name="files" accept=".pdf,application/pdf" multiple required
+          <label>Tipo de documento<select name="kind" value={kind} disabled={busy || pendingPdfs > 0} onChange={(e) => setKind(e.target.value)}><option value="article">Artigos científicos</option>{Object.entries(libraryKinds).filter(([value]) => value !== 'article').map(([value, label]) =>
+            <option value={value} key={value}>{label}</option>)}<option value="thesis">Tese</option></select></label>
+          <label>{kind === 'pagina_web' ? 'Arquivos PDF ou HTML' : 'Arquivos PDF'}<input type="file" name="files"
+            accept={kind === 'pagina_web' ? '.pdf,.html,.htm,application/pdf,text/html' : '.pdf,application/pdf'} multiple required
             disabled={busy || pendingPdfs > 0} aria-invalid={tooManyFiles} aria-describedby="upload-limit"
             onChange={(event) => setFileCount(event.currentTarget.files?.length ?? 0)}/></label>
           <small id="upload-limit">Até {maxLibraryPdfs} PDFs por lote.</small>
@@ -532,7 +568,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
             {pendingPdfs} {pendingPdfs === 1 ? 'PDF pendente' : 'PDFs pendentes'}. Aguarde o processamento para enviar outro lote.
           </p>}
           <button className="primary" disabled={busy || pendingPdfs > 0 || tooManyFiles}>
-            <Upload size={16}/>{uploadProgress ? 'Enviando…' : 'Importar PDFs'}
+            <Upload size={16}/>{uploadProgress ? 'Enviando…' : kind === 'pagina_web' ? 'Importar arquivos' : 'Importar PDFs'}
           </button>
         </form>
       :
@@ -561,6 +597,9 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
       <div className="library-filters" role="group" aria-label="Filtros da biblioteca">
       <input ref={searchInput} type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo"
         value={filter} onChange={(e) => setFilter(e.target.value)}/>
+      <select aria-label="Filtrar por tipo de fonte" value={shownKind} onChange={(event) => setShownKind(event.target.value)}>
+        <option value="">Todos os tipos</option>{Object.entries(libraryKinds).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
+      </select>
       <select aria-label="Filtrar por idioma" value={shownLanguage} onChange={(e) => setShownLanguage(e.target.value)}>
         <option value="">Todos os idiomas</option><option value="pt">Português</option>
         <option value="en">Inglês</option><option value="und">Não identificado</option>
@@ -580,7 +619,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
         : <div className="list">{options.map((doc) => <div className="entry" key={doc.id}>
           <div className="entry-row"><FileText size={19}/><div className="entry-content"><strong>{libraryTitle(doc)}</strong>
             {libraryTitle(doc) !== doc.name && <small>{doc.name}</small>}
-            <p>{doc.kind === 'article' ? 'Artigo' : doc.kind === 'thesis' ? 'Tese' : 'Material de análise'}
+            <p>{libraryKinds[doc.kind as LibraryKind] ?? 'Material de análise'}
               {doc.metadata.language === 'pt' ? ' · Português' : doc.metadata.language === 'en' ? ' · Inglês' : ''}
               {doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
             {Boolean(doc.metadata.review_pages?.length) && <p>Revisar extração nas páginas {doc.metadata.review_pages?.join(', ')}.</p>}
@@ -590,7 +629,8 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
           </div>
           <div className="entry-actions">
             {doc.status === 'ready' && doc.format === 'pdf' && <button className="text-button" onClick={() => open({document: doc.id, page: 1, name: doc.name})}>Abrir PDF <ArrowUpRight size={14}/></button>}
-            {doc.status === 'ready' && doc.kind === 'article' && <button className="text-button" onClick={() => setEditing(editing === doc.id ? undefined : doc.id)}>Editar metadados</button>}
+            {doc.status === 'ready' && doc.format === 'html' && <button className="text-button" onClick={() => open({document: doc.id, page: 1, name: doc.name, format: doc.format})}>Abrir texto <ArrowUpRight size={14}/></button>}
+            {doc.status === 'ready' && <button className="text-button" onClick={() => setEditing(editing === doc.id ? undefined : doc.id)}>Editar metadados</button>}
             {doc.format === 'pdf' && (doc.status === 'queued' || doc.status === 'running') && <button className="text-button" type="button"
               aria-label={`Cancelar processamento de ${doc.name}`} disabled={changingDocuments.includes(doc.id)}
               onClick={() => void changeProcessing(doc.id, 'cancel')}>Cancelar</button>}
@@ -603,14 +643,16 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
             e.preventDefault(); const values = new FormData(e.currentTarget)
             try {
               await json('/documents/' + doc.id + '/metadata', token, 'PATCH', {
-                title: values.get('title'), authors: values.get('authors'), year: Number(values.get('year')) || null, doi: values.get('doi') || null,
+                title: values.get('title'), authors: values.get('authors'), year: Number(values.get('year')) || null, doi: values.get('doi') || null, url: values.get('url') || null, own_work: values.has('own_work'),
               }); setEditing(undefined); await refresh()
             } catch (reason) { fail(reason) }
           }}>
             <label>Título<input name="title" defaultValue={doc.metadata.title || doc.name} required/></label>
-            <div className="columns"><label>Autores<input name="authors" defaultValue={doc.metadata.authors}/></label>
+            <div className="columns"><label>Autores ou instituição<input name="authors" defaultValue={doc.metadata.authors}/></label>
               <label>Ano<input name="year" type="number" min="1000" max="2200" defaultValue={doc.metadata.year}/></label></div>
             <label>DOI<input name="doi" defaultValue={doc.metadata.doi}/></label>
+            <label>URL da publicação<input name="url" type="url" defaultValue={doc.metadata.url}/></label>
+            <label className="toggle"><input name="own_work" type="checkbox" defaultChecked={doc.metadata.own_work}/> Trabalho próprio</label>
             <button className="secondary">Salvar metadados</button>
           </form>}
         </div>)}</div>}
@@ -660,7 +702,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
   const [hideTechnical, setHideTechnical] = useState(false)
   const [chapter, setChapter] = useState('')
   const [problem, setProblem] = useState('')
-  const articles = documents.filter((doc) => doc.kind === 'article' && doc.status === 'ready')
+  const articles = documents.filter((doc) => isLibraryDocument(doc) && doc.status === 'ready')
   const chapters = Object.entries((report?.results ?? []).reduce<Record<string, number>>((counts, row) => {
     if (row.chapter) counts[row.chapter] = (counts[row.chapter] ?? 0) + 1
     return counts
@@ -682,8 +724,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     (!pendingOnly || (row.needs_review && !row.review))) ?? []
   const comparison = report?.scope.mode === 'analysis'
   const deep = report?.scope.mode === 'deep'
-  const hasUnlocated = deep && report?.status === 'completed' &&
-    report.results.some((row) => hasTechnical(row) && !row.review)
+  const hasUnlocated = report?.status === 'concluida_com_pendencias' ||
+    (deep && report?.status === 'completed' && report.results.some((row) => hasTechnical(row) && !row.review))
 
   async function retryLocations(part?: number) {
     if (retryingLocations) return
@@ -751,6 +793,13 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       <div className="stack progress-panel">
         <progress value={report.next_part} max={report.total || 1} aria-label="Progresso da auditoria"/>
         <p>{report.next_part} de {report.total} trechos processados{!report.scope.section && ` · Páginas ${report.scope.first} a ${Math.min(report.scope.last, documents.find((item) => item.id === report.document)?.metadata.pages ?? report.scope.last)}`}{report.model ? ' · ' + report.model : ''}</p>
+        {report.progress && <p role="status">
+          {auditStageLabels[report.progress.stage] ?? stateLabels[report.progress.stage] ?? report.progress.stage} · {report.progress.processed}
+          {report.progress.total != null ? ` de ${report.progress.total}${report.progress.total_estimated ? ' estimadas' : ''}` : ''} afirmações
+          {report.scope.profile && ` · Modo ${profiles[report.scope.profile]}`}
+          {report.status === 'running' && report.progress.remaining_seconds != null && ` · ${Math.ceil(report.progress.remaining_seconds / 60)} min restantes (estimativa)`}
+          {report.progress.current_pause_seconds > 0 && ` · ${Math.floor(report.progress.current_pause_seconds)} s nesta pausa`}
+        </p>}
         <p aria-label="Consumo da auditoria">
           {report.usage.calls} chamadas · {report.usage.input.toLocaleString('pt-BR')} tokens de entrada · {report.usage.output.toLocaleString('pt-BR')} de saída ·
           {' '}{report.usage.cost_usd.toLocaleString('pt-BR', {style: 'currency', currency: 'USD', maximumFractionDigits: 6})} registrados
@@ -763,10 +812,10 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
         </p>}
         <div className="button-row">
           {hasUnlocated && <button className="primary" disabled={retryingLocations} onClick={() => void retryLocations()}>
-            {retryingLocations ? 'Preparando análise…' : 'Reprocessar trechos sem localização'}
+            {retryingLocations ? 'Preparando análise…' : report.status === 'concluida_com_pendencias' ? 'Reprocessar pendências' : 'Reprocessar trechos sem localização'}
           </button>}
-          {(['running', 'queued', 'paused', 'failed', 'cancelled'] as string[]).includes(report.status) &&
-            (report.status === 'paused' ? ['cancel', 'resume'] : [['running', 'queued'].includes(report.status) ? 'cancel' : 'resume']).map((action) =>
+          {([...activeAuditStates, 'paused', 'failed', 'cancelled']).includes(report.status) &&
+            (['paused', 'aguardando_provedor', 'retry_wait'].includes(report.status) ? ['cancel', 'resume'] : [activeAuditStates.includes(report.status) ? 'cancel' : 'resume']).map((action) =>
             <button className="secondary" key={action} onClick={async () => {
               try { await json('/audits/' + runId + '/' + action, token, 'POST'); await refreshReport() } catch (reason) { fail(reason) }
             }}>{action === 'cancel' ? 'Cancelar' : 'Retomar'}</button>)}
@@ -788,6 +837,11 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
         <li key={origin}>{label} · {report.metrics.citation_origins?.[origin] ?? 0} afirmações
           {report.metrics.iff_by_origin?.[origin] != null && ` · Índice ${percent(report.metrics.iff_by_origin[origin])}`}</li>)}</ul>
     </Panel>}
+    {report.unlocated_citations && Object.keys(report.unlocated_citations.reasons).length > 0 && <Panel title="Citações não localizadas">
+      <p>{report.unlocated_citations.claims_with_source} de {report.unlocated_citations.claims_with_citation} afirmações com citação tiveram uma fonte localizada.</p>
+      <ul>{Object.entries(report.unlocated_citations.reasons).map(([reason, count]) => <li key={reason}>{citationReasons[reason] ?? reason} · {count}</li>)}</ul>
+      <ul>{report.unlocated_citations.frequent.map(([citation, count]) => <li key={citation}>{citation} · {count}</li>)}</ul>
+    </Panel>}
     {report.bibliography_coverage && <Panel title="Cobertura da bibliografia">
       <LibraryCoverage coverage={report.bibliography_coverage.library_coverage} pending={report.bibliography_coverage.library_pending}/>
     </Panel>}
@@ -800,11 +854,21 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     {report.pilot && <Panel title="Validação com o pesquisador">
       <PilotPanel key={runId} pilot={report.pilot} audit={runId} token={token} saved={refreshReport}/>
     </Panel>}
-    {!!report.literal_check?.checked_parts && report.corpus_size > 0 && <Panel title="Coincidências literais">
-      {report.literal_check.matches.length ? <div className="findings">{report.literal_check.matches.map((overlap) =>
-        <LiteralRisk key={`${overlap.location?.page}-${overlap.location?.start}`} overlap={overlap} open={open} showThesis={showThesis}/>)}</div>
-        : <p className="notice">Nenhuma coincidência de 15 palavras encontrada nos artigos indexados que foram examinados.</p>}
-    </Panel>}
+    {report.literal_check && (!!report.literal_check.excluded?.length || !!report.literal_check.checked_parts && report.corpus_size > 0) &&
+      <Panel title="Coincidências literais" description="A coincidência textual é um indício que exige avaliação humana.">
+        {report.literal_check.excluded?.map((source) => <p key={source.document}>
+          {source.reason === 'trabalho_proprio' ? `Coincidência com trabalho próprio em “${source.name}”, excluído da comparação.` :
+            `O material coincide com “${source.name}” da biblioteca e foi excluído dessa comparação.`}
+        </p>)}
+        {[...new Set(report.literal_check.matches.map((item) => item.source.document))].map((document) => {
+          const matches = report.literal_check!.matches.filter((item) => item.source.document === document)
+          return <details open={matches.length === 1} key={document}><summary>{matches[0].source.name} · {matches.length} coincidências</summary>
+            <div className="findings">{matches.map((overlap, index) =>
+              <LiteralRisk key={index} overlap={overlap} open={open} showThesis={showThesis}/>)}</div>
+          </details>
+        })}
+        {!report.literal_check.matches.length && !report.literal_check.excluded?.length && <p>Nenhuma coincidência de 15 palavras encontrada nos documentos examinados.</p>}
+      </Panel>}
     <Panel title={comparison ? 'Trechos analisados' : 'Afirmações'} action={<select aria-label="Filtrar por classe" value={filter} onChange={(e) => setFilter(e.target.value as Verdict | '')}>
       <option value="">Todas as classes</option>{classes.map((value) => <option key={value}>{value}</option>)}</select>}>
       <div className="finding-controls">
@@ -874,6 +938,12 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           <blockquote>{row.review.evidence.quote}</blockquote><SourceLink source={row.review.evidence} open={open}/>
         </div>}
         {row.recommendation && <p><strong>Orientação</strong> {row.recommendation}</p>}
+        {row.official_url && <a href={row.official_url} target="_blank" rel="noreferrer">Abrir publicação oficial</a>}
+        {row.citation_diagnostics?.map((item) => <p key={item.citation}>{item.citation} · {citationReasons[item.reason] ?? item.reason}</p>)}
+        {row.alternative_support && <div className="support"><strong>Sustentação alternativa · {row.alternative_support.verdict}</strong>
+          <p>{row.alternative_support.citation_reason}</p>{row.alternative_support.evidence.map((source, index) =>
+            <div key={index}><blockquote>{source.quote}</blockquote><SourceLink source={source} open={open}/></div>)}</div>}
+        {row.complementary_pending && <ComplementarySources audit={runId} claim={row.claim_id} token={token} open={open}/>}
         {row.issue_types.length > 0 && <p><strong>Ocorrências</strong> {row.issue_types.join(', ')}</p>}
         {!!row.numbers_to_review?.length && <p><strong>Números a conferir</strong> {row.numbers_to_review.join(', ')}</p>}
         {row.complementary.length > 0 && <div className="support"><strong>Leituras complementares</strong>{row.complementary.map((item) => <SourceLink key={item.document} source={item} open={open}/>)}</div>}
@@ -1363,6 +1433,42 @@ function ShortcutOrder({order, reorder}: {order: PrimaryTab[]; reorder: (order: 
   </Panel>
 }
 
+function InstitutionAliases({path, token, fail}: {path: string; token: string; fail: Fail}) {
+  const [aliases, setAliases] = useState('')
+  const [saved, setSaved] = useState('')
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    json<{aliases: Record<string, string[]>}>(path, token).then(({aliases}) => {
+      if (active) setAliases(Object.entries(aliases).map(([key, names]) => [key.toUpperCase(), ...names].join(' | ')).join('\n'))
+    }).catch((error) => { if (active) fail(error) }).finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [path, token, fail])
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setLoading(true); setSaved('')
+    try {
+      const entries = aliases.split(/\n/).filter((line) => line.trim()).map((line) => {
+        const [key, ...names] = line.split('|').map((item) => item.trim())
+        return [key, names]
+      })
+      await json(path, token, 'PUT', {aliases: Object.fromEntries(entries)})
+      setSaved('Nomes institucionais salvos.')
+    } catch (error) { fail(error) }
+    finally { setLoading(false) }
+  }
+  return <Panel title="Autorias institucionais">
+    <form className="stack" onSubmit={save}>
+      <label>Nomes adicionais neste projeto<textarea rows={4} value={aliases} disabled={loading} onChange={(event) => { setAliases(event.target.value); setSaved('') }}
+        placeholder="IBGE | Instituto Brasileiro de Geografia e Estatística"/></label>
+      <small>Digite uma sigla por linha e separe os nomes da instituição com barras verticais.</small>
+      <button className="secondary" disabled={loading}>Salvar nomes institucionais</button>
+      {saved && <p role="status">{saved}</p>}
+    </form>
+  </Panel>
+}
+
 function Settings({project, token, fail, update, remove, tabOrder, reorderTabs}: {
   project?: Project; token: string; fail: Fail; update: (project: Project) => void; remove: () => void
   tabOrder: PrimaryTab[]; reorderTabs: (order: PrimaryTab[]) => void
@@ -1430,6 +1536,7 @@ function Settings({project, token, fail, update, remove, tabOrder, reorderTabs}:
           onClick={() => void runProviderCheck()}>{checkingProvider ? 'Testando conexão…' : 'Testar conexão'}</button>
       </div>}
     </Panel>
+    <InstitutionAliases key={project.id} path={projectPath + '/institution-aliases'} token={token} fail={fail}/>
     <Panel title="Excluir projeto" description="A exclusão remove documentos, dados derivados, conversas e auditorias do armazenamento ativo.">
       {confirm ? <form className="stack" onSubmit={(event) => void deleteProject(event)}>
         <p>Para excluir <strong>{project.name}</strong> definitivamente, digite o mesmo token usado para entrar.</p>

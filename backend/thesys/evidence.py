@@ -65,8 +65,9 @@ def literal_evidence(quotes, rows, *, allow_short_source=False):
                          "name": row["name"], "page": row["page"], "printed": row["printed"],
                          "section": row["section"], "start": start, "end": row["start"] + last,
                          "review_required": bool(row["review"]),
+                         **({"retrieval_fallback": row["retrieval_fallback"]} if row.get("retrieval_fallback") else {}),
                          **({"rerank_score": row["rerank_score"]} if "rerank_score" in row else {}),
-                         **({"format": row["format"]} if row.get("format") in {"txt", "docx"} else {})})
+                         **({"format": row["format"]} if row.get("format") in {"txt", "docx", "html"} else {})})
     # Unverifiable quotes are dropped; the judgment fails only when none of them can be located.
     return None if quotes and not evidence else evidence
 

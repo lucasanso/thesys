@@ -11,6 +11,9 @@ from contextvars import ContextVar
 
 from .db import db, dump
 from .llm import Paused
+from . import telemetry
+from .execution import CLAIM, claim_profile, env_int, local_cache, onnx_threads, save_terminal
+from .model_batches import Batches, onnx_providers
 
 LOG = logging.getLogger(__name__)
 QUERY_VECTORS = ContextVar("audit_query_vectors", default=None)
@@ -161,7 +164,36 @@ def embedding():
             model=EMBEDDING, pooling=pooling, normalization=True, sources=ModelSource(hf=repository),
             dim=dimensions, model_file="onnx/model_quantized.onnx", output_name="last_hidden_state",
         )
-    return TextEmbedding(EMBEDDING, threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
+    return TextEmbedding(EMBEDDING, threads=onnx_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
+
+
+def index_summary(conn, project, document, metadata, pages):
+    text = "\n".join(page["text"] for page in pages[:4] if not page["review"])
+    abstract = re.search(r"(?ims)^\s*(?:abstract|resumo|resumen)\b[ :]*\s*(.{80,2200}?)(?=\n\s*\n|\Z)", text)
+    summary = "\n".join(filter(None, (metadata.get("title"), metadata.get("authors"),
+                                      abstract[1] if abstract else text[:2200])))
+    conn.execute("DELETE FROM article_summaries WHERE project=? AND document=?", (project, document))
+    if summary:
+        conn.execute("INSERT INTO article_summaries VALUES (?,?,?)", (document, project, summary))
+
+
+def shortlist(project, query, documents):
+    size = env_int("ARTICLE_SHORTLIST", 8, low=5, high=10)
+    if len(documents) <= size:
+        return documents
+    with db() as conn:
+        count = conn.execute("""SELECT count(*) FROM article_summaries s JOIN documents d ON d.id=s.document
+                                WHERE s.project=? AND d.project=? AND d.status='ready'
+                                AND s.document IN (SELECT value FROM json_each(?))""",
+                             (project, project, dump(documents))).fetchone()[0]
+        if count < len(documents):
+            return documents
+        rows = conn.execute("""SELECT s.document FROM article_summaries s JOIN documents d ON d.id=s.document
+                               WHERE article_summaries MATCH ? AND s.project=? AND d.project=? AND d.status='ready'
+                               AND s.document IN (SELECT value FROM json_each(?))
+                               ORDER BY bm25(article_summaries),s.document LIMIT ?""",
+                            (lexical_expression(query), project, project, dump(documents), size)).fetchall()
+    return [row[0] for row in rows] if len(rows) >= 5 else documents
 
 
 def index_texts(rows, metadata, pages):
@@ -179,7 +211,8 @@ def index_texts(rows, metadata, pages):
         features = page.get("features", {})
         layout = [item["text"] for item in [*features.get("captions", []), *features.get("tables", [])]
                   if start - 300 < item["end"] and end + 300 > item["start"]]
-        yield "\n".join(filter(None, (metadata.get("title"), metadata.get("authors"), section, before, text, after, *layout)))
+        fields = (metadata.get("title"), metadata.get("authors"), section, before, text, after, *layout)
+        yield re.sub(r"(?<=[^\W\d_])[-\u00ad][^\S\n]*\n[^\S\n]*(?=[^\W\d_])", "", "\n".join(filter(None, fields)))
 
 
 def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
@@ -237,13 +270,23 @@ def query_embedding_scope(func):
     return scoped
 
 
+@lru_cache
+def embed_queue():
+    def embed(queries):
+        encoder = embedding()
+        vectors = (encoder.embed(["query: " + query for query in queries], batch_size=8)
+                   if EMBEDDING == "intfloat/multilingual-e5-small" else encoder.query_embed(queries, batch_size=8))
+        return [vector.tolist() for vector in vectors]
+    return Batches(embed)
+
+
+@telemetry.timed("embedding_consulta")
 def query_vector(query):
     cache = QUERY_VECTORS.get()
     if cache is not None and query in cache:
         return cache[query]
-    encoder = embedding()
-    vectors = encoder.embed("query: " + query) if EMBEDDING == "intfloat/multilingual-e5-small" else encoder.query_embed(query)
-    vector = next(iter(vectors)).tolist()
+    identity = ["embedding-v1", EMBEDDING, os.environ.get("EMBEDDING_MODEL_REVISION"), onnx_providers()]
+    vector = local_cache(identity, [query], embed_queue())[0]
     if cache is not None:
         cache[query] = vector
     return vector
@@ -256,17 +299,19 @@ def semantic_ids(project, query, documents, limit):
     client = vector_client()
     if not client.collection_exists(COLLECTION):
         raise RuntimeError("Índice vetorial indisponível.")
+    started = time.perf_counter()
     hits = client.query_points(COLLECTION, query=query_vector(query), limit=limit, query_filter=models.Filter(must=[
         models.FieldCondition(key="project", match=models.MatchValue(value=project)),
         models.FieldCondition(key="document", match=models.MatchAny(any=documents))
     ])).points
+    telemetry.record("qdrant", time.perf_counter() - started)
     return [str(hit.id) for hit in hits]
 
 
 @lru_cache
 def reranker():
     from fastembed.rerank.cross_encoder import TextCrossEncoder
-    return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
+    return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=onnx_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
 
 
 # Cross-encoder scores are the most expensive step of an audit (about 0.3 s per passage on two CPU threads).
@@ -277,6 +322,7 @@ STATS = threading.local()
 
 
 def record(name, seconds, count=0):
+    telemetry.record(name, seconds, count)
     totals = getattr(STATS, "totals", None)
     if totals is None:
         totals = STATS.totals = {}
@@ -293,27 +339,50 @@ _SCORES_LOCK = threading.Lock()
 SCORE_CACHE_SIZE = 20000
 
 
+@lru_cache
+def rerank_queue():
+    def score(items):
+        groups = {}
+        for index, (query, passage) in enumerate(items):
+            groups.setdefault(query, []).append((index, passage))
+        values = [None] * len(items)
+        for query, group in groups.items():
+            scores = reranker().rerank(query, [passage for _, passage in group], batch_size=8)
+            for (index, _), result in zip(group, scores):
+                values[index] = float(result)
+        if any(value is None for value in values):
+            raise ValueError("O reranqueador devolveu um lote incompleto.")
+        return values
+    return Batches(score)
+
+
 def rerank_scores(query, rows):
     keys = [(query, sha256(row["text"].encode()).hexdigest()) for row in rows]
     with _SCORES_LOCK:
         known = {key: _SCORES[key] for key in keys if key in _SCORES}
-    missing = [(key, row) for key, row in zip(keys, rows) if key not in known]
+    missing = {key: row for key, row in zip(keys, rows) if key not in known}
     if missing:
         started = time.perf_counter()
-        scores = reranker().rerank(query, [row["text"] for _, row in missing], batch_size=4)
-        record("rerank", time.perf_counter() - started, len(missing))
+        model = os.environ.get("RERANKER_MODEL")
+        if model:
+            identity = ["rerank-v1", model, os.environ.get("RERANKER_MODEL_REVISION"), onnx_providers()]
+            scores = local_cache(identity, [(query, row["text"]) for row in missing.values()], rerank_queue())
+        else:
+            scores = reranker().rerank(query, [row["text"] for row in missing.values()], batch_size=4)
         with _SCORES_LOCK:
-            for (key, _), score in zip(missing, scores):
+            for key, score in zip(missing, scores):
                 known[key] = _SCORES[key] = float(score)
                 _SCORES.move_to_end(key)
             while len(_SCORES) > SCORE_CACHE_SIZE:
                 _SCORES.popitem(last=False)
+        record("rerank", time.perf_counter() - started, len(missing))
     return [known[key] for key in keys]
 
 
 def rerank_depth():
     try:
-        return max(1, int(os.environ.get("RERANK_TOP", "12")))
+        value = max(1, int(os.environ.get("RERANK_TOP", "12")))
+        return min(8, value) if claim_profile() == "rapido" else value
     except ValueError:
         return 12
 
@@ -328,12 +397,31 @@ def diversify(rows, max_per_document=2):
     return selected + overflow
 
 
+def check_local_search_failures():
+    context = CLAIM.get()
+    if context is None:
+        return
+    audit, claim, _, _ = context
+    now = time.time()
+    with db() as conn:
+        save_terminal(conn, audit, claim, "busca_local", "fallback_lexical", None)
+        count = conn.execute("""SELECT count(*) FROM claim_steps WHERE audit=? AND step='busca_local'
+                                AND status='fallback_lexical' AND updated >= ?""", (audit, now - 60)).fetchone()[0]
+    if count >= env_int("LOCAL_RETRIEVAL_FAILURES", 8):
+        raise Paused("A busca local apresentou falhas repetidas. Verifique o Qdrant e os modelos locais antes de retomar.")
+
+
 def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False,
-             passage_size=None, unrestricted=False, rerank=True):
+             passage_size=None, unrestricted=False, rerank=True, use_shortlist=True):
     terms = search_terms(query)[:24]
     if not terms or not documents:
         return []
     expression = lexical_expression(query)
+    original = documents
+    if use_shortlist and unrestricted and (claim_profile() == "rapido" or os.environ.get("RAG_ARTICLE_SHORTLIST") == "1"):
+        with telemetry.measure("indice_resumos"):
+            documents = shortlist(project, query, documents)
+    degraded = False
     try:
         semantic = semantic_ids(project, query, documents, candidate_limit)
     except Exception as error:
@@ -341,6 +429,7 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
         if not allow_lexical_fallback:
             raise Paused("Busca vetorial indisponível. O progresso foi preservado.") from None
         semantic = []
+        degraded = True
     with db() as conn:
         lexical_query = """
             SELECT lexical.id, c.document, bm25(lexical) AS relevance FROM lexical JOIN chunks c ON c.id=lexical.id
@@ -358,8 +447,9 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
             """
         else:
             lexical_query += " ORDER BY relevance,lexical.id LIMIT ?"
-        lexical = conn.execute(lexical_query,
-                               (expression, project, int(passage_size is not None), dump(documents), candidate_limit)).fetchall()
+        with telemetry.measure("bm25"):
+            lexical = conn.execute(lexical_query,
+                                   (expression, project, int(passage_size is not None), dump(documents), candidate_limit)).fetchall()
         ranked = {}
         for ids, weight in (([row[0] for row in lexical], 1), (semantic, 1.6 if unrestricted else 1)):
             for index, item in enumerate(ids):
@@ -373,6 +463,9 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
         """, (project, int(passage_size is not None), dump(ids), dump(documents))).fetchall()
     by_id = {row["id"]: dict(row) for row in rows}
     ordered = [by_id[item] for item in ids if item in by_id]
+    if not ordered and len(documents) < len(original):
+        return retrieve(project, query, original, candidate_limit, limit, allow_lexical_fallback=allow_lexical_fallback,
+                        passage_size=passage_size, unrestricted=True, rerank=rerank, use_shortlist=False)
     ordered = (diversify(ordered) if unrestricted else ordered)[:candidate_limit]
     use_reranker = bool(os.environ.get("RERANKER_MODEL")) and rerank
     if passage_size is not None:
@@ -389,6 +482,13 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
             LOG.warning("Reranking failed project=%s type=%s", project, type(error).__name__)
             if not allow_lexical_fallback:
                 raise Paused("O reranqueamento local está indisponível. O progresso foi preservado.") from None
+            if semantic and lexical:
+                lexical_order = [by_id[row[0]] for row in lexical if row[0] in by_id]
+                ordered = focused_passages(lexical_order, terms, passage_size, False) if passage_size else lexical_order
+            degraded = True
+    if degraded:
+        check_local_search_failures()
+        ordered = [{**row, "retrieval_fallback": "lexical"} for row in ordered]
     if passage_size is None:
         return (diversify(ordered) if unrestricted else ordered)[:limit]
     selected = {}

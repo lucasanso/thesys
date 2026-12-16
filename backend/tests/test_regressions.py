@@ -323,6 +323,7 @@ def test_bad_access_configuration_returns_actionable_error(project, monkeypatch,
 
 
 def test_resume_keeps_completed_claims_and_can_adopt_first_model_configuration(project, monkeypatch):
+    monkeypatch.setenv("AUDIT_CONCURRENCY", "1")
     client, path = project
     monkeypatch.delenv("LLM_MODEL", raising=False)
     assert client.patch(path, json={"consent": True}).is_success
@@ -514,7 +515,7 @@ def test_provider_404_names_extraction_setting_and_rechecks_after_key_change(pro
 
 
 @pytest.mark.parametrize("recorded", [False, True])
-def test_resume_404_audit_with_corrected_model_only_before_inference_started(project, monkeypatch, recorded):
+def test_resume_404_audit_with_corrected_model(project, monkeypatch, recorded):
     from thesys import llm
 
     client, path = project
@@ -540,17 +541,14 @@ def test_resume_404_audit_with_corrected_model_only_before_inference_started(pro
     assert worker.process_once()
     run = f"/audits/{audit}"
     failed = client.get(run).json()
-    assert failed["status"] == "paused" and "LLM_MODEL" in failed["error"] and attempts == ["antigo"]
+    assert failed["status"] == "aguardando_provedor" and "LLM_MODEL" in failed["error"] and attempts == ["antigo"]
     if recorded:
         with db.db() as conn:
             conn.execute("UPDATE usage SET status='recorded' WHERE run=?", (audit,))
     monkeypatch.setenv("LLM_MODEL", "corrigido")
     assert client.post(run + "/resume").is_success and worker.process_once()
     resumed = client.get(run).json()
-    if recorded:
-        assert resumed["status"] == "paused" and "após o início da análise" in resumed["error"] and attempts == ["antigo"]
-    else:
-        assert resumed["status"] == "completed" and resumed["model"] == "corrigido" and attempts == ["antigo", "corrigido"]
+    assert resumed["status"] == "completed" and resumed["model"] == "corrigido" and attempts == ["antigo", "corrigido"]
 
 
 @pytest.mark.parametrize("state", ["cancelled", "failed"])

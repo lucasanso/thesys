@@ -132,14 +132,18 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         assert finding["confidence"]["score"] == 65
         assert report["literal_check"]["checked_parts"] == 1
         overlap, = report["literal_check"]["matches"]
-        assert not overlap["quoted"] and overlap["words"] == 15
+        assert not overlap["quoted"] and overlap["words"] == 18 and overlap["type"] == "citacao_literal_com_credito"
         assert overlap["source"]["document"] == article
         assert text[overlap["location"]["start"]:overlap["location"]["end"]] == overlap["excerpt"]
         assert len(calls) == 3
         repeat = client.post(path + "/audits", headers=ALICE, json=scope).json()["id"]
         assert process_once()
         reused = client.get("/audits/" + repeat + "/results", headers=ALICE).json()
-        assert reused["usage"]["calls"] == 0 and reused["results"] == report["results"]
+        assert reused["usage"]["calls"] == 0
+        first, second = [[{key: value for key, value in row.items() if key not in {"timings", "processing_seconds"}} for row in audit["results"]]
+                         for audit in (report, reused)]
+        assert first == second
+        assert all("timings" in row for row in reused["results"])
         assert len(calls) == 3
         csv_report = client.get(run + "/export/csv", headers=ALICE).text
         assert csv_report.startswith("claim,citation,") and "confidence_score" in csv_report

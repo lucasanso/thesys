@@ -11,6 +11,8 @@ const labels: Record<string, string> = {
 export function RunEstimate({estimate}: {estimate: Estimate}) {
   return <div className="stack" aria-label="Estimativa da análise">
     <p><strong>{estimate.parts} trechos no escopo</strong></p>
+    {estimate.citation_check && (estimate.citation_check.counts.missing + estimate.citation_check.counts.ambiguous > 0) &&
+      <p>{estimate.citation_check.counts.missing + estimate.citation_check.counts.ambiguous} marcadores ainda estão sem fonte confirmada para julgar a referência original.</p>}
     {estimate.cost_usd === null || estimate.seconds === null ? <p>O projeto ainda precisa de uma análise concluída para estimar custo e duração com o modelo atual.</p>
       : <p>Estimativa de {estimate.cost_usd.toLocaleString('pt-BR', {style: 'currency', currency: 'USD', maximumFractionDigits: 6})}
           {' '}e {Math.max(1, Math.ceil(estimate.seconds / 60))} min com base em {estimate.sample} análises concluídas.</p>}

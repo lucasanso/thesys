@@ -7,7 +7,8 @@ import subprocess
 import sys
 
 from .db import DATA, db, document_pages, dump, identifier, initialize, original
-from .retrieval import COLLECTION, chunks as split_chunks, clear_vectors, index_texts, index_vectors, vector_client
+from .library import SOURCE_KIND_SQL
+from .retrieval import index_summary, COLLECTION, chunks as split_chunks, clear_vectors, index_texts, index_vectors, vector_client
 
 
 def refresh_layout(project=None):
@@ -79,7 +80,7 @@ def rebuild(project=None, *, again=False):
     with db() as conn:
         if project and not conn.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone():
             raise ValueError("Projeto não encontrado.")
-        documents = conn.execute("""SELECT id,project,metadata FROM documents WHERE kind='article' AND status='ready'
+        documents = conn.execute(f"""SELECT id,project,metadata FROM documents WHERE kind IN {SOURCE_KIND_SQL} AND status='ready'
                                     AND (? IS NULL OR project=?) ORDER BY project,id""", (project, project)).fetchall()
     chunks = 0
     for document in documents:
@@ -96,6 +97,7 @@ def rebuild(project=None, *, again=False):
             clear_vectors(document["project"], document["id"])
             index_vectors(document["project"], document["id"], rows, texts=texts)
         with db() as conn:
+            index_summary(conn, document["project"], document["id"], json.loads(document["metadata"]), pages)
             conn.executemany("UPDATE lexical SET text=? WHERE id=? AND project=?",
                              [(value, row[0], document["project"]) for row, value in zip(rows, texts)])
         chunks += len(rows)

@@ -15,6 +15,8 @@ import time
 from functools import lru_cache
 
 from .segmentation import sentence_ends
+from .execution import local_cache, onnx_threads
+from .model_batches import Batches, onnx_providers
 
 LOG = logging.getLogger(__name__)
 DEFAULT_FILE = "onnx/model.onnx"
@@ -43,23 +45,21 @@ def model():
     labels = json.loads(open(hf_hub_download(repository, "config.json", cache_dir=cache)).read())["id2label"]
     order = {name.casefold()[:3]: int(index) for index, name in labels.items()}
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
+    options.intra_op_num_threads = onnx_threads()
+    options.inter_op_num_threads = 1
     # Without the arena, memory returns to the system between batches instead of staying at its peak.
     options.enable_cpu_mem_arena = False
-    session = ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
+    session = ort.InferenceSession(path, options, providers=onnx_providers())
     inputs = {item.name for item in session.get_inputs()}
     return session, tokenizer, inputs, (order["ent"], order["neu"], order["con"])
 
 
-def classify(pairs):
+def _classify(pairs):
     """Return [(entailment, neutral, contradiction)] for (premise, hypothesis) pairs."""
     import numpy as np
 
     if not pairs:
         return []
-    from .retrieval import record
-
-    started = time.perf_counter()
     session, tokenizer, inputs, (entail, neutral, contradict) = model()
     output = []
     for start in range(0, len(pairs), BATCH):
@@ -72,8 +72,24 @@ def classify(pairs):
         logits = np.exp(logits - logits.max(axis=1, keepdims=True))
         probabilities = logits / logits.sum(axis=1, keepdims=True)
         output.extend((float(row[entail]), float(row[neutral]), float(row[contradict])) for row in probabilities)
-    record("nli", time.perf_counter() - started, len(pairs))
     return output
+
+
+@lru_cache
+def inference_queue():
+    return Batches(_classify)
+
+
+def classify(pairs):
+    from .retrieval import record
+
+    started = time.perf_counter()
+    identity = ["nli-v1", os.environ.get("NLI_MODEL"), os.environ.get("NLI_FILE", DEFAULT_FILE),
+                os.environ.get("NLI_MODEL_REVISION"), onnx_providers(), MAX_TOKENS]
+    try:
+        return local_cache(identity, pairs, inference_queue())
+    finally:
+        record("nli", time.perf_counter() - started, len(pairs))
 
 
 def sentences(row, context=2):
