@@ -26,6 +26,104 @@ INSTITUTION_PATTERNS = {
         for alias in sorted(aliases, key=len, reverse=True)) + r")\b")
     for canonical, aliases in INSTITUTIONS.items()
 }
+DEFAULT_INHERITANCE_PARAGRAPHS = 3
+CITATION_ORIGINS = {
+    "explicita": "Citação explícita",
+    "herdada": "Citação herdada",
+    "mencao_autoral": "Menção autoral",
+    "inferida_rag": "Fonte inferida pela busca",
+    "sem_atribuicao": "Sem atribuição",
+}
+AUTHOR_NAME = r"[A-ZÀ-ÖØ-Þ][^\W\d_]+(?:[-'’][^\W\d_]+)*"
+AUTHOR_MENTION = re.compile(
+    r"\b(?:(?i:segundo(?:\s+[oa]\s+(?:modelo|teoria|obra|estudo)\s+de)?|conforme|de acordo com|"
+    r"(?:a\s+)?(?:teoria|obra|abordagem|conceito|estudo|modelo)\s+de|according to|"
+    r"(?:the\s+)?(?:theory|model|work|study)\s+of)\s+)"
+    rf"(?P<name>{AUTHOR_NAME}(?:[ \t]+{AUTHOR_NAME}){{0,2}})",
+)
+ATTRIBUTION_VERB = re.compile(
+    rf"\b({AUTHOR_NAME}(?:[ \t]+{AUTHOR_NAME}){{0,2}})\s+"
+    r"(?i:propõe|propôs|argumenta|argumentou|afirma|descreve|sugere|proposes|proposed|argues|describes|suggests)\b",
+)
+ANAPHORA = re.compile(
+    r"^(?:esses autores|estes autores|os mesmos|ainda segundo|al[eé]m disso,?\s+o estudo|they also|the authors)\b",
+    re.I,
+)
+TITLE_MENTION = re.compile(r'["“«]([^"”»]+)["”»]|\b(?i:na obra|no artigo|no livro|in the (?:article|book))\s+([^,;.!?]+)')
+SENTENCE_END = re.compile(r"(?<!\bet al)(?<!\bp)(?<!\bpp)[.!?][”’\"')\]]*\s+|\n[^\S\n]*\n", re.I)
+
+
+def marker_spans(text):
+    """Find literal marker groups in document order, preserving their offsets."""
+    markers = [(match.start(), match.end(), match[0]) for match in NARRATIVE_MARKER.finditer(text)]
+    markers.extend((match.start(), match.end(), match[0])
+                   for match in NUMBERED_MARKER.finditer(text) if citation_indices(match[0]))
+    for match in PARENTHESIS.finditer(text):
+        if all(AUTHOR_YEAR.fullmatch(secondary(entry)) for entry in match[1].split(";")):
+            markers.append((match.start(), match.end(), match[0]))
+    for match in DOI.finditer(text):
+        if not any(first <= match.start() < last for first, last, _ in markers):
+            marker = match[0].rstrip(".,;)")
+            markers.append((match.start(), match.start() + len(marker), marker))
+    return sorted(markers)
+
+
+def paragraph_sources(text, offset, page):
+    return [{"start": offset + first, "end": offset + last, "page": page, "marker": marker}
+            for first, last, marker in marker_spans(text)]
+
+
+def citation_attribution(part, first, last, proposed="", corpus=()):
+    text = part["text"]
+    offset = part["start"]
+    context = part.get("citation_context", {})
+    markers = context.get("markers")
+    if markers is None:
+        markers = paragraph_sources(text, offset, part["page"])
+    next_break = next((match for match in SENTENCE_END.finditer(text, first) if match.end() >= last), None)
+    sentence_end = next_break.end() if next_break else len(text)
+    literal = grounded_citation(text[first:last], proposed)
+    local = [item for item in markers if item["end"] > offset + first
+             and item["start"] < offset + sentence_end]
+    if literal or local:
+        marker = literal or local[0]["marker"]
+        return {"citation": marker, "citation_origin": "explicita",
+                "citation_reason": "Marcador bibliográfico na mesma frase da afirmação."}
+    mention = author_mention(text[first:last], corpus)
+    if mention:
+        return {"citation": "", "citation_origin": "mencao_autoral", "citation_mention": mention,
+                "citation_reason": "Autor ou obra mencionado no trecho, sem marcador bibliográfico."}
+    before = [item for item in markers if item["end"] <= offset + first]
+    inherited = (before[-1] if before else None) or context.get("previous") or context.get("subsection")
+    if inherited:
+        reason = ("Marcador anterior no mesmo parágrafo." if before else
+                  "O parágrafo começa com uma retomada do parágrafo anterior." if context.get("previous") else
+                  "Marcador da fonte única no primeiro parágrafo da subseção.")
+        return {"citation": inherited["marker"], "citation_origin": "herdada", "citation_reason": reason,
+                "citation_location": {key: inherited[key] for key in ("page", "start", "end")}}
+    return {"citation": "", "citation_origin": "sem_atribuicao",
+            "citation_reason": "Nenhuma fonte atribuída à afirmação."}
+
+
+def author_mention(text, corpus):
+    match = AUTHOR_MENTION.search(text) or ATTRIBUTION_VERB.search(text)
+    if match:
+        return match[1]
+    titles = {normalized_words(match[1] or match[2]) for match in TITLE_MENTION.finditer(text)}
+    if not titles:
+        return ""
+    for article in corpus:
+        title = article.get("metadata", {}).get("title") or ""
+        if normalized_words(title) in titles:
+            return title
+    return ""
+
+
+def mentioned_sources(mention, corpus):
+    words = names_in(mention)
+    return [article["id"] for article in corpus
+            if normalized_words(mention) == normalized_words(article.get("metadata", {}).get("title") or "")
+            or words and words <= names_in(article.get("metadata", {}).get("authors") or "")]
 
 
 def secondary(citation):
@@ -149,7 +247,9 @@ def metadata_match(citation, corpus):
 def resolve_sources(citation, bibliography, corpus, *, choices=None):
     """Resolve each citation of a grouped marker; return located ids and the markers left unresolved."""
     located, pending = set(), []
-    for piece in split_citation(citation):
+    indices = citation_indices(citation)
+    pieces = [f"[{index}]" for index in sorted(indices, key=int)] if len(indices) > 1 else split_citation(citation)
+    for piece in pieces:
         ids = resolve(piece, bibliography, corpus, choices=choices)
         if len(ids) > 1:
             narrowed = set(ids) & set(metadata_match(piece, corpus))

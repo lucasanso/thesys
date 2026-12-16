@@ -28,6 +28,7 @@ def fixtures():
         'confidence': confidence, 'recommendation': 'Confira o percentual.',
     }
     findings = [dict(common, claim_id='one', chapter='Resultados', verdict='contraditória',
+                     citation_origin='herdada', citation_reason='Marcador anterior no mesmo parágrafo.',
                      numeric_comparison={'target': CLAIM, 'source': source['quote'], 'claimed': '15%', 'reported': '7%'}),
                 dict(common, claim_id='two', chapter='Introdução', verdict='indeterminada', evidence=[],
                      extraction_status='localizacao_nao_confirmada', extraction_detail='Conferir extração de texto.', part=1)]
@@ -173,6 +174,14 @@ def check(url, chromium, artifacts=None, axe=None, firefox=False):
                 page.get_by_label('Filtrar por tipo de material').select_option('thesis')
                 verify('auditorias')
                 page.locator('.run-row').click()
+                origin_filter = page.get_by_label('Filtrar por origem da fonte')
+                origin_filter.select_option('herdada')
+                expect(page.locator('.finding')).to_have_count(1)
+                expect(page.get_by_text('Marcador anterior no mesmo parágrafo.')).to_be_visible()
+                expect(page.get_by_role('button', name='PDF anotado', exact=True)).to_be_visible()
+                origin_filter.select_option('inferida_rag')
+                expect(page.get_by_text('Nenhuma afirmação neste filtro')).to_be_visible()
+                origin_filter.select_option('')
                 page.get_by_text('Medições do piloto', exact=True).click()
                 page.get_by_text('Registrar revisão humana', exact=True).first.click()
                 expect(page.get_by_text('índice calibrado', exact=False).first).to_be_visible()

@@ -372,7 +372,8 @@ def test_comparable_named_trials_correct_a_mislabeled_numeric_conflict(monkeypat
     ("contraditória", "incompatível", "indeterminada", 1),
     ("contraditória", "direto", "contraditória", 2),
     ("sustentada", "parcial", "parcial", 1),
-    ("não sustentada", "direto", "indeterminada", 1),
+    ("sustentada", "incerto", "parcial", 1),
+    ("não sustentada", "direto", "não sustentada", 2),
 ])
 def test_deep_verdict_checks_scope_and_citation_before_making_a_strong_claim(
     monkeypatch, proposed, scope_match, expected, calls,
@@ -386,6 +387,7 @@ def test_deep_verdict_checks_scope_and_citation_before_making_a_strong_claim(
         evaluations.append(options)
         assert options["target_excerpt"] == CLAIM
         return {"verdict": proposed, "scope_match": scope_match, "evidence": [evidence], "rationale": "Base do ensaio.",
+                "scope_checks": {"measure": "direto", "population": "direto", "conditions": "incerto"},
                 "needs_review": False, "missing_information": []}
 
     monkeypatch.setattr(deep_analysis, "retrieve", lambda *args, **kwargs: [row])
@@ -397,6 +399,8 @@ def test_deep_verdict_checks_scope_and_citation_before_making_a_strong_claim(
     assert result["scope_match"] == scope_match
     if expected == "indeterminada":
         assert result["confidence"]["score"] is None and result["needs_review"]
+    else:
+        assert result["citation_origin"] == "inferida_rag" and result["needs_review"]
 
 
 def test_conflicting_readings_keep_both_evidence_quotes_without_a_conclusive_verdict(monkeypatch):

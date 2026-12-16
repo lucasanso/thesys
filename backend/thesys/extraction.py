@@ -2,9 +2,9 @@
 import logging
 import re
 from collections import Counter
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
-from .citations import grounded_citation, nearby_citation
+from .citations import citation_attribution, grounded_citation
 from .db import dump
 from .judgment import indeterminate
 from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, object_schema, save_response
@@ -29,6 +29,10 @@ class Claim(TypedDict):
     claim: str
     quote: str
     citation: str
+    citation_origin: Literal["explicita", "herdada", "mencao_autoral", "inferida_rag", "sem_atribuicao"]
+    citation_reason: str
+    citation_mention: NotRequired[str]
+    citation_location: NotRequired[dict[str, int]]
     location: Location
     extraction_review: bool
     span_ids: NotRequired[list[str]]
@@ -53,18 +57,18 @@ def make_claim(run, part, first, last, text, citation="", **data):
     quote = part["text"][first:last]
     location: Location = {"document": run["document"], "page": part["page"],
                           "start": part["start"] + first, "end": part["start"] + last}
-    grounded = grounded_citation(quote, citation) or nearby_citation(part["text"], first, last)
     return Claim(claim_id=digest([location, text]), claim=text, quote=quote,
-                 citation=grounded, location=location,
+                 **citation_attribution(part, first, last, citation, run.get("corpus", ())), location=location,
                  extraction_review=bool(part["review"]), **data)
 
 
 def draft_claims(run, part, *, complete):
     text = part["text"]
-    spans = excerpt_spans(text)
+    begin = part.get("content_start", 0)
+    spans = {label: (begin + first, begin + last)
+             for label, (first, last) in excerpt_spans(text[begin:]).items()}
     active = [label for label, (first, last) in spans.items() if candidate(text[first:last])]
-    if not active or (run["scope"].get("citation_only") and not any(
-            grounded_citation(text[first:last], "") for first, last in spans.values())):
+    if not active:
         return []
     claims = {}
     failed = {}

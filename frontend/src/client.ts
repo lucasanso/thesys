@@ -2,6 +2,14 @@ import type {StyleResult} from './StyleAnalysis'
 
 export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'fora do escopo da fonte', 'fonte não disponível', 'indeterminada'] as const
 export type Verdict = typeof classes[number]
+export const citationOrigins = {
+  explicita: 'Citação explícita',
+  herdada: 'Citação herdada',
+  mencao_autoral: 'Menção autoral',
+  inferida_rag: 'Fonte inferida pela busca',
+  sem_atribuicao: 'Sem atribuição',
+} as const
+export type CitationOrigin = keyof typeof citationOrigins
 export type Project = {id: string; name: string; consent: number}
 export type Source = {document: string; name: string; page: number; quote?: string; section?: string; printed?: string;
   format?: 'pdf' | 'txt' | 'docx'; start?: number; end?: number; rerank_score?: number}
@@ -25,6 +33,8 @@ export type Finding = {
   location: {page: number; document: string; start?: number; end?: number}
   issue_types: string[]; recommendation: string; evidence: Source[]; citation: string; complementary: Source[]
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]; citation_status?: string
+  citation_origin?: CitationOrigin; citation_reason?: string; citation_mention?: string
+  citation_location?: {page: number; start: number; end: number}
   extraction_status?: 'localizacao_nao_confirmada' | 'sem_afirmacao' | 'sem_citacao' | 'trecho_original'
   extraction_detail?: string; extraction_issue?: string; part?: number; chapter?: string
   readings?: {verdict: Verdict; rationale: string; scope_match: string}[]
@@ -36,7 +46,8 @@ export type Finding = {
   review?: {verdict: Verdict; note: string; evidence?: Source | null; false_positive?: boolean}; missing_information: string[]
 }
 export type Report = Run & {
-  metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number}
+  metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number;
+    iff_denominator?: number; citation_origins?: Partial<Record<CitationOrigin, number>>}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
   usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}
   literal_check?: {checked_parts: number; matches: LiteralOverlap[]}

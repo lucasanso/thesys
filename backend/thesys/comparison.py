@@ -207,10 +207,10 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
     if deep:
         if original_excerpt:
             payload["original_excerpt"] = True
-            revision = f"{run['prompt']}:original-excerpt-2"
+            revision = f"{run['prompt']}:original-excerpt-3"
         else:
             payload["target_excerpt"] = target_excerpt
-            revision = f"{run['prompt']}:evidence-scope-7"
+            revision = f"{run['prompt']}:evidence-scope-8"
     key, cached = cached_response(run["project"], purpose, revision, [payload, rows, second_reading, tiebreak])
     if cached is not None:
         return cached
@@ -301,6 +301,7 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
             result = {**judgment.model_dump(), "evidence": evidence}
             if deep:
                 result["scope_match"] = scope_match
+                result["scope_checks"] = {key: checks[key] for key in ("population", "measure", "conditions")}
                 if len(evidence) == 1 and not original_excerpt:
                     original = payload["target_excerpt"]
                     quote = evidence[0]["quote"]

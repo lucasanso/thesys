@@ -125,7 +125,9 @@ def audit_claim(run, claim):
     if claim["extraction_review"]:
         return indeterminate(claim, "O texto da tese está marcado para revisão de extração.")
     if not citation:
-        return indeterminate({**claim, "citation_status": "sem citação"}, "Nenhuma citação identificada neste trecho.")
+        from .deep_analysis import analyze_claim
+
+        return analyze_claim(run, claim)
     ids, unresolved = resolve_sources(citation, run["bibliography"], run["corpus"],
                                       choices=run["scope"].get("citation_choices"))
     states = {state for _, state in unresolved}

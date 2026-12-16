@@ -1,8 +1,52 @@
 import io
+from collections import defaultdict
 from html import escape
 
 import pymupdf
 from docx import Document
+
+from .citations import CITATION_ORIGINS
+from .pdf_highlight import positioned_words, span_rectangles
+
+
+def attribution_lines(row):
+    origin = row.get("citation_origin")
+    if origin not in CITATION_ORIGINS:
+        return
+    yield f"Origem da fonte: {CITATION_ORIGINS[origin]} ({origin})"
+    if label := row.get("citation") or row.get("citation_mention"):
+        location = row.get("citation_location")
+        yield label if not location else f"{label} · marcador na página {location['page']}"
+    if reason := row.get("citation_reason"):
+        yield reason
+
+
+def render_annotated_pdf(path, pages, results):
+    findings = defaultdict(list)
+    for row in results:
+        location = row.get("location", {})
+        if row.get("citation_origin") and location.get("page"):
+            findings[location["page"]].append(row)
+    with pymupdf.open(path) as pdf:
+        for number, rows in findings.items():
+            if not 1 <= number <= len(pdf):
+                continue
+            page = pdf[number - 1]
+            words = positioned_words(page, pages.get(number, ""))
+            for index, row in enumerate(rows):
+                location = row["location"]
+                first, last = location.get("start"), location.get("end")
+                boxes = span_rectangles(words, first, last) if first is not None and last is not None else []
+                lines = [row["claim"], *attribution_lines(row), row["rationale"]]
+                lines.extend(f"{item['name']} · p. {item['page']}" for item in row.get("evidence", []))
+                if boxes:
+                    annot = page.add_highlight_annot(boxes)
+                else:
+                    lines.append("Posição exata do trecho indisponível nesta página.")
+                    annot = page.add_text_annot((12, 12 + index * 20 % max(20, int(page.rect.height) - 36)), "")
+                annot.set_info(title="Thesys", subject=row["verdict"], content="\n".join(lines))
+                annot.update()
+        return pdf.tobytes(garbage=3, deflate=True)
 
 
 def report_sections(report):
@@ -24,6 +68,8 @@ def report_sections(report):
                                ("Diagnóstico técnico", "extraction_detail")):
                 if row.get(key):
                     yield 0, f"{title}: {row[key]}"
+            for line in attribution_lines(row):
+                yield 0, line
             if row.get('quote') and row['quote'] != row['claim']:
                 yield 0, f"Trecho original: {row['quote']}"
             for source in row['evidence']:

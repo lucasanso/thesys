@@ -5,7 +5,8 @@ import {
   FolderOpen, GitCompareArrows, GripVertical, LibraryBig, LogOut, MessageSquare, Monitor, Moon, Paperclip, Plus, ScanText, Send, Settings2, Sun, Upload, X,
 } from 'lucide-react'
 import {
-  ask, chatSessionHeader, classes, json, maxLibraryPdfs, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
+  ask, chatSessionHeader, citationOrigins, classes, json, maxLibraryPdfs, request, uploadFiles, type ArchiveDetails, type ArchivedConversation,
+  type CitationOrigin,
   type ChatAction, type Confidence, type Conversation, type Document, type Finding, type LiteralOverlap, type Project, type Report,
   type ProviderStatus, type Run, type Source, type UploadResult, type Verdict,
 } from './client'
@@ -650,6 +651,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
   open: (source: Source) => void; showThesis: (finding: ThesisLocation) => void; fail: Fail
 }) {
   const [filter, setFilter] = useState<Verdict | ''>('')
+  const [originFilter, setOriginFilter] = useState<CitationOrigin | ''>('')
   const [pendingOnly, setPendingOnly] = useState(false)
   const [kindFilter, setKindFilter] = useState('')
   const [languageFilter, setLanguageFilter] = useState('')
@@ -674,6 +676,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     return counts
   }, {}))
   const visibleFindings = report?.results.filter((row) => (!filter || row.verdict === filter) &&
+    (!originFilter || row.citation_origin === originFilter) &&
     (!chapter || row.chapter === chapter) && (!problem || problemsFor(row).includes(problem)) &&
     (!hideTechnical || !hasTechnical(row) || row.verdict !== 'indeterminada') &&
     (!pendingOnly || (row.needs_review && !row.review))) ?? []
@@ -687,18 +690,18 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     setRetryingLocations(true)
     try {
       const run = await json<{id: string}>('/audits/' + runId + '/retry-locations' + (part === undefined ? '' : '?part=' + part), token, 'POST')
-      setFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); choose(run.id)
+      setFilter(''); setOriginFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); choose(run.id)
       await refreshHistory()
     } catch (reason) { fail(reason) }
     finally { setRetryingLocations(false) }
   }
 
-  async function download(format: 'csv' | 'json' | 'pdf' | 'docx') {
+  async function download(format: 'csv' | 'json' | 'pdf' | 'docx' | 'pdf-annotated') {
     const query = chapter ? '?chapter=' + encodeURIComponent(chapter) : ''
     const response = await request('/audits/' + runId + '/export/' + format + query, token)
     const url = URL.createObjectURL(await response.blob())
     const link = document.createElement('a')
-    link.href = url; link.download = 'thesys-' + runId + '.' + format; link.click()
+    link.href = url; link.download = 'thesys-' + runId + (format === 'pdf-annotated' ? '-anotado.pdf' : '.' + format); link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
@@ -711,7 +714,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
   }
   if (runId && !report) return <div className="notice" role="status">Carregando auditoria…</div>
   if (report && runId) return <>
-    <button className="text-button back" onClick={() => { setFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
+    <button className="text-button back" onClick={() => { setFilter(''); setOriginFilter(''); setPendingOnly(false); setChapter(''); setProblem(''); back() }}><ArrowLeft size={16}/> Todas as auditorias</button>
     <div className="page-heading"><div><h1>{deep ? 'Relatório de análise profunda' : comparison ? 'Relatório de análise' : 'Relatório de auditoria'}</h1>
       <p>{documents.find((doc) => doc.id === report.document)?.name}{report.scope.section && ` · ${report.scope.section.title}`} · {report.corpus_size}{' '}
         {comparison ? (report.corpus_size === 1 ? 'fonte selecionada' : 'fontes selecionadas')
@@ -730,7 +733,7 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           <ConfidenceNote confidence={report.comparison.confidence}/></>}
       </div>
     </Panel> : <div className="cards">
-      <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.verified} afirmações no denominador</small></div>
+      <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.iff_denominator ?? report.metrics.verified} afirmações no denominador</small></div>
       <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified} de {report.metrics.total} afirmações</small></div>
       <div className="metric"><span>Páginas processadas</span><strong>{report.pages_processed}/{report.pages_in_scope}</strong><small>{report.pending_review} pendências de revisão</small></div>
     </div>}
@@ -760,6 +763,9 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           <button className="secondary" onClick={() => void download('csv').catch(fail)}><ArrowDownToLine size={16}/> CSV</button>
           <button className="secondary" onClick={() => void download('json').catch(fail)}><ArrowDownToLine size={16}/> JSON</button>
           <button className="secondary" onClick={() => void download('pdf').catch(fail)}><ArrowDownToLine size={16}/> PDF</button>
+          {!comparison && documents.some((item) => item.id === report.document && item.format === 'pdf') &&
+            report.results.some((row) => row.citation_origin) &&
+            <button className="secondary" onClick={() => void download('pdf-annotated').catch(fail)}><ArrowDownToLine size={16}/> PDF anotado</button>}
           <button className="secondary" onClick={() => void download('docx').catch(fail)}><ArrowDownToLine size={16}/> DOCX</button>
         </div>
       </div>
@@ -783,7 +789,12 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       <div className="finding-controls">
       <div className="distribution">{classes.map((value) => <button data-analysis={value} aria-pressed={filter === value} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
         {value} <strong>{report.metrics.counts[value] ?? 0}</strong></button>)}</div>
-      {(chapters.length > 1 || problemCounts.length > 0) && <div className="button-row">
+      {(chapters.length > 1 || problemCounts.length > 0 || report.results.some((row) => row.citation_origin)) && <div className="button-row">
+        {report.results.some((row) => row.citation_origin) &&
+          <select aria-label="Filtrar por origem da fonte" value={originFilter} onChange={(event) => setOriginFilter(event.target.value as CitationOrigin | '')}>
+            <option value="">Todas as origens</option>{Object.entries(citationOrigins).map(([origin, label]) =>
+              <option key={origin} value={origin}>{label}</option>)}
+          </select>}
         {chapters.length > 1 && <select aria-label="Filtrar por capítulo" value={chapter} onChange={(event) => setChapter(event.target.value)}>
           <option value="">Todos os capítulos</option>{chapters.map(([name, count]) => <option key={name} value={name}>{name} ({count})</option>)}
         </select>}
@@ -805,7 +816,16 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
         {hasTechnical(row) && hasUnlocated && !row.review && <button className="secondary" disabled={retryingLocations}
           onClick={() => void retryLocations(row.part)}>Reprocessar trecho</button>}
         {deep && row.scope_match && row.evidence.length > 0 && <p><strong>Escopo da evidência</strong> {scopeLabels[row.scope_match]}</p>}
-        {row.citation_status && <p><strong>Referência no material</strong> {row.citation_status === 'sem citação' ? 'Sem citação identificada no trecho' :
+        {row.citation_origin && <div>
+          <p><strong>Origem da fonte</strong> {citationOrigins[row.citation_origin]}
+            {(row.citation || row.citation_mention) && ` · ${row.citation || row.citation_mention}`}
+            {row.citation && row.citation_status && ` · ${row.citation_status} na biblioteca`}</p>
+          {row.citation_reason && <p>{row.citation_reason}
+            {row.citation_location && <> <button type="button" className="text-button" onClick={() =>
+              showThesis({location: {...row.citation_location!, document: row.location.document}, quote: row.citation})}>
+              Ver marcador na p. {row.citation_location.page}</button></>}</p>}
+        </div>}
+        {!row.citation_origin && row.citation_status && <p><strong>Referência no material</strong> {row.citation_status === 'sem citação' ? 'Sem citação identificada no trecho' :
           `${row.citation} · ${row.citation_status} na biblioteca`}</p>}
         {row.readings && <details><summary>Leituras divergentes</summary>
           {row.readings.map((item, index) => <p key={index}><strong>{item.verdict}</strong> {item.rationale}</p>)}</details>}

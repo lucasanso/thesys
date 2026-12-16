@@ -11,7 +11,7 @@ from pathlib import Path
 from .audit import audit_claim, draft_claims, split_thesis
 from .chat_answers import process_chat_job
 from .chat_sources import docx_sections
-from .citations import citation_markers, grounded_citation
+from .citations import citation_attribution
 from .comparison import VERSION as COMPARISON_VERSION, comparison_finding, source_batches
 from .db import DATA, chat_source_lock, db, dump, identifier, initialize, original
 from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
@@ -240,7 +240,8 @@ def process_part(run, entry, comparing, deep, uses_model):
                 drafts = [comparison_finding(run, part, index, source_batches(conn, run["corpus"]))]
     elif deep and not uses_model:
         drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
-                   "citation": grounded_citation(part["text"], ""), "location": {"document": run["document"], "page": part["page"],
+                   **citation_attribution(part, 0, len(part["text"]), corpus=run["corpus"]),
+                   "location": {"document": run["document"], "page": part["page"],
                                                 "start": part["start"], "end": part["end"]}}]
     elif entry["drafts"] is not None:
         drafts = json.loads(entry["drafts"])
@@ -251,9 +252,8 @@ def process_part(run, entry, comparing, deep, uses_model):
                             AND EXISTS(SELECT 1 FROM audits WHERE id=? AND status='running')""",
                          (dump(drafts), run_id, index, run_id))
     if deep and not drafts:
-        skipped = run["scope"].get("citation_only") and not citation_markers(part["text"])
         drafts = [{"claim_id": digest([run["document"], index]), "claim": f"Trecho {index + 1}", "quote": part["text"],
-                   "citation": "", "extraction_status": "sem_citacao" if skipped else "sem_afirmacao",
+                   "citation": "", "extraction_status": "sem_afirmacao",
                    "location": {"document": run["document"],
                    "page": part["page"], "start": part["start"], "end": part["end"]}}]
     for claim in drafts:
