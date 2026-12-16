@@ -161,13 +161,13 @@ def vector_client():
     return QdrantClient(os.environ["QDRANT_URL"], timeout=10, trust_env=False)
 
 
-@lru_cache
 def shared_threads():
     """The embedding and reranking models are single instances fed by one batch queue for every concurrent claim,
     so they get all CPUs instead of the per-claim share that onnx_threads gives."""
     return env_int("MODEL_THREADS", CPU_COUNT, high=CPU_COUNT)
 
 
+@lru_cache
 def embedding():
     from fastembed import TextEmbedding
     from fastembed.common.model_description import ModelSource, PoolingType
