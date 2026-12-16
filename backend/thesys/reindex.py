@@ -44,15 +44,15 @@ def refresh_layout(project=None, *, metadata=False):
             continue
         with db() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            metadata = conn.execute("SELECT metadata FROM documents WHERE id=? AND status='ready'", (document["id"],)).fetchone()
-            if not metadata:
+            stored = conn.execute("SELECT metadata FROM documents WHERE id=? AND status='ready'", (document["id"],)).fetchone()
+            if not stored:
                 continue
             canonical = dict(conn.execute("SELECT number,text FROM pages WHERE document=?", (document["id"],)).fetchall())
             conn.executemany("INSERT OR REPLACE INTO page_features VALUES (?,?,?)", [
                 (document["id"], page["number"], dump(page["features"])) for page in extraction["pages"]
                 if page.get("features") and canonical.get(page["number"]) == page["text"]
             ])
-            values = json.loads(metadata[0])
+            values = json.loads(stored[0])
             values = merge_metadata(values, extraction["metadata"], replace=metadata)
             conn.execute("UPDATE documents SET metadata=? WHERE id=?", (dump(values), document["id"]))
             refreshed += 1
