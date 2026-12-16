@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from .db import db, dump
 from .llm import Paused
 from . import telemetry
-from .execution import CLAIM, claim_profile, env_int, local_cache, onnx_threads, save_terminal
+from .execution import CLAIM, CPU_COUNT, claim_profile, env_int, local_cache, save_terminal
 from .model_batches import Batches, onnx_providers
 
 LOG = logging.getLogger(__name__)
@@ -162,6 +162,12 @@ def vector_client():
 
 
 @lru_cache
+def shared_threads():
+    """The embedding and reranking models are single instances fed by one batch queue for every concurrent claim,
+    so they get all CPUs instead of the per-claim share that onnx_threads gives."""
+    return env_int("MODEL_THREADS", CPU_COUNT, high=CPU_COUNT)
+
+
 def embedding():
     from fastembed import TextEmbedding
     from fastembed.common.model_description import ModelSource, PoolingType
@@ -176,7 +182,7 @@ def embedding():
             model=EMBEDDING, pooling=pooling, normalization=True, sources=ModelSource(hf=repository),
             dim=dimensions, model_file="onnx/model_quantized.onnx", output_name="last_hidden_state",
         )
-    return TextEmbedding(EMBEDDING, threads=onnx_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
+    return TextEmbedding(EMBEDDING, threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
 
 
 def index_summary(conn, project, document, metadata, pages):
@@ -323,7 +329,7 @@ def semantic_ids(project, query, documents, limit):
 @lru_cache
 def reranker():
     from fastembed.rerank.cross_encoder import TextCrossEncoder
-    return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=onnx_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
+    return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
 
 
 # Cross-encoder scores are the most expensive step of an audit (about 0.3 s per passage on two CPU threads).
