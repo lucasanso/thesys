@@ -626,8 +626,8 @@ def test_grouped_citation_compares_all_cited_articles(monkeypatch):
     assert searched[0] == ["a", "b"]
 
 
-def test_uncited_deep_claim_requires_a_margin_between_articles(monkeypatch):
-    searched = []
+def test_tied_uncited_articles_are_read_together_and_only_confirmed_ones_are_attributed(monkeypatch):
+    searched, compared = [], []
     rows = [{"id": f"p{d}", "document": d, "name": d, "format": "pdf", "page": 1, "start": 0,
              "end": len(EVIDENCE), "text": EVIDENCE, "review": False, "rerank_score": .91} for d in "dcbae"]
 
@@ -635,9 +635,26 @@ def test_uncited_deep_claim_requires_a_margin_between_articles(monkeypatch):
         searched.append(sorted(ids))
         return [row for row in rows if row["document"] in ids]
 
+    def compare(run, target, passages, **kwargs):
+        compared.append({row["document"] for row in passages})
+        return {"verdict": "sustentada", "scope_match": "direto", "rationale": "Base.", "needs_review": False,
+                "missing_information": [], "evidence": [{"document": "b", "quote": EVIDENCE}, {"document": "x", "quote": "?"}]}
+
     monkeypatch.setattr(judgment, "retrieve", retrieve)
-    monkeypatch.setattr(judgment, "compare_batch", lambda *args, **kwargs: pytest.fail("Fontes empatadas não podem ser atribuídas."))
-    run = {"project": "p", "corpus": [{"id": d} for d in "abcde"], "bibliography": ""}
+    monkeypatch.setattr(judgment, "compare_batch", compare)
+    run = {"project": "p", "corpus": [{"id": d, "metadata": {}} for d in "abcde"], "bibliography": ""}
     result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": ""})
     assert searched == [["a", "b", "c", "d", "e"]]
-    assert result["verdict"] == "sem atribuição" and result["attribution_score"]["margin"] == 0
+    assert result["attribution_score"]["margin"] == 0 and compared == [{"a", "b", "c"}]
+    assert result["citation_origin"] == "inferida_rag" and result["citation_documents"] == ["b"]
+    assert [item["document"] for item in result["evidence"]] == ["b"]
+
+
+def test_uncited_claim_below_the_relevance_floor_is_not_judged(monkeypatch):
+    rows = [{"id": "p1", "document": "a", "name": "a", "format": "pdf", "page": 1, "start": 0,
+             "end": len(EVIDENCE), "text": EVIDENCE, "review": False, "rerank_score": -1.2}]
+    monkeypatch.setattr(judgment, "retrieve", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(judgment, "compare_batch", lambda *args, **kwargs: pytest.fail("Passagem irrelevante não é julgada."))
+    result = deep_analysis.analyze_claim({"project": "p", "corpus": [{"id": "a"}], "bibliography": ""},
+                                         {"claim": CLAIM, "quote": CLAIM, "citation": ""})
+    assert result["verdict"] == "sem atribuição" and result["attribution_score"]["candidates"] == []

@@ -390,8 +390,14 @@ def score_candidates(query, rows):
     best = ranked[0][1] if ranked else None
     gap = best - ranked[1][1] if len(ranked) > 1 else None
     supported = bool(best is not None and best >= minimum and (gap is None or gap > 0 and gap >= margin))
+    # Articles above the relevance floor are read together when no single one stands out, so a claim that several
+    # articles support is judged instead of being dropped for lack of margin. A reranker score of 0 is 50% relevance.
+    floor = inference_threshold("RAG_RERANK_FLOOR", 0.0) if reranked else minimum
+    limit = max(1, int(inference_threshold("RAG_UNCITED_CANDIDATES", 3)))
+    candidates = [document for document, score in ranked if score >= floor][:limit]
     return (ranked[0][0] if supported else None), {"method": "reranker" if reranked else "sobreposição lexical",
-            "score": best, "minimum": minimum, "margin": gap, "required_margin": margin}
+            "score": best, "minimum": minimum, "margin": gap, "required_margin": margin,
+            "floor": floor, "candidates": candidates}
 
 
 def no_reference(claim, reason, rows=(), ranking=None):
@@ -434,13 +440,17 @@ def verify_uncited(run, claim):
     selected, ranking = score_candidates(query, rows)
     if len(matching) == 1 and rows:
         selected = next(iter(matching))
-    if not selected:
+    documents = [selected] if selected else list(ranking.get("candidates") or ())
+    if not documents:
         reason = ("A menção corresponde a mais de um artigo e as passagens não distinguem uma fonte com segurança."
                   if len(matching) > 1 else
-                  "A busca encontrou artigos próximos, mas a pontuação ou a diferença entre eles não permite atribuir uma fonte."
+                  "A busca encontrou artigos próximos, mas nenhum com relevância suficiente para atribuir uma fonte."
                   if rows else "A busca não recuperou passagens adequadas para atribuir uma fonte.")
         return no_reference(claim, reason, rows, ranking)
-    passages = fit([row for row in rows if row["document"] == selected][:6], budget=6800, query=query)
+    per_document = 6 if len(documents) == 1 else 3
+    grouped = [[row for row in rows if row["document"] == document][:per_document] for document in documents]
+    ordered = [row for rank in range(per_document) for group in grouped if rank < len(group) for row in [group[rank]]]
+    passages = fit(ordered, budget=6800, query=query)
     result = step("primeira_leitura", [inference_identity(), run.get("prompt"), query, claim["quote"], passages, "biblioteca"],
                   lambda: compare_batch({**run, "current_page": claim.get("location", {}).get("page")}, query, passages,
                                         purpose="deep_analysis",
@@ -448,15 +458,20 @@ def verify_uncited(run, claim):
                   accept=lambda value: value["verdict"] != "indeterminada") if passages else None
     if result and result.get("scope_match") == "parcial" and result["verdict"] == "sustentada":
         result = {**result, "verdict": "parcial"}
-    verified = [item for item in result["evidence"] if item["document"] == selected and not item.get("review_required")] if result else []
+    verified = [item for item in result["evidence"] if item["document"] in documents and not item.get("review_required")] if result else []
     if not verified or result["verdict"] not in {"sustentada", "parcial"} or result.get("scope_match") not in {"direto", "parcial"}:
         return no_reference(claim, "Os artigos recuperados não permitem atribuir sustentação à afirmação.", rows, ranking)
-    title = next((article["metadata"].get("title") or article.get("name") or selected
-                  for article in corpus if article["id"] == selected), selected)
+    attributed = list(dict.fromkeys(item["document"] for item in verified))
+    titles = {article["id"]: article["metadata"].get("title") or article.get("name") or article["id"]
+              for article in corpus if article["id"] in attributed}
+    title = "; ".join(titles.get(document, document) for document in attributed)
     reason = ("A menção foi associada a um artigo pela autoria ou bibliografia, com passagem verificável."
-              if matching else "A busca identificou o artigo com pontuação suficiente e uma passagem verificável.")
+              if matching else "A busca identificou o artigo com pontuação suficiente e uma passagem verificável."
+              if len(documents) == 1 else
+              "Vários artigos tinham relevância próxima; a leitura conjunta encontrou passagem verificável em "
+              + ("um deles." if len(attributed) == 1 else f"{len(attributed)} deles."))
     return {**claim, **result, "citation_status": "sem citação", "citation_origin": "mencao_autoral" if matching else "inferida_rag",
-            "citation_reason": reason, "citation_documents": [selected], "attribution_score": ranking,
+            "citation_reason": reason, "citation_documents": attributed, "attribution_score": ranking,
             "evidence": verified, "recommendation": f"Considere citar {title}, após conferir a passagem.",
             "needs_review": True, "assessment": "fonte sugerida", "severity": "revisão", "complementary": [],
             "hallucination_risk": None, "hallucination_signals": [],
