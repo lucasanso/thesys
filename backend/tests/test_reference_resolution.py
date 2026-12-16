@@ -103,3 +103,15 @@ def test_metadata_refresh_keeps_fields_the_researcher_edited():
     replaced = merge_metadata(stored, found, replace=True)
     assert replaced["title"] == "Título corrigido" and replaced["year"] == 2021 and replaced["authors"] == "Ana Beta; Caio Dias"
     assert merge_metadata({**stored, "edited": ["year"]}, found, replace=True)["year"] == 1980
+
+
+def test_appendix_after_the_reference_list_is_indexed_but_the_list_is_not():
+    from thesys.retrieval import chunks
+    prose = "The invented intervention improved walking speed in the second group of participants. " * 12
+    references = "\n".join(f"{n}. Author{n} A, Other B. Invented title {n}. J Inv. 20{10 + n:02d};{n}:1-9." for n in range(1, 30))
+    pages = [{"number": 1, "text": prose, "review": False}, {"number": 2, "text": "References\n" + references, "review": False},
+             {"number": 3, "text": references, "review": False},
+             {"number": 4, "text": "Appendix A\n" + prose.replace("second", "third"), "review": False}]
+    rows = list(chunks(pages))
+    assert {row[0] for row in rows} == {1, 4}
+    assert not any("Invented title" in row[-1] for row in rows)
