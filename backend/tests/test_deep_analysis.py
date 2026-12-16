@@ -42,6 +42,8 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         elif "excerpts" in payload:
             assert payload["excerpts"] == []
             result = {"text": "Uma opção de título é Avaliação das medidas no estudo."}
+        elif set(payload) == {"claim"}:
+            result = {"query": "The volunteers improved accuracy by 30%."}
         else:
             row = next(item for item in payload["sources"] if EVIDENCE in item["text"])
             result = {"verdict": "contraditória", "rationale": "O artigo indica aumento de 7%, enquanto o trecho afirma 30%.",
@@ -70,9 +72,11 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
             candidate = conn.execute("SELECT id FROM chunks WHERE document=?", (article,)).fetchone()[0]
 
         def semantic(project_id, query, documents, limit):
-            assert project_id == project and "voluntários" in query and documents == [article]
+            assert project_id == project and documents == [article]
+            searched.append(query)
             return [candidate]
 
+        searched = []
         monkeypatch.setattr(retrieval, "semantic_ids", semantic)
         monkeypatch.setattr(judgment, "score_candidates", lambda query, rows: (article, {}))
         queued = client.post(path + "/analysis", json={"document": target, "material_kind": "thesis", "language": "pt"})
@@ -91,7 +95,9 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         assert report["style"]["results"][0]["estimate"] is None
         assert client.get(path + "/audits").json()[0]["scope"]["language"] == "pt"
         assert len(client.get(path + "/chat").json()) == 1
-        assert len(captured) == 2
+        # The uncited claim is searched in Portuguese and in its English translation, as cited claims are.
+        assert any("voluntários" in query for query in searched) and any("volunteers" in query for query in searched)
+        assert len(captured) == 3
 
 
 def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_finishes(tmp_path, monkeypatch):

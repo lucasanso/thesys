@@ -141,7 +141,7 @@ def enabled(key, default=False):
 
 
 def settings(name):
-    stage = "CLAIMS" if name in {"claims", "rewrite_claims", "provider_health_claims"} else "CHAT" if name.startswith("chat") else "JUDGMENT"
+    stage = "CLAIMS" if name in {"claims", "rewrite_claims", "query_translation", "provider_health_claims"} else "CHAT" if name.startswith("chat") else "JUDGMENT"
     defaults = {"CLAIMS": MAX_OUTPUT, "JUDGMENT": min(MAX_OUTPUT, 5000), "CHAT": min(MAX_OUTPUT, 2400)}
     try:
         limit = int(os.environ.get(f"LLM_MAX_OUTPUT_{stage}", defaults[stage]))

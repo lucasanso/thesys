@@ -275,7 +275,7 @@ def english_query(run, claim):
 
 def queries(run, claim, query, ids):
     found = [query]
-    languages = {item["metadata"].get("language") for item in run["corpus"] if item["id"] in ids}
+    languages = {(item.get("metadata") or {}).get("language") for item in run["corpus"] if item["id"] in ids}
     if "en" in languages and identify_language(claim["claim"] + " " + claim["quote"]) != "en":
         translated = english_query(run, claim)
         if translated:
@@ -434,10 +434,18 @@ def verify_uncited(run, claim):
             if matches_author(mention, author):
                 matching.update(entry.get("documents", ()))
     ids = sorted(matching) if matching else [article["id"] for article in corpus]
-    rows = step("evidencias_recuperadas", [run.get("index_identity"), query, ids, "biblioteca"], lambda: retrieve(
-        run["project"], query, ids, 60, 12, allow_lexical_fallback=True, passage_size=1400, unrestricted=True))
-    rows = [row for row in rows if not row.get("review")]
-    selected, ranking = score_candidates(query, rows)
+    searches = queries(run, claim, query, ids)
+    found = {}
+    for search in searches:
+        # Most articles are in English: the translated query is what the lexical index and the reranker can match.
+        for row in step("evidencias_recuperadas", [run.get("index_identity"), search, ids, "biblioteca"], lambda: retrieve(
+                run["project"], search, ids, 60, 12, allow_lexical_fallback=True, passage_size=1400, unrestricted=True)):
+            previous = found.get(row["id"])
+            if previous is None or row.get("rerank_score", -math.inf) > previous.get("rerank_score", -math.inf):
+                found[row["id"]] = row
+    rows = sorted((row for row in found.values() if not row.get("review")),
+                  key=lambda row: -row.get("rerank_score", -math.inf))
+    selected, ranking = score_candidates(" ".join(searches), rows)
     if len(matching) == 1 and rows:
         selected = next(iter(matching))
     documents = [selected] if selected else list(ranking.get("candidates") or ())
