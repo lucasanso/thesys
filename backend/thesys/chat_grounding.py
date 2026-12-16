@@ -1,0 +1,148 @@
+"""Validate chat sentence claims and build the source lists from their surviving citations."""
+import re
+from collections import Counter
+from difflib import SequenceMatcher
+
+from . import nli
+from .evidence import normalize
+from .numbers import quantities
+from .retrieval import search_terms
+from .segmentation import sentence_ends
+
+MARKER = re.compile(r"\[(M?\d+)\]")
+BRACKET = re.compile(r"\[[^\[\]\n]*\]")
+WORDS = re.compile(r"[^\W_]+")
+RISK_WORDS = re.compile(
+    r"\b(?:nao|nem|nunca|jamais|nenhum\w*|not|never|no|neither|without|sem|somente|so|apenas|"
+    r"exclusiv\w*|only|always|sempre|todos|todas|every|all|some|algum\w*|pode\w*|podem|poder\w*|"
+    r"supost\w*|hipotes\w*|refut\w*|rejeit\w*|aleg\w*|unproven|hypoth\w*|reject\w*|might|may|could|can|caus\w*|previne|prevents|maior|menor|mais|menos|greater|lower)\b"
+)
+ATTRIBUTION = re.compile(
+    r"^(?:o material|o trecho|o texto|a passagem|o paragrafo|the material|the text|the excerpt) "
+    r"(?:afirma|diz|informa|declara|menciona|relata|descreve|states|says|reports|describes)\b[: ]*"
+)
+INTRO = {"a base indica que", "a fonte relata que", "o estudo relata que", "segundo a fonte",
+         "the source reports that", "the study found that"}
+
+
+def sentence_parts(text):
+    for line in text.splitlines():
+        first = 0
+        for last in [*sentence_ends(line), len(line)]:
+            piece = line[first:last].strip()
+            first = last
+            if piece and MARKER.fullmatch(piece) is None:
+                yield piece
+
+
+def factual_text(sentence):
+    text = MARKER.sub("", sentence).strip(' \t-–•."“”«»:')
+    for phrase in INTRO:
+        if normalize(text).startswith(phrase + " "):
+            return text[len(phrase):].lstrip(" ,")
+    return text
+
+
+def numbers_in(text):
+    return Counter((tuple(sorted(values)), unit) for values, unit in quantities(text))
+
+
+def full_sentence(claim, source):
+    normal = normalize(claim).strip(' 	-–•.,!?:"“”«»')
+    return any(normalize(sentence).strip(' 	-–•.,!?:"“”«»') == normal for sentence in sentence_parts(source))
+
+
+def lexical_support(claim, source):
+    if full_sentence(claim, source):
+        return True
+    terms = set(search_terms(claim))
+    if len(terms) < 4:
+        return False
+    risk = Counter(RISK_WORDS.findall(normalize(claim)))
+    # Require one source sentence to cover nearly all words in their original order.
+    # Relevance or overlap across a collection of passages is not entailment.
+    for sentence in sentence_parts(source):
+        if numbers_in(claim) - numbers_in(sentence) or risk != Counter(RISK_WORDS.findall(normalize(sentence))):
+            continue
+        source_terms = search_terms(sentence)
+        if terms != set(source_terms):
+            continue
+        if SequenceMatcher(None, search_terms(claim), source_terms, autojunk=False).ratio() >= .95:
+            return True
+    return False
+
+
+def knowledge_support(claim, sources, scores=None):
+    valid = []
+    for alias, row in sources.items():
+        if full_sentence(claim, row["text"]):
+            valid.append(alias)
+        elif scores is None:
+            if lexical_support(claim, row["text"]):
+                valid.append(alias)
+        elif (score := scores.get((claim, alias))) and score[0] >= nli.STRONG and score[2] < .1:
+            if not numbers_in(claim) - numbers_in(row["text"]):
+                valid.append(alias)
+    return valid
+
+
+def verify_answer(text, knowledge, material):
+    pieces = [(sentence, factual_text(sentence), list(dict.fromkeys(MARKER.findall(sentence))))
+              for sentence in sentence_parts(text)]
+    scores = None
+    if nli.enabled():
+        batches = list(dict.fromkeys((claim, alias) for _, claim, ids in pieces for alias in ids
+                       if claim and alias in knowledge and not full_sentence(claim, knowledge[alias]["text"])))
+        if batches:
+            try:
+                estimates = nli.classify([(knowledge[alias]["text"][:1400], claim) for claim, alias in batches])
+            except Exception:
+                estimates = []
+            if len(estimates) == len(batches):
+                scores = dict(zip(batches, estimates))
+    kept, rejected = [], []
+    for sentence, claim, ids in pieces:
+        if not ids or any(not MARKER.fullmatch(piece) for piece in BRACKET.findall(sentence)):
+            rejected.append(sentence)
+            continue
+        if any(alias not in knowledge and alias not in material for alias in ids):
+            rejected.append(sentence)
+            continue
+        if not claim:
+            continue
+        references = {alias: knowledge[alias] for alias in ids if alias in knowledge}
+        if references and (valid := knowledge_support(claim, references, scores)):
+            # A factual sentence cites only passages that support that sentence individually.
+            bare = re.sub(r" +([.!?])$", r"\1", MARKER.sub("", sentence)).strip()
+            endings = re.search(r"[.!?]+$", bare)
+            kept.append((bare[:endings.start()].rstrip() if endings else bare,
+                         valid, endings[0] if endings else "."))
+            continue
+        materials = {alias: material[alias] for alias in ids if alias in material}
+        attributed = ATTRIBUTION.match(normalize(claim))
+        stated = claim[attributed.end():].strip(' \t."“”«»') if attributed else claim
+        verified = [alias for alias, row in materials.items() if lexical_support(stated, row["text"])]
+        if verified:
+            kept.append((f'O material afirma que «{stated}»', verified, "."))
+        else:
+            rejected.append(sentence)
+    return kept, rejected
+
+
+def form_edit_valid(original, edited):
+    if not edited.strip() or numbers_in(edited) != numbers_in(original):
+        return False
+    # Formatting and small spelling changes are allowed. New words and changed
+    # qualifiers, numbers, or negations cannot enter an unverified revision.
+    before, after = WORDS.findall(normalize(original)), WORDS.findall(normalize(edited))
+    if Counter(RISK_WORDS.findall(normalize(original))) != Counter(RISK_WORDS.findall(normalize(edited))):
+        return False
+    matcher = SequenceMatcher(None, before, after, autojunk=False)
+    for op, a, b, c, d in matcher.get_opcodes():
+        if op in {"equal", "delete"}:
+            continue
+        if op != "replace" or b - a != d - c or any(
+                len(old) < 5 or SequenceMatcher(None, old, new).ratio() < .8
+                for old, new in zip(before[a:b], after[c:d])):
+            return False
+    return True

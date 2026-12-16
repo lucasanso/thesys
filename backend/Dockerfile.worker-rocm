@@ -1,0 +1,21 @@
+# Worker with embeddings and reranking on an AMD Radeon (ROCm/MIGraphX). Same ROCm base as the OCR service.
+# If the GPU provider is missing at run time, thesys.model_batches.onnx_providers falls back to the CPU.
+FROM rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0@sha256:4449f856653602317e4101a76fce599c7fcd58ccec2e539951fce5f73083179e
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        tesseract-ocr-eng tesseract-ocr-por ca-certificates migraphx \
+    && rm -rf /var/lib/apt/lists/* \
+    && (id -u 10001 >/dev/null 2>&1 || useradd -m -u 10001 thesys) \
+    && install -d -m 0700 -o 10001 -g 10001 /srv/thesys /srv/models
+ENV TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata
+WORKDIR /app
+COPY requirements.txt requirements-semantic.txt ./
+# fastembed pulls the CPU build of onnxruntime; replace it with AMD's MIGraphX build, which keeps the CPU provider.
+RUN python -m pip install --no-cache-dir -r requirements.txt -r requirements-semantic.txt \
+    && python -m pip uninstall -y onnxruntime onnxruntime-gpu \
+    && python -m pip install --no-cache-dir "onnxruntime-migraphx>=1.22" \
+    && python -c "import onnxruntime as ort; print(ort.__version__, ort.get_available_providers())"
+COPY thesys ./thesys
+RUN chmod -R a+rX /app/thesys
+ENV HOME=/tmp
+USER 10001

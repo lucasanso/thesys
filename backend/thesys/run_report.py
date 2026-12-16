@@ -16,6 +16,8 @@ import subprocess
 from collections import Counter, defaultdict
 from statistics import mean, median
 
+from .execution import audit_progress
+from .judgment import DIAGNOSTIC_ACTIONS
 from .db import DATA, db
 from .runlog import entries
 
@@ -67,8 +69,12 @@ def report(audit):
         results = [json.loads(row["payload"]) for row in
                    conn.execute("SELECT payload FROM results WHERE audit=? ORDER BY part", (audit,))]
         usage = conn.execute("""SELECT step, status, count(*) AS calls, sum(input) AS input, sum(output) AS output,
-                                       avg(latency) AS latency, sum(cost) AS cost
+                                       avg(latency) AS latency, sum(cost) AS cost, sum(reserved) AS reserved
                                 FROM usage WHERE run=? GROUP BY step, status ORDER BY step""", (audit,)).fetchall()
+        progress = audit_progress(conn, audit, run["status"])
+        failures = conn.execute("""SELECT step,status,attempts,payload FROM claim_steps WHERE audit=?
+                                  AND (step='retry' OR status='falha_tecnica')""", (audit,)).fetchall()
+        literal_scope = json.loads(run["scope"]).get("literal_excluded", [])
         corpus = json.loads(run["corpus"] or "[]")
         documents = {row["id"]: row for row in conn.execute(
             "SELECT id, name, status FROM documents WHERE id IN (SELECT value FROM json_each(?))",
@@ -105,6 +111,48 @@ def report(audit):
             out.append(f"- {title}: " + ", ".join(f"{key} {value}" for key, value in counter.most_common()))
     out.append(f"- Sem evidência: {sum(1 for item in results if not item.get('evidence'))}")
 
+    out += ["", "## Tempos de execução", "",
+            f"- Tempo ativo: {progress['active_seconds']:.2f} s",
+            f"- Tempo em pausa: {progress['paused_seconds']:.2f} s"]
+    stage_totals = defaultdict(lambda: [0., 0])
+    shared = set()
+    slowest = []
+    for item in results:
+        elapsed = 0.
+        location = item.get("location", {})
+        for stage, value in item.get("timings", {}).items():
+            if value.get("shared"):
+                share = (location.get("page"), stage, value["n"], value["s"])
+                if share in shared:
+                    continue
+                shared.add(share)
+            else:
+                elapsed += value["s"]
+            stage_totals[stage][0] += value["s"]
+            stage_totals[stage][1] += value["n"]
+        slowest.append((item.get("processing_seconds", elapsed), location.get("page", 0), short(item.get("claim") or "")))
+    for stage, (seconds, count) in sorted(stage_totals.items()):
+        out.append(f"- {stage}: {seconds:.2f} s em {count} operações")
+    out += ["", "### Cinco afirmações mais lentas", ""]
+    out += [f"- {duration:.2f} s · p. {page} · {claim}" for duration, page, claim in sorted(slowest, reverse=True)[:5]]
+    if failures:
+        out += ["", "## Falhas e recuperação", ""]
+        for (stage, status), count in Counter((row["step"], row["status"]) for row in failures).most_common():
+            out.append(f"- {stage} · {status} · {count} registros")
+        out.append(f"- Retentativas registradas: {sum(row['attempts'] for row in failures if row['step'] == 'retry')}")
+    pending = [entry for row in results for entry in row.get("citation_diagnostics", [])]
+    if pending:
+        reasons = Counter(item["reason"] for item in pending)
+        citations = [row for row in results if row.get("citation")]
+        resolved = sum(bool(row.get("citation_documents")) for row in citations)
+        out += ["", "## Citações não localizadas", "", f"- {resolved} de {len(citations)} afirmações com citação tiveram fonte localizada."]
+        out += [f"- {key}: {count}" for key, count in reasons.most_common()]
+        out += [f"- {marker}: {count}" for marker, count in Counter(item["citation"] for item in pending).most_common(10)]
+        out.append("- " + DIAGNOSTIC_ACTIONS.get(reasons.most_common(1)[0][0], "Confira as referências."))
+    if literal_scope:
+        out += ["", "## Comparação literal", "", "As coincidências exigem avaliação humana."]
+        out += [f"- {item['name']} foi excluído da comparação ({item['reason']})." for item in literal_scope]
+
     examples = defaultdict(list)
     for item in results:
         if item.get("verdict") == "sustentada" and item.get("evidence"):
@@ -129,7 +177,11 @@ def report(audit):
         for row in usage:
             out.append(f"| {row['step']} | {row['status']} | {row['calls']} | {row['input']} | {row['output']} | "
                        f"{int(row['latency'] or 0)} |")
-        out.append(f"\nCusto estimado: US$ {sum(row['cost'] or 0 for row in usage):.4f}")
+        out.append(f"\nCusto registrado: US$ {sum(row['cost'] or 0 for row in usage):.4f}")
+        reserved = sum(row["reserved"] or 0 for row in usage if row["status"] in {"pending", "unknown"})
+        out.append(f"- Reserva pendente: US$ {reserved:.4f}")
+        wasted = sum(row["cost"] or 0 for row in usage if row["status"] == "invalid")
+        out.append(f"- Custo registrado em respostas inválidas: US$ {wasted:.4f}")
 
     lines = list(entries(audit))
     timings, events, finishes = [], Counter(), Counter()

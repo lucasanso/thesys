@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import secrets
 from pathlib import Path
 from zipfile import ZipFile
@@ -214,8 +215,8 @@ def check(url, token, folder, chromium, verify_crossref):
         check_sections(page, after)
         page.get_by_role("button", name="Chat", exact=True).click()
         question_field = page.get_by_role("textbox", name="Pergunta", exact=True)
-        sources = page.get_by_role("button", name="Fontes", exact=True)
-        source_field = page.get_by_role("textbox", name="Texto como fonte", exact=True)
+        sources = page.get_by_role("button", name=re.compile(r"^Material para análise"))
+        source_field = page.get_by_role("textbox", name="Texto para análise", exact=True)
         expect(sources).to_have_attribute("aria-expanded", "false")
         sources.hover()
         expect(source_field).to_be_visible()
@@ -228,7 +229,7 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(source_field).to_be_visible()
         sources.press("Escape")
         expect(sources).to_have_attribute("aria-expanded", "false")
-        source = ("Trecho de teste para a biblioteca desta conversa. " * 60)[:3000]
+        source = ("O material descreve a metaloenzima experimental Cedrom. " * 60)[:3000]
         source = source.ljust(3000, ".")
         draft = "Texto já escrito na mensagem."
         question_field.fill(draft)
@@ -236,8 +237,8 @@ def check(url, token, folder, chromium, verify_crossref):
         paste(question_field, source)
         expect(source_field).to_have_value(source)
         expect(question_field).to_have_value(draft)
-        paste(source_field, "a" * 3001)
-        expect(page.get_by_role("alert")).to_contain_text("3.000 caracteres")
+        paste(source_field, "a" * 30001)
+        expect(page.get_by_role("alert")).to_contain_text("30.000 caracteres")
         expect(source_field).to_have_value(source)
         page.get_by_role("button", name="Adicionar texto", exact=True).click()
         expect(sources).to_have_attribute("aria-expanded", "false")
@@ -245,10 +246,10 @@ def check(url, token, folder, chromium, verify_crossref):
         sources.click()
         expect(source_field).to_have_value("")
         question_field.clear()
-        paste(question_field, "x" * 3001)
-        expect(page.get_by_text("O limite é de 3.000 caracteres", exact=False)).to_be_visible()
+        paste(question_field, "x" * 30001)
+        expect(page.get_by_text("O material excede 30.000 caracteres", exact=False)).to_be_visible()
         expect(question_field).to_have_value("")
-        question = "O que diz o trecho de teste para a biblioteca?"
+        question = "Revise o material sobre a metaloenzima Cedrom."
         question_field.press_sequentially(question)
         expect(question_field).to_have_value(question)
         send = page.get_by_role("button", name="Enviar", exact=True)
@@ -258,16 +259,22 @@ def check(url, token, folder, chromium, verify_crossref):
         expect(question_field).to_be_focused()
         expect(sources).to_have_attribute("aria-expanded", "false")
         expect(page.locator(".question")).to_have_text(question)
-        expect(page.locator(".answer .citation").first).to_be_visible(timeout=30_000)
-        expect(page.get_by_text("Documentos encontrados", exact=True)).to_be_visible()
+        expect(page.locator(".answer").first).to_contain_text("então não é possível conferi-lo", timeout=30_000)
+        expect(page.get_by_role("heading", name="Fontes usadas")).to_have_count(0)
+        expect(page.get_by_label("Recurso do chat")).to_have_count(0)
         question_field.hover()
         sources.hover()
         expect(source_field).to_have_value("")
-        expect(page.get_by_role("region", name="Fontes desta conversa").get_by_text("Texto colado", exact=True)).to_have_count(0)
+        expect(page.get_by_role("region", name="Material para análise").get_by_text("Texto colado", exact=True)).to_be_visible()
         question_field.fill(question)
         question_field.press("Enter")
         expect(page.locator(".answer")).to_have_count(2, timeout=30_000)
-        expect(page.locator(".answer").last).to_contain_text("Evidência insuficiente")
+        expect(page.locator(".answer").last).to_contain_text("então não é possível conferi-lo")
+        sources.click()
+        with page.expect_response(lambda response: response.request.method == "DELETE" and "/chat/sources/" in response.url) as removal:
+            page.get_by_role("button", name="Remover Texto colado").click()
+        assert removal.value.status == 204
+        expect(page.get_by_text("Texto colado", exact=True)).to_have_count(0)
         if verify_crossref:
             page.get_by_role("button", name="Biblioteca", exact=True).click()
             page.get_by_role("group", name="Forma de importação").get_by_role("button", name="Arquivos PDF", exact=True).click()
@@ -319,8 +326,8 @@ def check(url, token, folder, chromium, verify_crossref):
                 send.click()
             assert answer.value.status == 202 and answer.value.headers["content-type"].startswith("application/json")
             expect(page.get_by_role("alert")).to_have_count(0)
-            expect(page.get_by_text("Encontrei trechos para conferência.", exact=False)).to_be_visible(timeout=30_000)
-            page.get_by_role("button", name="artigo-doi.pdf · p. 1", exact=True).click()
+            expect(page.get_by_role("heading", name="Fontes usadas")).to_be_visible(timeout=30_000)
+            page.get_by_role("button", name=re.compile(r"\[1\].*p\. 1")).click()
             expect(page.get_by_role("dialog", name="Visualizador de evidência").get_by_label("Página 1 do PDF")).to_be_visible()
             page.keyboard.press("Escape")
             expect(question_field).to_have_value("")
@@ -337,7 +344,7 @@ def check(url, token, folder, chromium, verify_crossref):
         page.get_by_role("button", name="Conversas anteriores", exact=True).click()
         page.locator(".chat-archive-list .run-row").first.click()
         expect(page.get_by_text("Disponível até", exact=False)).to_be_visible()
-        expect(page.locator(".chat-archive .answer").first).to_contain_text("Trecho de teste")
+        expect(page.locator(".chat-archive .answer").first).to_contain_text("então não é possível conferi-lo")
         page.get_by_role("button", name="Todas as conversas", exact=True).click()
         expect(page.locator(".chat-archive-list .run-row")).to_have_count(1)
         page.get_by_role("button", name="Auditorias", exact=True).click()

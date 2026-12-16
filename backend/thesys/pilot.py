@@ -8,9 +8,9 @@ from .llm import digest, inference_identity, model
 
 def estimate_run(conn, project, parts, mode="deep"):
     samples = conn.execute('''
-        SELECT a.total, max(0, (julianday(a.updated)-julianday(a.created))*86400) AS seconds,
+        SELECT a.total, coalesce(t.active, max(0, (julianday(a.updated)-julianday(a.created))*86400)) AS seconds,
             coalesce((SELECT sum(u.cost) FROM usage u WHERE u.run=a.id AND u.project=a.project),0) AS cost
-        FROM audits a JOIN audit_inference i ON i.audit=a.id
+        FROM audits a JOIN audit_inference i ON i.audit=a.id LEFT JOIN audit_activity t ON t.audit=a.id
         WHERE a.project=? AND a.status='completed' AND a.model=? AND a.total>0 AND i.fingerprint=?
         AND EXISTS(SELECT 1 FROM usage u WHERE u.run=a.id AND u.project=a.project AND u.status='recorded')
         AND NOT EXISTS(SELECT 1 FROM usage u WHERE u.run=a.id AND u.project=a.project AND u.status IN ('pending','unknown'))

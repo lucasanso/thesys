@@ -1,8 +1,10 @@
+from .telemetry import timed
+
 import math
 import re
 from bisect import bisect_left
 
-from .citations import (ANAPHORA, DEFAULT_INHERITANCE_PARAGRAPHS, NUMBERED, citation_indices, citation_key,
+from .citations import (ANAPHORA, DEFAULT_INHERITANCE_PARAGRAPHS, NUMBERED, citation_indices, numbered_entries, citation_key,
                         contextual_markers, layout_markers, paragraph_sources, split_citation)
 from .evidence import normalize
 from .retrieval import HEADINGS, bibliography_boundary
@@ -49,6 +51,7 @@ def sentence_ends(text):
     return ends
 
 
+@timed("segmentacao")
 def split_thesis(pages, scope, *, legacy=False, size=2200):
     pages = list(pages)
     chapter = (scope.get("chapter") or "").strip()
@@ -71,10 +74,9 @@ def split_thesis(pages, scope, *, legacy=False, size=2200):
     boundaries = [bibliography_boundary(page["text"]) for page in pages]
     bibliography_index = next((index for index, boundary in enumerate(boundaries) if boundary), None)
     if bibliography_index is not None:
-        for index in range(bibliography_index, len(pages)):
-            boundary = boundaries[index] if index == bibliography_index else None
-            numbered.update(match[1] or match[2] for match in
-                            NUMBERED.finditer(pages[index]["text"], boundary.end() if boundary else 0))
+        listed = "\n".join(pages[index]["text"][boundaries[index].end() if index == bibliography_index else 0:]
+                            for index in range(bibliography_index, len(pages)))
+        numbered.update(match[1] or match[2] for match in numbered_entries(listed))
     for page, heading in zip(pages, boundaries):
         if (last_page is not None and page["number"] != last_page + 1) or page["review"]:
             previous = subsection = None
@@ -156,6 +158,9 @@ def split_thesis(pages, scope, *, legacy=False, size=2200):
             if not scope.get("paragraph_first", 1) <= selected_paragraphs <= scope.get("paragraph_last", 50000):
                 continue
             marker_starts = [marker["start"] for marker in markers]
+            features = page.get("features", {})
+            excluded = [item for category in ("captions", "margins", "footnotes") for item in features.get(category, ())]
+            paragraph_words = len(re.findall(r"[^\W_]+", body))
             start = match.start()
             while start < match.end():
                 end = min(start + size, match.end())
@@ -172,6 +177,11 @@ def split_thesis(pages, scope, *, legacy=False, size=2200):
                 parts.append({"page": page["number"], "start": start, "end": end,
                               "text": text[start:end], "review": page["review"],
                               "citation_context": {**context, "markers": markers[first_marker:last_marker]},
+                              "overlap_paragraph_words": paragraph_words,
+                              "overlap_excluded": [[max(0, item["start"] - start), min(end, item["end"]) - start]
+                                                   for item in excluded if item["start"] < end and start < item["end"]],
+                              "overlap_quotes": [[max(0, item["start"] - start), min(end, item["end"]) - start]
+                                                 for item in features.get("quotes", ()) if item["start"] < end and start < item["end"]],
                               "section_path": section_path, "preceding_text": (text[paragraph_start:start] or prior_text)[-400:],
                               **({"content_start": min(end, paragraph_start) - start} if start < paragraph_start else {})})
                 start = end

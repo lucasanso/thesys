@@ -88,7 +88,7 @@ def initialize():
             kind TEXT NOT NULL, format TEXT NOT NULL, name TEXT NOT NULL, sha TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'queued', metadata TEXT NOT NULL DEFAULT '{}', error TEXT,
             created TEXT DEFAULT CURRENT_TIMESTAMP, chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE,
-            chat_consumed INTEGER NOT NULL DEFAULT 0,
+            chat_removed INTEGER NOT NULL DEFAULT 0,
             UNIQUE(project, kind, sha)
         );
         CREATE TABLE IF NOT EXISTS pages (
@@ -137,6 +137,9 @@ def initialize():
         CREATE VIRTUAL TABLE IF NOT EXISTS lexical USING fts5(
             id UNINDEXED, project UNINDEXED, text, tokenize='unicode61 remove_diacritics 2'
         );
+        CREATE VIRTUAL TABLE IF NOT EXISTS article_summaries USING fts5(
+            document UNINDEXED, project UNINDEXED, text, tokenize='unicode61 remove_diacritics 2'
+        );
         CREATE TABLE IF NOT EXISTS audits (
             id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
             document TEXT NOT NULL REFERENCES documents ON DELETE CASCADE, scope TEXT NOT NULL,
@@ -154,6 +157,35 @@ def initialize():
             audit TEXT NOT NULL REFERENCES audits ON DELETE CASCADE,
             part INTEGER NOT NULL, payload TEXT NOT NULL, drafts TEXT,
             PRIMARY KEY(audit, part)
+        );
+        CREATE TABLE IF NOT EXISTS project_institutions (
+            project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+            aliases TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS claim_steps (
+            audit TEXT NOT NULL REFERENCES audits ON DELETE CASCADE,
+            claim_id TEXT NOT NULL, step TEXT NOT NULL, key TEXT NOT NULL,
+            status TEXT NOT NULL, payload TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+            updated REAL NOT NULL, not_before REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY(audit,claim_id,step,key)
+        );
+        CREATE INDEX IF NOT EXISTS claim_steps_due ON claim_steps(audit,status,not_before);
+        CREATE TABLE IF NOT EXISTS audit_activity (
+            audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE,
+            status TEXT NOT NULL, since REAL NOT NULL, active REAL NOT NULL DEFAULT 0,
+            paused REAL NOT NULL DEFAULT 0, stage TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS provider_breakers (
+            fingerprint TEXT PRIMARY KEY, failures INTEGER NOT NULL, first_failure REAL NOT NULL,
+            opened REAL, probe_at REAL, detail TEXT NOT NULL, permanent INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS inference_cache (
+            key TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            payload TEXT NOT NULL, created REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS inference_cache_age ON inference_cache(created);
+        CREATE TABLE IF NOT EXISTS job_heartbeats (
+            lane TEXT NOT NULL, job TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(lane,job)
         );
         CREATE TABLE IF NOT EXISTS audit_bibliography (
             audit TEXT PRIMARY KEY REFERENCES audits ON DELETE CASCADE, entries TEXT NOT NULL
@@ -228,15 +260,8 @@ def initialize():
             conn.execute("ALTER TABLE documents ADD COLUMN chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE")
         if "session" not in {row["name"] for row in conn.execute("PRAGMA table_info(chat)")}:
             conn.execute("ALTER TABLE chat ADD COLUMN session TEXT REFERENCES chat_sessions ON DELETE CASCADE")
-        if "chat_consumed" not in document_columns:
-            conn.execute("ALTER TABLE documents ADD COLUMN chat_consumed INTEGER NOT NULL DEFAULT 0")
-            conn.execute("""UPDATE documents AS d SET chat_consumed=1
-                WHERE d.chat_session IS NOT NULL AND d.format='txt' AND (
-                    EXISTS(SELECT 1 FROM chat_jobs j, json_each(j.payload,'$.documents') doc
-                           WHERE j.session=d.chat_session AND doc.value=d.id)
-                    OR EXISTS(SELECT 1 FROM chat c, json_each(c.response,'$.evidence') evidence
-                              WHERE c.session=d.chat_session AND json_extract(evidence.value,'$.document')=d.id)
-                )""")
+        if "chat_removed" not in document_columns:
+            conn.execute("ALTER TABLE documents ADD COLUMN chat_removed INTEGER NOT NULL DEFAULT 0")
         if "chat_session" not in {row["name"] for row in conn.execute("PRAGMA table_info(cache)")}:
             conn.execute("PRAGMA secure_delete=ON")
             conn.execute("ALTER TABLE cache ADD COLUMN chat_session TEXT REFERENCES chat_sessions ON DELETE CASCADE")

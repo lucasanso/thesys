@@ -2,23 +2,28 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from functools import wraps
 
 from pydantic import ValidationError
 
-from .citations import bibliography_author, bibliography_catalog, mentioned_sources, matches_author, resolve_sources
+from .citations import (article_years, bibliography_author, bibliography_catalog, citation_diagnostic, institutions_in,
+                        mentioned_sources, matches_author, references, resolve_sources, YEAR)
 from .comparison import compare_batch
 from .confidence import estimate_confidence
 from .findings import indeterminate
 from .evidence import JUDGE_CLASSES, NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, Judgment, Quote, literal_evidence
-from .llm import BOOLEAN, STRING, InvalidJSON, Refused, Truncated, array, cached_response, call, object_schema, save_response
+from .llm import (BOOLEAN, STRING, ContextFailure, InvalidJSON, Refused, TechnicalFailure, Truncated, array, cached_response,
+                  call, inference_identity, object_schema, save_response)
+from .execution import CLAIM, claim_profile, step
 from . import nli
 from .risk import flag as flag_risk
 from .db import db, dump
 from .language import identify_language
-from .numbers import compare as compare_numbers
+from .numbers import compare as compare_numbers, quantities
 from .retrieval import take_stats
+from .telemetry import measure, timed as time_stage
 from .retrieval import document_chunks, passage_windows, query_embedding_scope, retrieve, search_terms
 
 CRITICAL = {"contraditória", "não sustentada"}
@@ -66,7 +71,7 @@ def select_examples(rows, limit=4):
     return chosen[:limit]
 
 
-def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
+def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False, compact=False):
     references = {str(index): row["id"] for index, row in enumerate(rows, 1)}
     hints = nli.read(claim["claim"], rows)
     payload = {"claim": claim["claim"], "thesis_sentence": claim["quote"], "citation": claim["citation"],
@@ -79,7 +84,7 @@ def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
                ], "expanded": expanded, **({"tiebreak": True} if tiebreak else {}),
                **({"whole_source": True} if whole else {}),
                **({"uncited": True} if claim.get("citation_status") == "sem citação" else {})}
-    examples = researcher_examples(run["project"])
+    examples = [] if compact else researcher_examples(run["project"])
     if examples:
         payload["researcher_examples"] = examples
     cache_key, cached = cached_response(run["project"], "judgment", run["prompt"],
@@ -125,13 +130,17 @@ def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
     if tiebreak:
         instruction += (" Duas leituras anteriores divergiram sobre um alerta crítico: leia todos os trechos com "
                         "atenção a população, medida e condições antes de decidir.")
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             raw = call(run["project"], run["id"], "judgment",
                        instruction + ("" if attempt == 0 else " Na tentativa anterior, as citações não foram "
                                       "encontradas literalmente: copie frases curtas exatamente como aparecem em text."),
                        payload, schema, page=claim["location"]["page"])
             result = Judgment.model_validate(raw)
+        except ContextFailure:
+            if compact or len(rows) < 2:
+                raise
+            return judge(run, claim, rows[:max(1, len(rows) // 2)], expanded, tiebreak=tiebreak, compact=True)
         except ValidationError:
             reason = "O modelo devolveu um julgamento fora do formato esperado."
             continue
@@ -246,7 +255,7 @@ def with_neighbors(rows, chunks, hits):
 
 
 def english_query(run, claim):
-    """Translate the claim for lexical search in English sources; the embeddings are already multilingual."""
+    """Translate the claim into English; kept as before so the cached translations stay valid."""
     payload = {"claim": claim["claim"]}
     key, cached = cached_response(run["project"], "query-en", "v1", payload)
     if cached is not None:
@@ -255,7 +264,7 @@ def english_query(run, claim):
         raw = call(run["project"], run["id"], "query_translation",
                    "Traduza a afirmação para o inglês técnico usado em artigos científicos, preservando números, "
                    "unidades, populações e termos técnicos. Devolva só a tradução em query.",
-                   payload, object_schema(query=STRING), page=claim["location"]["page"])
+                   payload, object_schema(query=STRING), page=(claim.get("location") or {}).get("page"))
     except (InvalidJSON, Refused, Truncated):
         return ""
     query = raw.get("query", "") if isinstance(raw, dict) else ""
@@ -265,29 +274,75 @@ def english_query(run, claim):
     return ""
 
 
+def translated_query(run, claim, language):
+    """Translate the claim into a language of the library; the original query is always searched too."""
+    if language == "en":
+        return english_query(run, claim)
+    payload = {"claim": claim["claim"], "language": language}
+    key, cached = cached_response(run["project"], f"query-{language}", "v1", payload)
+    if cached is not None:
+        return cached.get("query", "")
+    try:
+        raw = call(run["project"], run["id"], "query_translation",
+                   "Traduza a afirmação para o idioma indicado em language (código ISO 639-1), no registro técnico "
+                   "usado em artigos científicos, preservando números, unidades, populações e termos técnicos. "
+                   "Devolva só a tradução em query.",
+                   payload, object_schema(query=STRING), page=(claim.get("location") or {}).get("page"))
+    except (InvalidJSON, Refused, Truncated):
+        return ""
+    query = raw.get("query", "") if isinstance(raw, dict) else ""
+    if isinstance(query, str) and query.strip():
+        save_response(run["project"], key, {"query": query.strip()})
+        return query.strip()
+    return ""
+
+
+def library_languages(run, ids):
+    """Languages of the articles being searched, as their metadata records them; no language is assumed."""
+    found = {(item.get("metadata") or {}).get("language") for item in run["corpus"] if item["id"] in set(ids)}
+    # "und" marks an article whose language was not detected: there is nothing to translate into.
+    return sorted(language for language in found
+                  if isinstance(language, str) and language != "und" and re.fullmatch(r"[a-z]{2,3}", language))
+
+
 def queries(run, claim, query, ids):
+    """The original query plus one translation for each other language present among the searched articles."""
     found = [query]
-    languages = {item["metadata"].get("language") for item in run["corpus"] if item["id"] in ids}
-    if "en" in languages and identify_language(claim["claim"] + " " + claim["quote"]) != "en":
-        translated = english_query(run, claim)
-        if translated:
-            found.append(translated)
+    own = identify_language(claim["claim"] + " " + claim["quote"])
+    if own == "und":
+        # Short claims are often undetectable; the language declared for the audited material decides then.
+        own = (run.get("scope") or {}).get("language") or own
+    for language in library_languages(run, ids):
+        if language != own:
+            translated = translated_query(run, claim, language)
+            if translated and translated not in found:
+                found.append(translated)
     return found
+
+
+def judge_step(run, claim, rows, *, expanded=False, tiebreak=False, whole=False):
+    stage = "desempate" if tiebreak else "segunda_leitura" if expanded else "primeira_leitura"
+    identity = [inference_identity(), run.get("prompt"), run.get("index_identity"), claim["citation"],
+                claim["claim"], claim["quote"], rows, whole]
+    options = {"whole": whole, **({"tiebreak": True} if tiebreak else {})}
+    return step(stage, identity, lambda: judge(run, claim, rows, expanded, **options),
+                accept=lambda value: value[0] is not None)
 
 
 def evaluate(run, claim, query, ids):
     """Judge a claim against the given sources; return (result, first judgment, failure reason and code)."""
-    chunks = document_chunks(run["project"], ids)
+    identity = [run.get("index_identity"), query, ids]
+    chunks = step("evidencias_recuperadas", [identity, "documento"], lambda: document_chunks(run["project"], ids))
     whole = bool(chunks) and len(fit(chunks)) == len(chunks)
-    searches = queries(run, claim, query, ids)
+    searches = [query] if whole else queries(run, claim, query, ids)
     if whole:
         # The article fits in one request: the model reads all of it and retrieval cannot miss the passage.
         initial = chunks
     else:
-        ranked = merge(*(retrieve(run["project"], item, ids, 20, 7) for item in searches))
-        initial = fit(with_neighbors(ranked[:6], chunks, 3), query=query)
+        initial = step("evidencias_recuperadas", [identity, searches, "inicial"], lambda: fit(
+            with_neighbors(merge(*(retrieve(run["project"], item, ids, 20, 7, allow_lexical_fallback=True) for item in searches))[:6], chunks, 3), query=query))
     if initial:
-        first, reason = judge(run, claim, initial, False, whole=whole)
+        first, reason = judge_step(run, claim, initial, whole=whole)
     else:
         first, reason = None, "A busca não encontrou trechos no artigo citado."
     code = "avaliacao_invalida" if initial else "sem_trechos_recuperados"
@@ -298,15 +353,15 @@ def evaluate(run, claim, query, ids):
     if whole:
         expanded = chunks
     else:
-        ranked = merge(*(retrieve(run["project"], item, ids, 40, 15) for item in searches))
-        expanded = fit(with_neighbors(ranked, chunks, 6), query=query)
-    second, second_reason = judge(run, claim, expanded, True, whole=whole) if expanded else (None, reason)
+        expanded = step("evidencias_recuperadas", [identity, searches, "ampliada"], lambda: fit(
+            with_neighbors(merge(*(retrieve(run["project"], item, ids, 40, 15, allow_lexical_fallback=True) for item in searches)), chunks, 6), query=query))
+    second, second_reason = judge_step(run, claim, expanded, expanded=True, whole=whole) if expanded else (None, reason)
     if expanded:
         code = "avaliacao_invalida" if second is None else code
     result = reconcile(first, second)
     if result is not None and result.get("disagreement"):
         # A third reading settles a critical alert; only an unresolved split stays indeterminate.
-        third, _ = judge(run, claim, expanded, True, tiebreak=True, whole=whole)
+        third, _ = judge_step(run, claim, expanded, expanded=True, tiebreak=True, whole=whole)
         verdicts = {first["verdict"], second["verdict"]}
         if third and third["verdict"] in verdicts and third["verdict"] != "indeterminada":
             result = note({**third, "tiebreak": True}, "Classificação decidida por uma terceira leitura após divergência.")
@@ -353,7 +408,8 @@ def inference_threshold(name, default):
 
 
 def score_candidates(query, rows):
-    reranked = bool(os.environ.get("RERANKER_MODEL")) or any("rerank_score" in row for row in rows)
+    reranked = (bool(os.environ.get("RERANKER_MODEL")) and not any(row.get("retrieval_fallback") for row in rows)
+                or any("rerank_score" in row for row in rows))
     minimum = inference_threshold("RAG_RERANK_MIN", .65) if reranked else inference_threshold("RAG_LEXICAL_MIN", .55)
     margin = max(0, inference_threshold("RAG_RERANK_MARGIN", .15) if reranked else inference_threshold("RAG_LEXICAL_MARGIN", .15))
     query_terms = set(search_terms(query))
@@ -371,8 +427,14 @@ def score_candidates(query, rows):
     best = ranked[0][1] if ranked else None
     gap = best - ranked[1][1] if len(ranked) > 1 else None
     supported = bool(best is not None and best >= minimum and (gap is None or gap > 0 and gap >= margin))
+    # Articles above the relevance floor are read together when no single one stands out, so a claim that several
+    # articles support is judged instead of being dropped for lack of margin. A reranker score of 0 is 50% relevance.
+    floor = inference_threshold("RAG_RERANK_FLOOR", 0.0) if reranked else minimum
+    limit = max(1, int(inference_threshold("RAG_UNCITED_CANDIDATES", 3)))
+    candidates = [document for document, score in ranked if score >= floor][:limit]
     return (ranked[0][0] if supported else None), {"method": "reranker" if reranked else "sobreposição lexical",
-            "score": best, "minimum": minimum, "margin": gap, "required_margin": margin}
+            "score": best, "minimum": minimum, "margin": gap, "required_margin": margin,
+            "floor": floor, "candidates": candidates}
 
 
 def no_reference(claim, reason, rows=(), ranking=None):
@@ -409,38 +471,127 @@ def verify_uncited(run, claim):
             if matches_author(mention, author):
                 matching.update(entry.get("documents", ()))
     ids = sorted(matching) if matching else [article["id"] for article in corpus]
-    rows = retrieve(run["project"], query, ids, 60, 12, allow_lexical_fallback=True, passage_size=1400, unrestricted=True)
-    rows = [row for row in rows if not row.get("review")]
-    selected, ranking = score_candidates(query, rows)
+    searches = queries(run, claim, query, ids)
+    found = {}
+    for search in searches:
+        # Most articles are in English: the translated query is what the lexical index and the reranker can match.
+        for row in step("evidencias_recuperadas", [run.get("index_identity"), search, ids, "biblioteca"], lambda: retrieve(
+                run["project"], search, ids, 60, 12, allow_lexical_fallback=True, passage_size=1400, unrestricted=True)):
+            previous = found.get(row["id"])
+            if previous is None or row.get("rerank_score", -math.inf) > previous.get("rerank_score", -math.inf):
+                found[row["id"]] = row
+    rows = sorted((row for row in found.values() if not row.get("review")),
+                  key=lambda row: -row.get("rerank_score", -math.inf))
+    selected, ranking = score_candidates(" ".join(searches), rows)
     if len(matching) == 1 and rows:
         selected = next(iter(matching))
-    if not selected:
+    documents = [selected] if selected else list(ranking.get("candidates") or ())
+    if not documents:
         reason = ("A menção corresponde a mais de um artigo e as passagens não distinguem uma fonte com segurança."
                   if len(matching) > 1 else
-                  "A busca encontrou artigos próximos, mas a pontuação ou a diferença entre eles não permite atribuir uma fonte."
+                  "A busca encontrou artigos próximos, mas nenhum com relevância suficiente para atribuir uma fonte."
                   if rows else "A busca não recuperou passagens adequadas para atribuir uma fonte.")
         return no_reference(claim, reason, rows, ranking)
-    passages = fit([row for row in rows if row["document"] == selected][:6], budget=6800, query=query)
-    result = compare_batch({**run, "current_page": claim.get("location", {}).get("page")}, query, passages,
-                           purpose="deep_analysis",
-                           target_excerpt=None if claim.get("extraction_status") == "trecho_original" else claim["quote"]) if passages else None
+    per_document = 6 if len(documents) == 1 else 3
+    grouped = [[row for row in rows if row["document"] == document][:per_document] for document in documents]
+    ordered = [row for rank in range(per_document) for group in grouped if rank < len(group) for row in [group[rank]]]
+    passages = fit(ordered, budget=6800, query=query)
+    result = step("primeira_leitura", [inference_identity(), run.get("prompt"), query, claim["quote"], passages, "biblioteca"],
+                  lambda: compare_batch({**run, "current_page": claim.get("location", {}).get("page")}, query, passages,
+                                        purpose="deep_analysis",
+                                        target_excerpt=None if claim.get("extraction_status") == "trecho_original" else claim["quote"]),
+                  accept=lambda value: value["verdict"] != "indeterminada") if passages else None
     if result and result.get("scope_match") == "parcial" and result["verdict"] == "sustentada":
         result = {**result, "verdict": "parcial"}
-    verified = [item for item in result["evidence"] if item["document"] == selected and not item.get("review_required")] if result else []
+    verified = [item for item in result["evidence"] if item["document"] in documents and not item.get("review_required")] if result else []
     if not verified or result["verdict"] not in {"sustentada", "parcial"} or result.get("scope_match") not in {"direto", "parcial"}:
         return no_reference(claim, "Os artigos recuperados não permitem atribuir sustentação à afirmação.", rows, ranking)
-    title = next((article["metadata"].get("title") or article.get("name") or selected
-                  for article in corpus if article["id"] == selected), selected)
+    attributed = list(dict.fromkeys(item["document"] for item in verified))
+    titles = {article["id"]: article["metadata"].get("title") or article.get("name") or article["id"]
+              for article in corpus if article["id"] in attributed}
+    title = "; ".join(titles.get(document, document) for document in attributed)
     reason = ("A menção foi associada a um artigo pela autoria ou bibliografia, com passagem verificável."
-              if matching else "A busca identificou o artigo com pontuação suficiente e uma passagem verificável.")
+              if matching else "A busca identificou o artigo com pontuação suficiente e uma passagem verificável."
+              if len(documents) == 1 else
+              "Vários artigos tinham relevância próxima; a leitura conjunta encontrou passagem verificável em "
+              + ("um deles." if len(attributed) == 1 else f"{len(attributed)} deles."))
     return {**claim, **result, "citation_status": "sem citação", "citation_origin": "mencao_autoral" if matching else "inferida_rag",
-            "citation_reason": reason, "citation_documents": [selected], "attribution_score": ranking,
+            "citation_reason": reason, "citation_documents": attributed, "attribution_score": ranking,
             "evidence": verified, "recommendation": f"Considere citar {title}, após conferir a passagem.",
             "needs_review": True, "assessment": "fonte sugerida", "severity": "revisão", "complementary": [],
             "hallucination_risk": None, "hallucination_signals": [],
             "confidence": estimate_confidence(result["verdict"], verified, pending=True)}
 
 
+DIAGNOSTIC_ACTIONS = {
+    "sem_bibliografia": "Forneça a bibliografia da tese.",
+    "autor_institucional": "Importe a publicação da instituição na biblioteca ou, se ela já estiver lá, informe a instituição como autora nos metadados.",
+    "ano_divergente": "Confira o ano na bibliografia e nos metadados da fonte.",
+    "grafia_divergente": "Confira a grafia do autor na bibliografia e nos metadados.",
+    "metadados_incompletos": "Complete os metadados da fonte na biblioteca.",
+    "ausente": "Importe a fonte citada na biblioteca.",
+    "referencia_ambigua": "Escolha a fonte na conferência de referências.",
+}
+
+
+def official_reference(run, claim, candidates):
+    catalog = run.get("bibliography_entries", run.get("bibliography", ""))
+    marker = claim["citation"]
+    orgs = institutions_in(marker + " " + " ".join(references(marker, catalog)))
+    matches = [doc for doc in run["corpus"] if doc["id"] in candidates]
+    orgs.update(org for doc in matches for org in institutions_in(doc["metadata"].get("authors") or ""))
+    if not orgs or not quantities(claim["quote"], skip=marker):
+        return {}
+    years = {year[:4] for year in YEAR.findall(marker)}
+    official = {doc["metadata"]["url"] for doc in matches if doc["metadata"].get("url")
+                and institutions_in(doc["metadata"].get("authors") or "") & orgs
+                and (not years or article_years(doc["metadata"]) & set(years))}
+    return {"numeric_institutional": True, "recommendation": "Confira o valor na publicação oficial.",
+            **({"official_url": next(iter(official))} if len(official) == 1 else {})}
+
+
+def unresolved_citation(run, claim, unresolved):
+    corpus = run["corpus"]
+    catalog = run.get("bibliography_entries")
+    if catalog is None:
+        catalog = bibliography_catalog(run.get("bibliography", ""), corpus)
+    details = []
+    for marker, state, matches in unresolved:
+        reason, ids = citation_diagnostic(marker, catalog, corpus, matches if state == "ambígua" else ())
+        details.append({"citation": marker, "reason": reason, "candidates": ids})
+    ambiguous = any(item["reason"] == "referencia_ambigua" for item in details)
+    reason = "Há mais de uma fonte possível para esta citação." if ambiguous else "A referência citada não foi localizada na biblioteca."
+    if ambiguous:
+        candidates = {key for item in details for key in item["candidates"]}
+        names = [doc["metadata"].get("title") or doc.get("name") or doc["id"] for doc in corpus if doc["id"] in candidates]
+        if names:
+            reason += " Confira " + ", ".join(names[:4]) + "."
+    finding = indeterminate(claim, reason, "referencia_ambigua" if ambiguous else "fonte_nao_localizada")
+    finding.update(verdict="indeterminada" if ambiguous else SOURCE_UNAVAILABLE, citation_diagnostics=details,
+                   recommendation=DIAGNOSTIC_ACTIONS[details[0]["reason"]] if details else DIAGNOSTIC_ACTIONS["ausente"])
+    if not ambiguous:
+        finding.pop("reason_code", None)
+    official = official_reference(run, claim, {key for item in details for key in item["candidates"]})
+    if official:
+        finding.update(official)
+    elif not ambiguous and claim_profile() != "rapido" and CLAIM.get() is not None and corpus:
+        inferred = verify_uncited(run, {**claim, "citation": "", "citation_origin": "sem_atribuicao", "citation_mention": None})
+        if inferred["verdict"] in {"sustentada", "parcial"}:
+            finding["alternative_support"] = {key: inferred[key] for key in
+                                              ("verdict", "citation_origin", "citation_reason", "evidence", "recommendation")}
+        finding["complementary"] = inferred.get("complementary", [])
+    return finding
+
+
+def citation_sources(run, citation):
+    corpus = run["corpus"]
+    bibliography = run.get("bibliography_entries", run["bibliography"])
+    choices = run.get("scope", {}).get("citation_choices")
+    marker = [citation, bibliography, run.get("index_identity") or corpus, choices]
+    return step("fonte_resolvida", marker, lambda: resolve_sources(citation, bibliography, corpus, choices=choices))
+
+
+@time_stage("desambiguacao")
 def disambiguate(run, claim, query, candidates):
     """Judge an ambiguous reference against each candidate and keep the only one that addresses the claim."""
     outcomes = []
@@ -482,8 +633,7 @@ def audit_claim(run, claim):
     first = None
     if not citation:
         return verify_uncited(run, claim)
-    ids, unresolved = resolve_sources(citation, run.get("bibliography_entries", run["bibliography"]), run["corpus"],
-                                      choices=run["scope"].get("citation_choices"))
+    ids, unresolved = citation_sources(run, citation)
     states = {state for _, state, _ in unresolved}
     claim = {**claim, "citation_status": "localizada" if ids else "ambígua" if "ambígua" in states else "não localizada",
              "citation_documents": ids}
@@ -499,19 +649,8 @@ def audit_claim(run, claim):
             result, first = note(chosen[1], "Referência ambígua: a fonte foi escolhida pelo conteúdo; confirme-a."), chosen[2]
             claim = {**claim, "citation_status": "desambiguada", "citation_documents": ids}
             unresolved = [item for item in unresolved if item[1] != "ambígua"]
-        elif candidates:
-            names = [item["metadata"].get("title") or item.get("name") or item["id"]
-                     for item in run["corpus"] if item["id"] in candidates]
-            return indeterminate(claim, "Referência ambígua entre: " + "; ".join(names[:4]) + ".", "referencia_ambigua")
         else:
-            detail = "; ".join(f"{marker}: referência {state}" for marker, state, _ in unresolved[:5])
-            result = indeterminate(claim, (detail + ".") if detail else "Referência não localizada na biblioteca.")
-            related = retrieve(run["project"], query, [item["id"] for item in run["corpus"]], 60, 6,
-                               allow_lexical_fallback=True, rerank=False, unrestricted=True)
-            result.update(verdict=SOURCE_UNAVAILABLE, recommendation="Importe o artigo citado na Biblioteca.",
-                          complementary=[{key: row[key] for key in ("document", "name", "page")} for row in related])
-            result.pop("reason_code")
-            return result
+            return unresolved_citation(run, claim, unresolved)
     if unresolved:
         result = note(result, *(f"{marker}: referência {state}" for marker, state, _ in unresolved))
     if claim.get("citation_link") == "fim do parágrafo" and result["verdict"] in CRITICAL | {OUTSIDE_SCOPE}:
@@ -524,7 +663,10 @@ def audit_claim(run, claim):
     other_ids = [item["id"] for item in run["corpus"] if item["id"] not in ids]
     complementary = {}
     # Related sources are only suggestions: hybrid search is enough, without the expensive reranking.
-    for row in retrieve(run["project"], query, other_ids, 20, 6, rerank=False):
+    deferred = claim_profile() != "rigoroso" and CLAIM.get() is not None and bool(other_ids)
+    with measure("complementares", count=int(not deferred and bool(other_ids))):
+        related = [] if deferred else retrieve(run["project"], query, other_ids, 20, 6, rerank=False)
+    for row in related:
         complementary[row["document"]] = {"document": row["document"], "name": row["name"], "page": row["page"]}
     missing_numbers, conflicts = [], []
     if result["verdict"] not in {OUTSIDE_SCOPE, "indeterminada"} and result["evidence"]:
@@ -559,7 +701,7 @@ def audit_claim(run, claim):
     pending = bool(result["missing_information"]) or (bool(missing_numbers) and not high)
     confidence = estimate_confidence(result["verdict"], result["evidence"], cited=True,
                                      repeated=repeated, pending=pending, independent=independent)
-    return {**claim, **result, "complementary": list(complementary.values()), "numbers_to_review": missing_numbers,
+    return {**claim, **result, **official_reference(run, claim, ids), "complementary": list(complementary.values()), "complementary_pending": deferred, "numbers_to_review": missing_numbers,
             "numeric_conflicts": conflicts,
             "needs_review": result["needs_review"] or high or bool(missing_numbers) or result["verdict"] == OUTSIDE_SCOPE,
             "severity": "alta" if high else "revisão" if result["verdict"] != "sustentada" or missing_numbers else "baixa",

@@ -90,3 +90,103 @@ Use o token de um pesquisador de teste e um diretório de saída inexistente. O 
 O fluxo passou no Chromium contra a imagem Docker e, com a consulta real ao Crossref, contra a execução local. A suíte do backend passou em 17 testes com Qdrant real.
 
 Em uma auditoria adicional, o processo do Qwen local ficou indisponível após o primeiro trecho. A execução pausou com o resultado salvo. Após a recuperação do processo, o teste retomou a mesma auditoria pelo navegador, conferiu a fonte no PDF original e exportou JSON e CSV. Permaneceram registradas seis respostas do modelo e três tentativas com consumo não confirmado. A reexecução no mesmo escopo devolveu as mesmas classificações e evidências com zero novas chamadas.
+
+
+## Plano de testes do chat no Codespaces
+
+Use a revisão de `develop` que contém o chat baseado na Biblioteca. Registre o commit, o projeto de teste, as revisões dos modelos e o perfil de hardware. Use uma instância com os artigos e as teses autorizados para o teste, com as páginas de referência prontas e indexadas.
+
+### 1. Ativar e conferir o NLI
+
+Defina estas variáveis no arquivo de ambiente usado pelo Compose, que usa `.env` por padrão.
+
+```dotenv
+NLI_MODEL=Xenova/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7
+NLI_FILE=onnx/model.onnx
+```
+
+Reserve cerca de 2 GB adicionais de RAM para o NLI no worker. Com a instância de teste em execução, recrie a API e o worker para aplicar a configuração. Antes de iniciar as perguntas, carregue o modelo e verifique as predições com o worker ocioso.
+
+```sh
+docker compose up -d api worker
+docker compose exec -T worker python - < backend/tests/check_nli_model.py
+```
+
+No chat, faça uma pergunta cuja resposta exija reformular uma passagem anotada. Confira a paráfrase contra a página citada. Repita com uma afirmação que troque um número, a população ou o sentido de uma conclusão. Registre se o chat retirou ou corrigiu a afirmação. Uma resposta literal pode confirmar a abertura da fonte, mas a aceitação de paráfrases precisa desse teste próprio.
+
+### 2. Calibrar a relevância no Conjunto A
+
+Use as perguntas anotadas do Conjunto A para escolher o limiar. Separe exemplos com trechos de apoio conhecidos, negativos próximos ao tema e perguntas fora da Biblioteca. Anote documento, página física e frase esperada para cada evidência. Reserve as 50 perguntas da etapa 3 para a validação independente.
+
+A versão atual do FastEmbed repassa a saída do modelo ONNX como número bruto. Trate `0,65` como o limiar de referência dessa configuração, sem interpretar o valor como 65% de probabilidade. Mantenha fixos o corpus, o índice, o modelo de embeddings, o reranqueador, suas revisões e a profundidade de busca durante a comparação.
+
+Para coletar candidatos antes da aplicação do limiar, use um JSON com registros como `{"id":"A01","query":"pergunta ou consulta de recuperação"}`. Para casos de seguimento, informe a consulta com o contexto que será pesquisado. Defina `PROJETO` com o ID do projeto de teste. O comando grava as localizações e os scores sem chamar o provedor de linguagem.
+
+```sh
+docker compose exec -T worker python -c '
+import json
+import os
+import sys
+
+from thesys.chat_retrieval import documents_for, prioritized, relevant_rows
+from thesys.db import db
+
+project = sys.argv[1]
+if not os.environ.get("RERANKER_MODEL"):
+    sys.exit("Configure RERANKER_MODEL no worker.")
+
+with db() as conn:
+    ids = [row[0] for row in conn.execute(
+        "SELECT id FROM documents WHERE project=?", (project,)
+    )]
+catalogue = documents_for(project, ids)
+if not catalogue:
+    sys.exit("O projeto não tem artigos ou teses prontos para a busca.")
+
+os.environ["RAG_RERANK_MIN"] = "-1e308"
+for case in json.load(sys.stdin):
+    query = case["query"]
+    preferred = prioritized(query, catalogue, "")
+    groups = [relevant_rows(project, query, catalogue, preferred)]
+    if preferred:
+        groups.insert(0, relevant_rows(project, query, catalogue, preferred, focus=preferred))
+    rows = {(row["document"], row["page"], row["start"]): row for group in groups for row in group}
+    print(json.dumps({
+        "id": case["id"],
+        "candidates": [{
+            "document": row["document"], "page": row["page"], "start": row["start"],
+            "end": row["start"] + len(row["text"]), "score": row.get("rerank_score")
+        } for row in rows.values()]
+    }, ensure_ascii=False))
+' "$PROJETO" < conjunto-a-chat.json > candidatos-chat.jsonl
+```
+
+- Relacione cada candidato à anotação pelo documento, pela página e pelo trecho coberto. Um acerto de página sozinho pode recuperar uma passagem irrelevante.
+- Compare `0,65` com cortes observados nos dados. Para cada corte, conte as perguntas respondíveis que mantêm ao menos um trecho validado, as perguntas fora da base com algum candidato aceito e os trechos fracos que passam em perguntas respondíveis.
+- Registre os candidatos sem score em separado. Eles seguem a busca lexical e não podem ser usados para estimar o limiar do reranqueador. Se o trecho esperado estiver ausente antes do corte, registre uma falha de recuperação.
+- Selecione o corte que preserva os trechos corretos em mais perguntas respondíveis e mantém as recusas corretas nos exemplos fora da base. Registre os resultados por tipo de pergunta. Se nenhum corte atender aos casos fora da base com cobertura útil das perguntas respondíveis, investigue os candidatos antes de mudar a configuração.
+- Aplique o valor escolhido em `RAG_RERANK_MIN` apenas na instância de teste. Recrie a API e o worker. Esse ajuste também é lido na atribuição de fontes da auditoria, portanto use o benchmark da auditoria para verificar o efeito antes de adotar o valor compartilhado.
+
+### 3. Rodar as 50 perguntas reais
+
+| Categoria em `chat_benchmark` | Quantidade | Casos |
+| --- | ---: | --- |
+| `direct` | 20 | Explicações, pedidos de trechos, referências e comparações, com variações de linguagem |
+| `follow_up` | 5 | Retomadas curtas e longas, com a conversa anterior registrada no mesmo chat |
+| `writing` | 5 | Sugestões e reescritas que exigem paráfrases fundamentadas |
+| `uncovered` | 5 | Perguntas sem evidência, incluindo assuntos próximos aos da Biblioteca |
+| `material` | 10 | Material enviado com acertos e erros conhecidos |
+| `form` | 5 | Revisão de forma, com o aviso de que o conteúdo não foi conferido |
+
+Use o envio assíncrono da interface, que processa o chat no worker. Meça `seconds` em todos os casos, desde Enviar até a resposta completa, incluindo a fila. Registre se os modelos estavam aquecidos. Para medir o tempo sem cache de respostas, use conversas novas e só mantenha uma conversa quando a pergunta exigir retomada. Registre o identificador do turno retornado no histórico.
+
+Antes de ler as respostas, anote as evidências esperadas e as correções do material. Depois, confira cada frase gerada e registre os trechos que a sustentam em `supported`. Nos casos de retomada, verifique se as respostas anteriores só serviram de contexto. Nos casos fora da base, confirme a recusa e a ausência de chamadas ao provedor no registro de uso do trabalho de chat.
+
+Execute o benchmark usando o projeto do Codespace e as anotações mantidas na máquina.
+
+```sh
+docker compose exec -T worker python -m thesys.chat_benchmark \
+  "$PROJETO" /dev/stdin --gate < anotacoes-chat.json > resultado-chat.json
+```
+
+O relatório de aceite deve registrar sustentação factual de pelo menos 95%, todas as fontes listadas citadas, zero apresentação do material enviado como fato, 100% de recusas corretas fora da Biblioteca e pelo menos 80% dos erros cobertos apontados. As metas de latência p95 são 20 s sem material e 60 s com material. Registre separadamente as perguntas respondíveis recusadas, as paráfrases rejeitadas, o resultado da revisão de forma e os casos parciais. Guarde o JSON, o valor escolhido no Conjunto A e as versões da execução com os resultados do teste.

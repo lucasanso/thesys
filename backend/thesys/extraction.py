@@ -7,7 +7,7 @@ from typing import Literal, NotRequired, TypedDict
 from .citations import citation_attribution, grounded_citation
 from .db import dump
 from .judgment import indeterminate
-from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, enabled, object_schema, save_response
+from .llm import STRING, ContextFailure, InvalidJSON, Refused, Truncated, array, cached_response, digest, enabled, object_schema, save_response
 from .messages import EXTRACTION_MESSAGES
 from .retrieval import HEADINGS
 from .segmentation import excerpt_spans
@@ -82,7 +82,7 @@ def draft_claims(run, part, *, complete):
         try:
             raw = complete(run["project"], run["id"], step, prompt, payload, schema, page=part["page"])
             return {"claims": raw.get("claims")} if isinstance(raw, dict) else {"error": "falha_modelo_json"}
-        except RESPONSE_ERRORS as exc:
+        except (*RESPONSE_ERRORS, ContextFailure) as exc:
             return {"error": exc.code}
 
     def window(ids):
@@ -106,12 +106,12 @@ def draft_claims(run, part, *, complete):
                        "Use o mesmo ID em ambos para afirmações em um único span. Ignore títulos e hipóteses sem resultado. "
                        "Se não houver afirmações verificáveis, devolva claims vazio.")
         raw = anchors if anchors is not None and not part.get("retry_extraction") else invoke("claims", instruction, payload, schema)
-        if not isinstance(raw.get("claims"), list) and raw.get("error") not in {"recusa_modelo", "falha_modelo_truncado"}:
+        if not isinstance(raw.get("claims"), list) and raw.get("error") not in {"recusa_modelo", "falha_modelo_truncado", "contexto_excedido"}:
             events[raw.get("error", "schema_invalido")] += 1
             raw = invoke("claims", instruction + f" Devolva apenas um objeto JSON. Os IDs válidos são {', '.join(ids)}.",
                          payload, schema)
-        if raw.get("error") == "falha_modelo_truncado" and len(ids) > 1:
-            events["falha_modelo_truncado"] += 1
+        if raw.get("error") in {"falha_modelo_truncado", "contexto_excedido"} and len(ids) > 1:
+            events[raw["error"]] += 1
             middle = len(ids) // 2
             first, first_errors = window(ids[:middle])
             last, last_errors = window(ids[middle:])
@@ -224,7 +224,7 @@ def draft_claims(run, part, *, complete):
     for issue, labels in groups:
         first, last = spans[labels[0]][0], spans[labels[-1]][1]
         status = "localizacao_nao_confirmada"
-        if not claims and run["scope"].get("mode") == "deep" and not part["review"] and issue != "recusa_modelo":
+        if not claims and run["scope"].get("mode") == "deep" and not part["review"] and issue not in {"recusa_modelo", "contexto_excedido"}:
             status = "trecho_original"
         title = text[first:last] if status == "trecho_original" else "Conferir afirmações neste trecho"
         claim = make_claim(run, part, first, last, title, span_ids=labels, extraction_issue=issue, extraction_status=status)

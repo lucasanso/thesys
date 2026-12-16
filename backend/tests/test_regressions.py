@@ -323,6 +323,7 @@ def test_bad_access_configuration_returns_actionable_error(project, monkeypatch,
 
 
 def test_resume_keeps_completed_claims_and_can_adopt_first_model_configuration(project, monkeypatch):
+    monkeypatch.setenv("AUDIT_CONCURRENCY", "1")
     client, path = project
     monkeypatch.delenv("LLM_MODEL", raising=False)
     assert client.patch(path, json={"consent": True}).is_success
@@ -400,6 +401,10 @@ def test_chat_reports_provider_failure_without_exposing_details(project, monkeyp
                        "LLM_BUDGET_USD": "1", "LLM_PRICE_INPUT": "0", "LLM_PRICE_OUTPUT": "0"}.items():
         monkeypatch.setenv(key, value)
     assert client.patch(path, json={"consent": True}).is_success
+    uploaded = client.post(path + "/text", json={
+        "name": "Teste de conexão", "text": "O teste de conexão registrou o tempo de resposta."
+    }).raise_for_status()
+    assert uploaded.json()["id"] and worker.process_once()
     attempts_made = []
     outbound = httpx.Request("POST", "https://example.test/v1/chat/completions")
 
@@ -420,7 +425,7 @@ def test_chat_reports_provider_failure_without_exposing_details(project, monkeyp
     if http_status is not None:
         assert f"HTTP {http_status}" in detail
     if code == "invalid_json_schema":
-        assert "step=chat param=response_format" in caplog.text
+        assert "step=chat_grounded param=response_format" in caplog.text
     assert "sigilo-detalhe-provedor" not in detail + caplog.text
     assert len(attempts_made) == attempts
     with db.db() as conn:
@@ -514,7 +519,7 @@ def test_provider_404_names_extraction_setting_and_rechecks_after_key_change(pro
 
 
 @pytest.mark.parametrize("recorded", [False, True])
-def test_resume_404_audit_with_corrected_model_only_before_inference_started(project, monkeypatch, recorded):
+def test_resume_404_audit_with_corrected_model(project, monkeypatch, recorded):
     from thesys import llm
 
     client, path = project
@@ -540,17 +545,14 @@ def test_resume_404_audit_with_corrected_model_only_before_inference_started(pro
     assert worker.process_once()
     run = f"/audits/{audit}"
     failed = client.get(run).json()
-    assert failed["status"] == "paused" and "LLM_MODEL" in failed["error"] and attempts == ["antigo"]
+    assert failed["status"] == "aguardando_provedor" and "LLM_MODEL" in failed["error"] and attempts == ["antigo"]
     if recorded:
         with db.db() as conn:
             conn.execute("UPDATE usage SET status='recorded' WHERE run=?", (audit,))
     monkeypatch.setenv("LLM_MODEL", "corrigido")
     assert client.post(run + "/resume").is_success and worker.process_once()
     resumed = client.get(run).json()
-    if recorded:
-        assert resumed["status"] == "paused" and "após o início da análise" in resumed["error"] and attempts == ["antigo"]
-    else:
-        assert resumed["status"] == "completed" and resumed["model"] == "corrigido" and attempts == ["antigo", "corrigido"]
+    assert resumed["status"] == "completed" and resumed["model"] == "corrigido" and attempts == ["antigo", "corrigido"]
 
 
 @pytest.mark.parametrize("state", ["cancelled", "failed"])

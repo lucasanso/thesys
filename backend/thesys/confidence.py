@@ -64,6 +64,9 @@ def estimate_confidence(verdict, evidence, *, cited=False, repeated=False, pendi
     if pending:
         score -= 15
         factors.append("Há informações ou valores pendentes de conferência.")
+    if any(item.get("retrieval_fallback") for item in evidence):
+        score -= 10
+        factors.append("A busca usou apenas termos porque um modelo local estava indisponível.")
     if extraction_issue:
         score -= 10
         factors.append("A avaliação usou o trecho original após uma falha na extração das afirmações.")

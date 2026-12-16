@@ -42,6 +42,8 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         elif "excerpts" in payload:
             assert payload["excerpts"] == []
             result = {"text": "Uma opção de título é Avaliação das medidas no estudo."}
+        elif set(payload) == {"claim"}:
+            result = {"query": "The volunteers improved accuracy by 30%."}
         else:
             row = next(item for item in payload["sources"] if EVIDENCE in item["text"])
             result = {"verdict": "contraditória", "rationale": "O artigo indica aumento de 7%, enquanto o trecho afirma 30%.",
@@ -59,7 +61,7 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         path = f"/projects/{project}"
         assert client.patch(path, json={"consent": True}).is_success
         general = client.post(path + "/chat", headers={"Accept": "application/json"}, json={"question": "Sugira um título"}).json()
-        assert "Uma opção de título" in general["text"] and general["evidence"] == []
+        assert "Não encontrei esse assunto" in general["text"] and general["evidence"] == []
         with pymupdf.open() as pdf:
             pdf.new_page().insert_text((45, 70), EVIDENCE)
             content = pdf.tobytes()
@@ -70,9 +72,11 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
             candidate = conn.execute("SELECT id FROM chunks WHERE document=?", (article,)).fetchone()[0]
 
         def semantic(project_id, query, documents, limit):
-            assert project_id == project and "voluntários" in query and documents == [article]
+            assert project_id == project and documents == [article]
+            searched.append(query)
             return [candidate]
 
+        searched = []
         monkeypatch.setattr(retrieval, "semantic_ids", semantic)
         monkeypatch.setattr(judgment, "score_candidates", lambda query, rows: (article, {}))
         queued = client.post(path + "/analysis", json={"document": target, "material_kind": "thesis", "language": "pt"})
@@ -91,6 +95,8 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         assert report["style"]["results"][0]["estimate"] is None
         assert client.get(path + "/audits").json()[0]["scope"]["language"] == "pt"
         assert len(client.get(path + "/chat").json()) == 1
+        # The uncited claim is searched in Portuguese and in its English translation, as cited claims are.
+        assert any("voluntários" in query for query in searched) and any("volunteers" in query for query in searched)
         assert len(captured) == 3
 
 
@@ -109,7 +115,7 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         if retry_started or unaffected in payload["thesis_excerpt"][0]["text"]:
             return {"claims": [{"claim": payload["thesis_excerpt"][0]["text"], "first_span": "1", "last_span": "1",
                                 "citation": ""}]}
-        if len(attempts) == 1:
+        if payload["thesis_excerpt"][0]["text"].startswith("A taxa"):
             return {"claims": [invalid]}
         return {"claims": [{"claim": valid, "first_span": "1", "last_span": "1", "citation": "Autor inexistente, 2020"},
                            invalid]}
@@ -146,7 +152,7 @@ def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_fi
         assert client.get(report + "/results").json()["status"] == "paused"
         assert client.post(report + "/resume").status_code == 202 and worker.process_once()
         result = client.get(report + "/results").json()
-        assert result["status"] == "completed" and result["pages_processed"] == 3
+        assert result["status"] == "concluida_com_pendencias" and result["pages_processed"] == 3
         assert len(attempts) == 3
         pending = [row for row in result["results"] if row.get("extraction_status") == "localizacao_nao_confirmada"]
         assert {row["location"]["page"] for row in pending} == {2}
@@ -626,8 +632,8 @@ def test_grouped_citation_compares_all_cited_articles(monkeypatch):
     assert searched[0] == ["a", "b"]
 
 
-def test_uncited_deep_claim_requires_a_margin_between_articles(monkeypatch):
-    searched = []
+def test_tied_uncited_articles_are_read_together_and_only_confirmed_ones_are_attributed(monkeypatch):
+    searched, compared = [], []
     rows = [{"id": f"p{d}", "document": d, "name": d, "format": "pdf", "page": 1, "start": 0,
              "end": len(EVIDENCE), "text": EVIDENCE, "review": False, "rerank_score": .91} for d in "dcbae"]
 
@@ -635,9 +641,26 @@ def test_uncited_deep_claim_requires_a_margin_between_articles(monkeypatch):
         searched.append(sorted(ids))
         return [row for row in rows if row["document"] in ids]
 
+    def compare(run, target, passages, **kwargs):
+        compared.append({row["document"] for row in passages})
+        return {"verdict": "sustentada", "scope_match": "direto", "rationale": "Base.", "needs_review": False,
+                "missing_information": [], "evidence": [{"document": "b", "quote": EVIDENCE}, {"document": "x", "quote": "?"}]}
+
     monkeypatch.setattr(judgment, "retrieve", retrieve)
-    monkeypatch.setattr(judgment, "compare_batch", lambda *args, **kwargs: pytest.fail("Fontes empatadas não podem ser atribuídas."))
-    run = {"project": "p", "corpus": [{"id": d} for d in "abcde"], "bibliography": ""}
+    monkeypatch.setattr(judgment, "compare_batch", compare)
+    run = {"project": "p", "corpus": [{"id": d, "metadata": {}} for d in "abcde"], "bibliography": ""}
     result = deep_analysis.analyze_claim(run, {"claim": CLAIM, "quote": CLAIM, "citation": ""})
     assert searched == [["a", "b", "c", "d", "e"]]
-    assert result["verdict"] == "sem atribuição" and result["attribution_score"]["margin"] == 0
+    assert result["attribution_score"]["margin"] == 0 and compared == [{"a", "b", "c"}]
+    assert result["citation_origin"] == "inferida_rag" and result["citation_documents"] == ["b"]
+    assert [item["document"] for item in result["evidence"]] == ["b"]
+
+
+def test_uncited_claim_below_the_relevance_floor_is_not_judged(monkeypatch):
+    rows = [{"id": "p1", "document": "a", "name": "a", "format": "pdf", "page": 1, "start": 0,
+             "end": len(EVIDENCE), "text": EVIDENCE, "review": False, "rerank_score": -1.2}]
+    monkeypatch.setattr(judgment, "retrieve", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(judgment, "compare_batch", lambda *args, **kwargs: pytest.fail("Passagem irrelevante não é julgada."))
+    result = deep_analysis.analyze_claim({"project": "p", "corpus": [{"id": "a"}], "bibliography": ""},
+                                         {"claim": CLAIM, "quote": CLAIM, "citation": ""})
+    assert result["verdict"] == "sem atribuição" and result["attribution_score"]["candidates"] == []

@@ -11,7 +11,7 @@ from .findings import indeterminate
 from .segmentation import excerpt_spans
 from .confidence import estimate_confidence
 from .db import dump
-from .llm import BOOLEAN, STRING, InvalidJSON, Paused, Refused, Truncated, array, cached_response, call, digest, object_schema, save_response
+from .llm import BOOLEAN, ContextFailure, STRING, InvalidJSON, Paused, Refused, Truncated, array, cached_response, call, digest, object_schema, save_response
 
 VERSION = "comparison-1"
 LOG = logging.getLogger(__name__)
@@ -276,6 +276,11 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
             raw = call(run["project"], run["id"], purpose, instruction + retry, payload, schema,
                        **({"page": run["current_page"]} if run.get("current_page") else {}))
             judgment = Judgment.model_validate(raw)
+        except ContextFailure:
+            if len(rows) < 2:
+                raise
+            return compare_batch(run, target, rows[:max(1, len(rows) // 2)], purpose=purpose,
+                                 second_reading=second_reading, target_excerpt=target_excerpt, tiebreak=tiebreak)
         except ValidationError:
             failure = "O modelo devolveu um julgamento fora do formato esperado."
             rejected(attempt, "schema_invalido")

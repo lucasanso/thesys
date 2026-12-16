@@ -98,3 +98,38 @@ NLI_MODEL=Xenova/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 PYTHONPATH=backend
 ```
 
 Use a exportação completa (`onnx/model.onnx`, padrão). A versão int8 (`NLI_FILE=onnx/model_quantized.onnx`) ocupa menos memória, mas confundiu «aumentou» com «reduziu» nos testes.
+
+## Comparação antes de promover uma otimização
+
+Conserve as anotações e a configuração do teste. Audite o mesmo material no modo Padrão com a revisão de referência e com a revisão candidata. Atualize o campo `audit` para cada execução. Use as mesmas afirmações, evidências e grupos nos dois arquivos. Se os identificadores das afirmações mudarem, use também os recortes em `target` para vincular as predições.
+
+Em cada revisão, execute `thesys.benchmark` duas vezes com `--search cited` e `--search unrestricted`. O segundo mede também Hit@3 por documento. Execute `thesys.citation_benchmark` com o mesmo conjunto de citações nos dois casos. Liste os três JSONs produzidos sob as chaves `cited`, `unrestricted` e `citation` em cada arquivo de comparação.
+
+```sh
+PYTHONPATH=backend python -m thesys.quality_gate referencia.json candidata.json
+```
+
+A comparação aceita queda de até um ponto percentual nas métricas de recuperação e de até 0,01 no macro-F1. A precisão dos alertas de contradição e a acurácia de resolução precisam se manter. Inclua casos de contradição e evidências anotadas para medir todas as métricas. O comando falha quando faltam as medidas necessárias.
+
+O perfil isolado reproduz a carga de cinco parágrafos e 188 fontes sintéticas. O provedor simulado tem latência configurável. O CI usa esse cenário para detectar regressões de tempo e testa 210 casos rotulados de coincidência literal.
+
+```sh
+PYTHONPATH=backend python -m thesys.profile_audit perfil --paragraphs 5 --articles 188 --latency .08
+```
+
+Para medir as metas de implantação, execute a auditoria com os documentos, o índice, os modelos locais e o provedor da instalação. Consulte o tempo ativo, o tempo em pausa, as falhas e os tempos por etapa no `run_report`.
+
+
+## Qualidade do chat
+
+O plano no Codespaces reúne a ativação do NLI, a calibração do reranqueador e o ensaio com 50 perguntas reais. [Plano de testes do chat](validacao-e2e.md#plano-de-testes-do-chat-no-codespaces)
+
+O CI executa 50 perguntas com respostas simuladas armazenadas no cache. O conjunto cobre perguntas diretas, retomadas, redação, recusa, revisão de conteúdo e revisão de forma.
+
+Para a validação na Biblioteca real, registre as perguntas no projeto com a configuração que será implantada. Anote as respostas com o identificador `id` do histórico em `turn`, copie a pergunta em `question` e classifique o cenário em `category` como `direct`, `follow_up`, `writing`, `uncovered`, `material` ou `form`. Inclua a duração observada em `seconds`. Use a saída `Chat` do log do worker ou a latência observada do começo ao fim, com o mesmo método de medição em todos os casos.
+
+Em `supported`, liste as afirmações da resposta conferidas por uma pessoa e identifique suas evidências com `claim`, `document`, `page` e `quote`. Em `errors`, liste as correções esperadas para o material enviado. O benchmark aceita fragmentos literais das afirmações conferidas e exige que cada um aponte para a página e o trecho anotados.
+
+```sh
+PYTHONPATH=backend THESYS_DATA=/caminho/dos/dados python -m thesys.chat_benchmark ID_DO_PROJETO anotacoes-chat.json --gate
+```

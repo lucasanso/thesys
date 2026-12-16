@@ -3,10 +3,23 @@ services:
     environment:
       LLM_REWRITE_CLAIMS: "0"
   worker:
+    # Embeddings and reranking on the Radeon. Without the GPU provider the worker falls back to the CPU.
+    build:
+      context: backend
+      dockerfile: Dockerfile.worker-rocm
+    image: thesys-worker-rocm
+    devices:
+      - /dev/kfd:/dev/kfd
+      - ${THESYS_AMD_RENDER_NODE:-/dev/dri/renderD128}:${THESYS_AMD_RENDER_NODE:-/dev/dri/renderD128}
+    group_add:
+      - "${THESYS_AMD_KFD_GID:?Informe o GID de /dev/kfd}"
+      - "${THESYS_AMD_RENDER_GID:?Informe o GID do dispositivo render selecionado}"
+    mem_limit: 12g
     environment:
       LLM_REWRITE_CLAIMS: "0"
       OCR_ENABLED: "0"
       OCR_ROCM_URL: http://ocr-rocm:8091
+      ONNX_PROVIDER: auto
     depends_on:
       ocr-rocm:
         condition: service_healthy

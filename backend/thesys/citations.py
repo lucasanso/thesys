@@ -1,6 +1,10 @@
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from difflib import SequenceMatcher
 
+from .telemetry import timed
 from .evidence import normalize, quote_span
 
 DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
@@ -25,13 +29,44 @@ INSTITUTIONS = {
              "pan american health organization", "organización panamericana de la salud"),
     "oms": ("oms", "who", "organização mundial da saúde", "organização mundial de saúde",
             "world health organization", "organización mundial de la salud"),
+    "ibge": ("ibge", "Instituto Brasileiro de Geografia e Estatística", "Brazilian Institute of Geography and Statistics"),
+    "ipea": ("ipea", "Instituto de Pesquisa Econômica Aplicada", "Institute for Applied Economic Research"),
+    "onu": ("onu", "un", "Organização das Nações Unidas", "United Nations", "Naciones Unidas"),
+    "unicef": ("unicef", "Fundo das Nações Unidas para a Infância", "United Nations Children's Fund"),
+    "cdc": ("cdc", "Centers for Disease Control and Prevention", "Centros de Controle e Prevenção de Doenças"),
+    "nih": ("nih", "National Institutes of Health", "Institutos Nacionais de Saúde"),
+    "anvisa": ("anvisa", "Agência Nacional de Vigilância Sanitária", "Brazilian Health Regulatory Agency"),
+    "sus": ("sus", "Sistema Único de Saúde", "Unified Health System"),
+    "datasus": ("datasus", "Departamento de Informática do SUS", "Departamento de Informática do Sistema Único de Saúde"),
     "ms": ("ms", "ministério da saúde", "brasil ministério da saúde", "ministry of health"),
 }
-INSTITUTION_PATTERNS = {
-    canonical: re.compile(r"\b(?:" + "|".join(re.escape(" ".join(re.findall(r"\w+", normalize(alias))))
-        for alias in sorted(aliases, key=len, reverse=True)) + r")\b")
-    for canonical, aliases in INSTITUTIONS.items()
-}
+INSTITUTION_OVERRIDES = ContextVar("institutions", default=())
+
+
+@contextmanager
+def institution_scope(aliases):
+    token = INSTITUTION_OVERRIDES.set(tuple(sorted((key, tuple(values)) for key, values in (aliases or {}).items())))
+    try:
+        yield
+    finally:
+        INSTITUTION_OVERRIDES.reset(token)
+
+
+@lru_cache(maxsize=128)
+def institution_patterns(overrides):
+    names = dict(INSTITUTIONS)
+    for canonical, aliases in overrides:
+        names[canonical] = (*names.get(canonical, ()), canonical, *aliases)
+    entries = [(normalized_words(alias), canonical) for canonical, aliases in names.items() for alias in aliases]
+    return [(canonical, re.compile(r"\b" + re.escape(alias) + r"\b"))
+            for alias, canonical in sorted(set(entries), key=lambda item: (-len(item[0]), item)) if alias]
+
+
+def institutions_in(text):
+    words = author_words(text).split()
+    return set(words) & (INSTITUTIONS.keys() | dict(INSTITUTION_OVERRIDES.get()).keys())
+
+
 DEFAULT_INHERITANCE_PARAGRAPHS = 3
 CITATION_ORIGINS = {
     "explicita": "Citação explícita",
@@ -218,7 +253,7 @@ def normalized_words(text):
 
 def author_words(text):
     words = normalized_words(text)
-    for canonical, pattern in INSTITUTION_PATTERNS.items():
+    for canonical, pattern in institution_patterns(INSTITUTION_OVERRIDES.get()):
         words = pattern.sub(canonical, words)
     return words
 
@@ -328,8 +363,21 @@ def bibliography_entries(bibliography):
     return [entry for entry in entries if entry]
 
 
+def numbered_entries(bibliography):
+    """The numbers of a numbered reference list ("[1] ...", "2. ..."); none when the numbers found are stray page or
+    article numbers rather than a list that starts near 1 and mostly increases."""
+    matches = list(NUMBERED.finditer(bibliography))
+    numbers = [int(match[1] or match[2]) for match in matches]
+    if not numbers or min(numbers) > 3:
+        return []
+    if len(numbers) < 3 and len(bibliography_entries(bibliography)) > 3 * len(numbers) + 2:
+        return []
+    increasing = sum(later > earlier for earlier, later in zip(numbers, numbers[1:]))
+    return matches if increasing >= 0.8 * (len(numbers) - 1) else []
+
+
 def bibliography_catalog(bibliography, corpus=None):
-    numbered = list(NUMBERED.finditer(bibliography))
+    numbered = numbered_entries(bibliography)
     if numbered:
         entries = [{"number": match[1] or match[2],
                     "text": bibliography[match.end():numbered[index + 1].start() if index + 1 < len(numbered)
@@ -365,9 +413,21 @@ def entry_documents(text, corpus):
         title = normalized_words(meta.get("title") or "")
         if len(title) >= 12 and f" {title} " in tokenized:
             titled.append(article["id"])
-        elif first and str(meta.get("year")) in years and matches_author(first, meta.get("authors") or ""):
+        elif first and article_years(meta) & years and matches_author(first, meta.get("authors") or ""):
             by_author.append(article["id"])
-    return sorted(exact or titled or by_author)
+    def consistent(ids):
+        # A reference naming another first author shares a DOI or title only when entries were merged or broken.
+        surnames = {word for word in author_tokens(first) if len(word) > 2}
+        if not surnames:
+            return ids
+        authors = {article["id"]: article["metadata"].get("authors") for article in corpus if article["id"] in ids}
+        return [key for key in ids if not authors.get(key) or surnames & set(author_tokens(authors[key]))]
+    return sorted(consistent(exact) or consistent(titled) or by_author)
+
+
+def article_years(meta):
+    """Every year an article can be cited by: the issue year and the online publication year."""
+    return {str(year) for year in [meta.get("year"), *(meta.get("years") or ())] if year}
 
 
 def split_citation(citation):
@@ -409,7 +469,7 @@ def matches_author(citation, authors):
 
 def metadata_match(citation, corpus):
     years = {year[:4] for year in YEAR.findall(secondary(citation))}
-    return [item["id"] for item in corpus if str(item["metadata"].get("year")) in years
+    return [item["id"] for item in corpus if article_years(item["metadata"]) & years
             and matches_author(citation, item["metadata"].get("authors") or "")]
 
 
@@ -439,11 +499,34 @@ def narrow(citation, ids, corpus):
     return chosen if best and len(chosen) == 1 else ids
 
 
+def first_author(citation, ids, corpus):
+    """An author-date citation names the first author: prefer the one candidate whose byline starts with that name."""
+    author = YEAR.split(secondary(citation), maxsplit=1)[0]
+    first = re.split(r"(?i)\s*(?:;|&|\band\b|\be\b|\bet al\b)\s*", author.strip(" ,("))[0]
+    names = [word for word in author_tokens(first) if len(word) > 1]
+    if not names:
+        return ids
+    chosen = [item["id"] for item in corpus if item["id"] in ids and set(names) <= set(
+        author_tokens(re.split(r";|\band\b|&", item["metadata"].get("authors") or "")[0]))]
+    return chosen if len(chosen) == 1 else ids
+
+
+def same_work(ids, corpus):
+    """Two copies of one article (same title and year) are one source: keep either."""
+    keys = {(normalized_words(item["metadata"].get("title") or "")[:120], str(item["metadata"].get("year")))
+            for item in corpus if item["id"] in ids}
+    title = next(iter(keys))[0] if len(keys) == 1 else ""
+    return [min(ids)] if len(title) >= 12 else ids
+
+
+@timed("resolucao_citacao")
 def resolve_sources(citation, bibliography, corpus, *, choices=None):
     """Resolve each citation of a grouped marker.
 
     Returns the located ids and, for each marker left unresolved, (marker, state, candidate ids)."""
     located, pending = set(), []
+    if isinstance(bibliography, str):
+        bibliography = bibliography_catalog(bibliography, corpus)
     indices = citation_indices(citation)
     pieces = [f"[{index}]" for index in sorted(indices, key=int)] if len(indices) > 1 else split_citation(citation)
     for piece in pieces:
@@ -455,6 +538,10 @@ def resolve_sources(citation, bibliography, corpus, *, choices=None):
             ids = metadata_match(piece, corpus)
         if len(ids) > 1:
             ids = narrow(piece, ids, corpus)
+        if len(ids) > 1:
+            ids = first_author(piece, ids, corpus)
+        if len(ids) > 1:
+            ids = same_work(ids, corpus)
         if len(ids) == 1:
             located.update(ids)
         else:
@@ -530,10 +617,44 @@ def resolve(citation, bibliography, corpus, *, choices=None):
     return sorted(found)
 
 
+def citation_diagnostic(citation, catalog, corpus, matches=()):
+    if matches:
+        return "referencia_ambigua", list(matches)
+    entries = references(citation, catalog)
+    proposals = {}
+    cited_year = YEAR.search(citation)
+    quoted_doi = DOI.search(citation)
+    for doc in corpus:
+        data = doc["metadata"]
+        title = normalized_words(data.get("title") or "")
+        doi = (data.get("doi") or "").casefold()
+        same_reference = any((doi and doi in entry.casefold()) or
+                             (len(title.split()) >= 3 and title in normalized_words(entry))
+                             for entry in entries)
+        author = data.get("authors") or ""
+        if same_reference and (not author or not data.get("year")):
+            proposals.setdefault("metadados_incompletos", []).append(doc["id"])
+        elif cited_year and matches_author(citation, author) and cited_year[0][:4] not in article_years(data):
+            code = "ano_divergente" if data.get("year") else "metadados_incompletos"
+            proposals.setdefault(code, []).append(doc["id"])
+        elif cited_year and cited_year[0][:4] in article_years(data) and author:
+            start = author_words(citation[:cited_year.start()]).split()
+            surname = author_words(re.split(r"[,;]", author)[0]).split()
+            if start and surname and any(0.83 <= SequenceMatcher(None, start[0], word).ratio() < 1 for word in surname):
+                proposals.setdefault("grafia_divergente", []).append(doc["id"])
+    if proposals:
+        code = next(iter(proposals))
+        return code, list(dict.fromkeys(key for ids in proposals.values() for key in ids))
+    if institutions_in(citation):
+        return "autor_institucional", []
+    if not catalog and not quoted_doi:
+        return "sem_bibliografia", []
+    return "ausente", []
+
+
 def citation_preview(parts, bibliography, corpus, *, choices=None):
     """Check locally recognizable citation markers before invoking the language model."""
     markers = {}
-    truncated = False
     for part in parts:
         if part["review"]:
             continue
@@ -545,24 +666,26 @@ def citation_preview(parts, bibliography, corpus, *, choices=None):
         for citation in citations:
             key = citation_key(citation)
             if key not in markers:
-                if len(markers) >= 200:
-                    truncated = True
-                    continue
-                markers[key] = {"citation": citation, "pages": set()}
+                markers[key] = {"citation": citation, "pages": set(), "occurrences": 0}
+            markers[key]["occurrences"] += 1
             markers[key]["pages"].add(part["page"])
 
     counts = {"located": 0, "missing": 0, "ambiguous": 0}
     pending = []
+    reasons = {}
     catalog = bibliography_catalog(bibliography, corpus)
     for item in markers.values():
         matches = resolve(item["citation"], catalog, corpus, choices=choices)
         state = "located" if len(matches) == 1 else "missing" if not matches else "ambiguous"
         counts[state] += 1
-        if state != "located" and len(pending) < 20:
+        if state != "located":
+            reason, candidates = citation_diagnostic(item["citation"], catalog, corpus, matches)
+            reasons[reason] = reasons.get(reason, 0) + 1
             options = [{"id": row["id"], "name": row["metadata"].get("title") or row.get("name") or row["id"]}
-                       for row in corpus if row["id"] in matches]
-            pending.append({**item, "pages": sorted(item["pages"])[:10], "status": state, "candidates": options})
-    return {"counts": counts, "pending": pending, "truncated": truncated,
+                       for row in corpus if row["id"] in candidates][:10]
+            pending.append({**item, "pages": sorted(item["pages"])[:10], "status": state, "candidates": options, "reason": reason})
+    return {"counts": counts, "pending": pending, "truncated": False, "reasons": reasons,
+            "coverage_percent": round(100 * counts["located"] / len(markers), 1) if markers else None,
             "bibliography": bibliography_check(markers.values(), bibliography, catalog=catalog)}
 
 
