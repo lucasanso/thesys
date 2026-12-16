@@ -28,7 +28,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .audit import CLASSES, metrics, split_thesis
 from .audit_export import render_annotated_pdf, render_report
-from .citations import (DEFAULT_INHERITANCE_PARAGRAPHS, DOI, NUMBERED, bibliography_catalog, bibliography_coverage,
+from .citations import (DEFAULT_INHERITANCE_PARAGRAPHS, DOI, NUMBERED, bibliography_catalog, numbered_entries, bibliography_coverage,
                         citation_key, citation_preview, institution_scope, normalized_words)
 from .chat_answers import answer_chat, record_chat
 from .chat_sources import clean_chat_archives
@@ -685,7 +685,12 @@ def update_metadata(document: str, request: Metadata, user: User):
         record = document_for(conn, document, user)
         if record["status"] != "ready":
             raise HTTPException(409, "A extração ainda não está disponível.")
-        merged = {**json.loads(record["metadata"]), **request.model_dump()}
+        current = json.loads(record["metadata"])
+        values = request.model_dump()
+        edited = {field for field in ("title", "authors", "year", "doi") if values.get(field) != current.get(field)}
+        merged = {**current, **values, "edited": sorted(set(current.get("edited") or ()) | edited)}
+        if "year" in edited:
+            merged.pop("years", None)
         conn.execute("UPDATE documents SET metadata=? WHERE id=?", (dump(merged), document))
         if record["kind"] in SOURCE_KINDS:
             index_summary(conn, record["project"], document, merged, document_pages(conn, document))
@@ -888,7 +893,7 @@ def scope_plan(conn, project, user, scope):
     supplied = scope.bibliography.strip() or (structured[0] if structured else "")
     with collect() as timings:
         parts, extracted = split_thesis(pages, {**fields, "bibliography_indices": [
-            match[1] or match[2] for match in NUMBERED.finditer(supplied)]})
+            match[1] or match[2] for match in numbered_entries(supplied)]})
     if parts:
         parts[0]["plan_timings"] = timings
     if not parts:
@@ -960,7 +965,7 @@ def check_citations(project: str, document: str, user: User):
         pages = document_pages(conn, document)
         record = conn.execute("SELECT text FROM bibliographies WHERE document=?", (document,)).fetchone()
         parts, extracted = split_thesis(pages, {"bibliography_indices": [
-            match[1] or match[2] for match in NUMBERED.finditer(record[0] if record else "")]})
+            match[1] or match[2] for match in numbered_entries(record[0] if record else "")]})
         bibliography = (record[0] if record else "") or extracted
         with institution_scope(project_aliases(conn, project)):
             return citation_preview(parts, bibliography, corpus_for(conn, project, document),
@@ -1126,7 +1131,7 @@ def estimate_analysis(project: str, selection: ComparisonRequest, user: User):
             if section and not bibliography:
                 _, bibliography = split_thesis(pages, {})
             parts, extracted = split_thesis(selected, {"section": section,
-                                                      "bibliography_indices": [match[1] or match[2] for match in NUMBERED.finditer(bibliography)],
+                                                      "bibliography_indices": [match[1] or match[2] for match in numbered_entries(bibliography)],
                                                       "citation_inheritance_paragraphs": selection.citation_inheritance_paragraphs}, size=1400)
             with institution_scope(project_aliases(conn, project)):
                 coverage = citation_preview(parts, bibliography or extracted, corpus_for(conn, project, selection.document),
@@ -1178,7 +1183,7 @@ def queue_comparison(project: str, selection: ComparisonRequest, user: User,
                 _, bibliography = split_thesis(pages, {})
             parts, extracted = split_thesis(selected_pages, {"section": section,
                                                             "bibliography_indices": [match[1] or match[2]
-                                                                                     for match in NUMBERED.finditer(bibliography)],
+                                                                                     for match in numbered_entries(bibliography)],
                                                             "citation_inheritance_paragraphs": selection.citation_inheritance_paragraphs},
                                             size=1400)
         else:

@@ -20,6 +20,60 @@ NAME = re.compile(r"^[A-ZÀ-ÖØ-Þ][\w.'’\-]+(?:\s+(?:(?:de|da|do|dos|das|van
 CAPTION = re.compile(r"(?im)^\s*(?:(?:tabela|table|quadro)\s+\d+|(?:figura|figure|fig\.)\s*\d+)\b")
 
 
+JUNK_TITLE = re.compile(r"(?i)^(?:microsoft (?:word|powerpoint)|untitled|sem t[ií]tulo|apresenta[cç][aã]o do powerpoint|doi\b)"
+                        r"|\.(?:indd|docx?|pdf|tex|qxd)\b|\+\+|\d\.\.\d|^\S*_\S*$")
+ROLE = re.compile(r"(?i)^\W*(?:edited by|reviewed by|correspond\w*|citation|academic editor|handling editor|editor)\b")
+NOT_PERSON = re.compile(r"(?i)\b(?:universi\w*|department|departamento|institut\w*|laborat\w+|hospital|school|faculdade|faculty"
+                        r"|college|cent(?:er|re|ro)|research|review|study|studies|open access|of|the|in|for|with|from|on|to"
+                        r"|em|para|com|sobre|y|del|las|los)\b|[:?!@]|https?:|\.com\b")
+ISSUE = re.compile(r"\b((?:19|20)\d{2})\s*[;,]\s*\d+\s*(?:\(\s*[\w\s.]+\))?\s*[:(]|\(((?:19|20)\d{2})\)\s*\d+\s*[:(]")
+# Words of front-matter labels, journal names and headings that a person's name does not contain.
+# Generic front-matter vocabulary (article types, publication labels, organizations) that is never part of a
+# person's name. It is deliberately independent of any research field.
+HEADER_WORDS = frozenset("""artigo artículo original article articles review reviews revisão revisión published publicado
+    publicada editor editorial señor association associação asociación society sociedade sociedad journal revista
+    public pública access acesso manuscript author authors autores autor type research pesquisa report relato case
+    caso letter carta brief communication comunicação position statement systematic sistemática edição suplementar
+    supplement foundation trust international internacional national nacional proceedings conference congress
+    congresso abstract resumo chapter capítulo thesis tese dissertação volume issue número""".split())
+PARTICLE = frozenset("de da do dos das del la le van der von e y".split())
+SUFFIX = re.compile(r"(?<=[a-zà-ÿ])(?:I{1,3}|IV|VI{0,3}|ID)\b|,?\s+\b(?:PhD|MD|MSc|MS|MPH|BSc|BA|RN|Jr)\b\.?"
+                    r"|(?:^|(?<=[\s;,]))[A-G]{2,7}(?=\s)")
+
+
+AFFILIATION = re.compile(r"(?i)universi|institut|depart|hospital|school|facul|college|cent(?:er|re|ro)\b|@|orcid"
+                         r"|^\W*(?:[\d¹²³⁴⁵⁶⁷⁸⁹]+|[a-z])\s|received|recebid|submitted|accepted|aceit")
+
+
+def masthead(line, front):
+    """The journal's name repeated in a citation line of the header ("Journal 12 (2020) 1-9"), not a byline."""
+    return len(line) >= 6 and any(line in other and other != line and (ISSUE.search(other) or DOI.search(other)
+                                  or JOURNAL.search(other)) for other in front)
+
+
+def byline(line):
+    """Return the person names on a byline, or [] when the line is not one."""
+    line = re.sub(r"[  -​\t]+", " ", line)
+    line = re.sub(r"(?<=[^\W\d_])[!?’'“”\"]+(?=\s*(?:,|$))", "", line)
+    line = re.sub(r"\s*(?:&|\band)\s*$", "", line)
+    if NOT_PERSON.search(line) or EDITORIAL.search(line) or JOURNAL.search(line) or DOI.search(line):
+        return []
+    line = re.sub(r"(?<=[^\W\d_]{2})\s+[a-z](?:\s*,\s*[a-z])*(?:\s*,)?\s*[*⁎†‡]*(?=\s*,|\s*$)", "", line)
+    line = SUFFIX.sub("", line)
+    line = re.sub(r"(?<=[^\W\d_])[\d*⁎†‡§#]+", "", line)
+    line = re.sub(r"(?<![\w.])[\d*⁎†‡§#]+(?:[,–-]\d+)*(?![\w.])", "", line)
+    pieces = [" ".join(item.split()) for item in re.split(r"\s*,\s*(?:and|e|&)\s+|\s*[;,•·|]\s*|\s+(?:and|e|&)\s+", line)]
+    pieces = [item for item in pieces if item]
+    if not pieces or not all(NAME.fullmatch(item) for item in pieces):
+        return []
+    words = [word.casefold() for item in pieces for word in item.split()]
+    if line.isupper() and any(len(item.split()) > 4 for item in pieces):
+        return []
+    if any(word.strip(".") in HEADER_WORDS for word in words) or any(item.split()[0].casefold() in PARTICLE for item in pieces):
+        return []
+    return pieces
+
+
 def article_metadata(raw, first):
     lines = [line.strip() for line in first[:2200].splitlines() if line.strip()]
     front = []
@@ -27,40 +81,62 @@ def article_metadata(raw, first):
         if re.match(r"(?i)^(?:abstract|resumo|introduction|introdução|references|referências)\b", line):
             break
         front.append(line)
-    title = (raw.get("title") or "").strip()
+    embedded_title = (raw.get("title") or "").strip()
+    title = "" if JUNK_TITLE.search(embedded_title) or JOURNAL.search(embedded_title) else embedded_title
+    # A byline is a run of lines with only person names; names under an editor or reviewer heading are skipped.
+    runs, current, role = [], None, False
+    for index, line in enumerate(front):
+        names = [] if title and line in title or masthead(line, front) else byline(line)
+        if ROLE.match(line):
+            role, current = True, None
+        elif names and not role:
+            if current is None:
+                current = {"start": index, "names": []}
+                runs.append(current)
+            current["names"].extend(names)
+            current["end"] = index
+        else:
+            current = None
+            if not names:
+                role = False
+    # One name alone is a byline only when an affiliation or the editorial history follows it.
+    runs = [run for run in runs if len(run["names"]) > 1 or run["end"] + 1 < len(front) and AFFILIATION.search(front[run["end"] + 1])]
     if not title:
-        title = next((line for line in front if len(line) > 12 and not JOURNAL.search(line)
-                      and not DOI.search(line) and not EDITORIAL.search(line)), "")
-    candidates = [[], []]
+        start = runs[0]["start"] if runs else len(front)
+        block = []
+        for line in reversed(front[:start]):
+            if JOURNAL.search(line) or DOI.search(line) or EDITORIAL.search(line) or PUBLICATION.search(line) \
+                    or ROLE.match(line) or line.isupper() and len(block) == 0 and len(line) < 25 or len(block) == 3 \
+                    or all(word.casefold().strip(".:") in HEADER_WORDS for word in line.split()):
+                break
+            block.insert(0, line)
+        title = " ".join(block) if runs and block else ""
+    if not title:
+        title = next((line for line in front if len(line) > 12 and not JOURNAL.search(line) and not DOI.search(line)
+                      and not EDITORIAL.search(line) and not ROLE.match(line)), "")
+    after_title = [run for run in runs if title and any(line in title for line in front[:run["start"]])]
+    chosen = (after_title or runs)[:1]
+    names = chosen[0]["names"] if chosen and (len(chosen[0]["names"]) > 1 or after_title) else []
+    candidates = [[], [], []]
     for line in front:
+        issue = ISSUE.search(line)
+        if issue:
+            candidates[0].append(int(issue[1] or issue[2]))
         if EDITORIAL.search(line) and not PUBLICATION.search(line):
             continue
         publication = PUBLICATION.search(line)
         years = {int(year) for year in YEAR.findall(line[publication.end():] if publication else line)}
         if years and (publication or JOURNAL.search(line)) and len(years) == 1:
-            candidates[0 if publication else 1].extend(years)
+            candidates[1 if publication else 2].extend(years)
     years = next((set(group) for group in candidates if group), set())
-    names = []
-    seen_title = False
-    for line in front:
-        if title and line in title:
-            seen_title = True
-            continue
-        if not seen_title or EDITORIAL.search(line) or JOURNAL.search(line):
-            continue
-        line = re.sub(r"\d+[\s*†]*$", "", line).strip()
-        pieces = [item.strip() for item in re.split(r"\s*[;,]\s*|\s+(?:and|e|&)\s+", line)]
-        if pieces and all(NAME.fullmatch(item) for item in pieces) and not re.search(
-                r"(?i)\b(?:universidade|university|department|departamento|instituto|institute|laborat[oó]rio)\b", line):
-            names.extend(pieces)
-        elif names:
-            break
+    cited_years = sorted({year for group in candidates[:2] for year in group})
     header_doi = DOI.search("\n".join(front))
     embedded = (raw.get("author") or "").strip()
     embedded = embedded if embedded and not re.search(r"(?i)^(?:unknown|autor|author|admin|microsoft word|desconhecido)$", embedded) else ""
     return {"title": title[:350], "authors": ("; ".join(names) or embedded)[:350],
             "doi": header_doi[0].rstrip(".,;)") if header_doi else None,
-            "year": next(iter(years)) if len(years) == 1 else None}
+            "year": next(iter(years)) if len(years) == 1 else None,
+            **({"years": cited_years} if len(cited_years) > 1 else {})}
 
 
 def layout_features(page, blocks):
@@ -113,7 +189,8 @@ def layout_features(page, blocks):
         offset += len(text) + 2
     tables = []
     if any(re.match(r"(?i)\s*(?:tabela|table|quadro)\b", item["text"]) for item in captions):
-        for table in page.find_tables().tables[:12]:
+        found = page.find_tables()  # None when the layout model fails, as it does on pages it runs out of memory for
+        for table in (found.tables if found else [])[:12]:
             matches = [(item["start"], item["end"]) for item in captions
                        if abs(item["bbox"][3] - table.bbox[1]) <= 140]
             if matches:
@@ -218,6 +295,7 @@ if __name__ == "__main__":
     memory = 1_600_000_000
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     resource.setrlimit(resource.RLIMIT_CPU, (120, 125))
+    pymupdf.set_messages(fd=2)  # library warnings go to stderr, so stdout carries only the JSON result
     try:
         print(json.dumps(extract(sys.argv[1]), ensure_ascii=False))
     except RocmOcrError:

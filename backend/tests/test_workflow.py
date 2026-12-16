@@ -93,9 +93,10 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         assert client.get(f"/documents/{article}/file", headers=BOB).status_code == 404
         assert client.get(f"/documents/{article}/pages/1", headers=BOB).status_code == 404
         assert client.get(f"/documents/{article}/file", headers=ALICE).content == content
-        assert client.patch(f"/documents/{article}/metadata", headers=ALICE, json={
+        edited = client.patch(f"/documents/{article}/metadata", headers=ALICE, json={
             "title": "Desempenho do grupo treinado", "authors": "Silva", "year": 2023
-        }).status_code == 200
+        })
+        assert edited.status_code == 200 and "year" in edited.json()["edited"]
         text = CLAIM + " " + EXACT_PASSAGE + "\n\nReferências\nSilva, T. Desempenho do grupo treinado. 2023."
         thesis = client.post(path + "/text", headers=ALICE, json={"name": "Tese", "text": text}).json()["id"]
         assert process_once()

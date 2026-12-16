@@ -107,13 +107,25 @@ def focused_passages(rows, terms, size, rerank):
     return candidates
 
 
+def reference_like(text):
+    """Most lines of a reference list carry a year; prose, tables and appendices rarely do."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return bool(lines) and sum(bool(re.search(r"\b(?:19|20)\d{2}\b", line)) for line in lines) / len(lines) >= 0.15
+
+
 def chunks(pages):
     section = "Corpo do documento"
     pages = list(pages)
     boundaries = [bibliography_boundary(page["text"]) for page in pages]
     ending = next((index for index in range(len(pages) - 1, -1, -1) if boundaries[index]), None)
+    in_references = False
     for position, page in enumerate(pages):
         text = page["text"]
+        if in_references:
+            if reference_like(text):
+                continue
+            # Prose after the reference list (appendix, supplementary material): index it again.
+            in_references, section = False, "Material após as referências"
         references = boundaries[position] if position == ending else None
         end = references.start() if references else len(text)
         breaks = [(0, section)]
@@ -140,7 +152,7 @@ def chunks(pages):
                     break
                 index = last - 55
         if references:
-            return
+            in_references = True
 
 
 @lru_cache
