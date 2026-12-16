@@ -122,6 +122,8 @@ Para medir as metas de implantação, execute a auditoria com os documentos, o �
 
 ## Qualidade do chat
 
+O plano no Codespaces reúne a ativação do NLI, a calibração do reranqueador e o ensaio com 50 perguntas reais. [Plano de testes do chat](validacao-e2e.md#plano-de-testes-do-chat-no-codespaces)
+
 O CI executa 50 perguntas com respostas simuladas armazenadas no cache. O conjunto cobre perguntas diretas, retomadas, redação, recusa, revisão de conteúdo e revisão de forma.
 
 Para a validação na Biblioteca real, registre as perguntas no projeto com a configuração que será implantada. Anote as respostas com o identificador `id` do histórico em `turn`, copie a pergunta em `question` e classifique o cenário em `category` como `direct`, `follow_up`, `writing`, `uncovered`, `material` ou `form`. Inclua a duração observada em `seconds`. Use a saída `Chat` do log do worker ou a latência observada do começo ao fim, com o mesmo método de medição em todos os casos.
