@@ -4,7 +4,7 @@ import math
 import re
 from bisect import bisect_left
 
-from .citations import (ANAPHORA, DEFAULT_INHERITANCE_PARAGRAPHS, NUMBERED, citation_indices, citation_key,
+from .citations import (ANAPHORA, DEFAULT_INHERITANCE_PARAGRAPHS, NUMBERED, citation_indices, numbered_entries, citation_key,
                         contextual_markers, layout_markers, paragraph_sources, split_citation)
 from .evidence import normalize
 from .retrieval import HEADINGS, bibliography_boundary
@@ -74,10 +74,9 @@ def split_thesis(pages, scope, *, legacy=False, size=2200):
     boundaries = [bibliography_boundary(page["text"]) for page in pages]
     bibliography_index = next((index for index, boundary in enumerate(boundaries) if boundary), None)
     if bibliography_index is not None:
-        for index in range(bibliography_index, len(pages)):
-            boundary = boundaries[index] if index == bibliography_index else None
-            numbered.update(match[1] or match[2] for match in
-                            NUMBERED.finditer(pages[index]["text"], boundary.end() if boundary else 0))
+        listed = "\n".join(pages[index]["text"][boundaries[index].end() if index == bibliography_index else 0:]
+                            for index in range(bibliography_index, len(pages)))
+        numbered.update(match[1] or match[2] for match in numbered_entries(listed))
     for page, heading in zip(pages, boundaries):
         if (last_page is not None and page["number"] != last_page + 1) or page["review"]:
             previous = subsection = None

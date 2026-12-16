@@ -11,7 +11,24 @@ from .library import SOURCE_KIND_SQL
 from .retrieval import index_summary, COLLECTION, chunks as split_chunks, clear_vectors, index_texts, index_vectors, vector_client
 
 
-def refresh_layout(project=None):
+def merge_metadata(values, found, *, replace=False):
+    """Fill the missing fields; with replace, also take the extractor's title, authors and year, except edited fields."""
+    values = dict(values)
+    edited = set(values.get("edited") or ())
+    if "year" in edited:
+        edited.add("years")
+    for field in ("title", "authors", "year", "years", "doi"):
+        overwrite = replace and field != "doi" and field not in edited
+        if found.get(field) and (not values.get(field) or overwrite):
+            values[field] = found[field]
+        elif overwrite and field == "years":
+            values.pop("years", None)
+    return values
+
+
+def refresh_layout(project=None, *, metadata=False):
+    """Refresh layout hints and fill missing metadata; with metadata=True, also replace the automatically
+    extracted title, authors and year by the current extractor's values, except the fields a person edited."""
     from .worker import extract_pdf
 
     with db() as conn:
@@ -36,9 +53,7 @@ def refresh_layout(project=None):
                 if page.get("features") and canonical.get(page["number"]) == page["text"]
             ])
             values = json.loads(metadata[0])
-            for field in ("title", "authors", "year", "doi"):
-                if not values.get(field) and extraction["metadata"].get(field):
-                    values[field] = extraction["metadata"][field]
+            values = merge_metadata(values, extraction["metadata"], replace=metadata)
             conn.execute("UPDATE documents SET metadata=? WHERE id=?", (dump(values), document["id"]))
             refreshed += 1
     return refreshed, len(documents) - refreshed
@@ -109,9 +124,13 @@ def main():
     parser.add_argument("--project", help="ID local do projeto. Por padrão, reconstrói todos os projetos.")
     parser.add_argument("--refresh-layout", action="store_true",
                         help="Extrai a estrutura dos PDFs existentes e reconstrói também o índice lexical.")
+    parser.add_argument("--refresh-metadata", action="store_true",
+                        help="Como --refresh-layout, e também recalcula título, autores e ano dos artigos, "
+                             "preservando os campos editados pelo pesquisador.")
     parser.add_argument("--rechunk", action="store_true",
                         help="Refaz também a divisão em trechos a partir das páginas salvas.")
     args = parser.parse_args()
+    args.refresh_layout = args.refresh_layout or args.refresh_metadata
     if not os.environ.get("QDRANT_URL") and not args.refresh_layout:
         parser.error("Configure QDRANT_URL para reconstruir os vetores.")
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -123,7 +142,7 @@ def main():
         initialize()
         try:
             if args.refresh_layout:
-                refreshed, failures = refresh_layout(args.project)
+                refreshed, failures = refresh_layout(args.project, metadata=args.refresh_metadata)
                 print(f"Estrutura revisitada: {refreshed} PDFs processados, {failures} indisponíveis.")
             documents, chunks = rebuild(args.project, again=args.rechunk)
         except ValueError as error:

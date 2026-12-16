@@ -363,8 +363,21 @@ def bibliography_entries(bibliography):
     return [entry for entry in entries if entry]
 
 
+def numbered_entries(bibliography):
+    """The numbers of a numbered reference list ("[1] ...", "2. ..."); none when the numbers found are stray page or
+    article numbers rather than a list that starts near 1 and mostly increases."""
+    matches = list(NUMBERED.finditer(bibliography))
+    numbers = [int(match[1] or match[2]) for match in matches]
+    if not numbers or min(numbers) > 3:
+        return []
+    if len(numbers) < 3 and len(bibliography_entries(bibliography)) > 3 * len(numbers) + 2:
+        return []
+    increasing = sum(later > earlier for earlier, later in zip(numbers, numbers[1:]))
+    return matches if increasing >= 0.8 * (len(numbers) - 1) else []
+
+
 def bibliography_catalog(bibliography, corpus=None):
-    numbered = list(NUMBERED.finditer(bibliography))
+    numbered = numbered_entries(bibliography)
     if numbered:
         entries = [{"number": match[1] or match[2],
                     "text": bibliography[match.end():numbered[index + 1].start() if index + 1 < len(numbered)
@@ -400,9 +413,21 @@ def entry_documents(text, corpus):
         title = normalized_words(meta.get("title") or "")
         if len(title) >= 12 and f" {title} " in tokenized:
             titled.append(article["id"])
-        elif first and str(meta.get("year")) in years and matches_author(first, meta.get("authors") or ""):
+        elif first and article_years(meta) & years and matches_author(first, meta.get("authors") or ""):
             by_author.append(article["id"])
-    return sorted(exact or titled or by_author)
+    def consistent(ids):
+        # A reference naming another first author shares a DOI or title only when entries were merged or broken.
+        surnames = {word for word in author_tokens(first) if len(word) > 2}
+        if not surnames:
+            return ids
+        authors = {article["id"]: article["metadata"].get("authors") for article in corpus if article["id"] in ids}
+        return [key for key in ids if not authors.get(key) or surnames & set(author_tokens(authors[key]))]
+    return sorted(consistent(exact) or consistent(titled) or by_author)
+
+
+def article_years(meta):
+    """Every year an article can be cited by: the issue year and the online publication year."""
+    return {str(year) for year in [meta.get("year"), *(meta.get("years") or ())] if year}
 
 
 def split_citation(citation):
@@ -444,7 +469,7 @@ def matches_author(citation, authors):
 
 def metadata_match(citation, corpus):
     years = {year[:4] for year in YEAR.findall(secondary(citation))}
-    return [item["id"] for item in corpus if str(item["metadata"].get("year")) in years
+    return [item["id"] for item in corpus if article_years(item["metadata"]) & years
             and matches_author(citation, item["metadata"].get("authors") or "")]
 
 
@@ -474,12 +499,34 @@ def narrow(citation, ids, corpus):
     return chosen if best and len(chosen) == 1 else ids
 
 
+def first_author(citation, ids, corpus):
+    """An author-date citation names the first author: prefer the one candidate whose byline starts with that name."""
+    author = YEAR.split(secondary(citation), maxsplit=1)[0]
+    first = re.split(r"(?i)\s*(?:;|&|\band\b|\be\b|\bet al\b)\s*", author.strip(" ,("))[0]
+    names = [word for word in author_tokens(first) if len(word) > 1]
+    if not names:
+        return ids
+    chosen = [item["id"] for item in corpus if item["id"] in ids and set(names) <= set(
+        author_tokens(re.split(r";|\band\b|&", item["metadata"].get("authors") or "")[0]))]
+    return chosen if len(chosen) == 1 else ids
+
+
+def same_work(ids, corpus):
+    """Two copies of one article (same title and year) are one source: keep either."""
+    keys = {(normalized_words(item["metadata"].get("title") or "")[:120], str(item["metadata"].get("year")))
+            for item in corpus if item["id"] in ids}
+    title = next(iter(keys))[0] if len(keys) == 1 else ""
+    return [min(ids)] if len(title) >= 12 else ids
+
+
 @timed("resolucao_citacao")
 def resolve_sources(citation, bibliography, corpus, *, choices=None):
     """Resolve each citation of a grouped marker.
 
     Returns the located ids and, for each marker left unresolved, (marker, state, candidate ids)."""
     located, pending = set(), []
+    if isinstance(bibliography, str):
+        bibliography = bibliography_catalog(bibliography, corpus)
     indices = citation_indices(citation)
     pieces = [f"[{index}]" for index in sorted(indices, key=int)] if len(indices) > 1 else split_citation(citation)
     for piece in pieces:
@@ -491,6 +538,10 @@ def resolve_sources(citation, bibliography, corpus, *, choices=None):
             ids = metadata_match(piece, corpus)
         if len(ids) > 1:
             ids = narrow(piece, ids, corpus)
+        if len(ids) > 1:
+            ids = first_author(piece, ids, corpus)
+        if len(ids) > 1:
+            ids = same_work(ids, corpus)
         if len(ids) == 1:
             located.update(ids)
         else:
@@ -583,10 +634,10 @@ def citation_diagnostic(citation, catalog, corpus, matches=()):
         author = data.get("authors") or ""
         if same_reference and (not author or not data.get("year")):
             proposals.setdefault("metadados_incompletos", []).append(doc["id"])
-        elif cited_year and matches_author(citation, author) and str(data.get("year")) != cited_year[0][:4]:
+        elif cited_year and matches_author(citation, author) and cited_year[0][:4] not in article_years(data):
             code = "ano_divergente" if data.get("year") else "metadados_incompletos"
             proposals.setdefault(code, []).append(doc["id"])
-        elif cited_year and str(data.get("year")) == cited_year[0][:4] and author:
+        elif cited_year and cited_year[0][:4] in article_years(data) and author:
             start = author_words(citation[:cited_year.start()]).split()
             surname = author_words(re.split(r"[,;]", author)[0]).split()
             if start and surname and any(0.83 <= SequenceMatcher(None, start[0], word).ratio() < 1 for word in surname):

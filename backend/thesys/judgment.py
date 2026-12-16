@@ -7,7 +7,7 @@ from functools import wraps
 
 from pydantic import ValidationError
 
-from .citations import (bibliography_author, bibliography_catalog, citation_diagnostic, institutions_in,
+from .citations import (article_years, bibliography_author, bibliography_catalog, citation_diagnostic, institutions_in,
                         mentioned_sources, matches_author, references, resolve_sources, YEAR)
 from .comparison import compare_batch
 from .confidence import estimate_confidence
@@ -485,7 +485,7 @@ def official_reference(run, claim, candidates):
     years = {year[:4] for year in YEAR.findall(marker)}
     official = {doc["metadata"]["url"] for doc in matches if doc["metadata"].get("url")
                 and institutions_in(doc["metadata"].get("authors") or "") & orgs
-                and (not years or str(doc["metadata"].get("year")) in years)}
+                and (not years or article_years(doc["metadata"]) & set(years))}
     return {"numeric_institutional": True, "recommendation": "Confira o valor na publicação oficial.",
             **({"official_url": next(iter(official))} if len(official) == 1 else {})}
 

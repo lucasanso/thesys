@@ -1,0 +1,29 @@
+{
+  "resolution_accuracy": 1.0,
+  "resolution_cases": 94,
+  "resolution_by_kind": {
+    "ABNT": 1.0,
+    "agrupada": 1.0,
+    "ano errado": 1.0,
+    "apud": 1.0,
+    "ausente": 1.0,
+    "coautor ABNT": 1.0,
+    "coautor APA": 1.0,
+    "coautor narrativo": 1.0,
+    "et al.": 1.0,
+    "et al. narrativa": 1.0,
+    "inicial": 1.0,
+    "instituição": 1.0,
+    "narrativa": 1.0,
+    "página": 1.0,
+    "sigla": 1.0,
+    "sobrenome compartilhado": 1.0,
+    "vários anos": 1.0
+  },
+  "linking_accuracy": 1.0,
+  "wrong_link_rate": 0.0,
+  "linking_cases": 10,
+  "segmentation_accuracy": 1.0,
+  "segmentation_cases": 10,
+  "failures": []
+}
