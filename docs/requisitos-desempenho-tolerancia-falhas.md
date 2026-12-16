@@ -1,6 +1,6 @@
 # Requisitos: desempenho, tolerância a falhas e otimização
 
-Versão 0.1 · 16/12/2026 · Complementa [requisitos-citacoes-implicitas.md](requisitos-citacoes-implicitas.md) e [melhorias-arquitetura.md](melhorias-arquitetura.md). Referência de código: `main` em `6d040e3`.
+Versão 0.2 · 16/12/2026 · Complementa [requisitos-citacoes-implicitas.md](requisitos-citacoes-implicitas.md) e [melhorias-arquitetura.md](melhorias-arquitetura.md). Referência de código: `main` em `6d040e3`.
 
 ## 1. Problema
 
@@ -143,11 +143,122 @@ O relatório registra o modo usado.
 5. As métricas de RF-Q01 se mantêm dentro das tolerâncias no modo `padrao`.
 6. Uma afirmação com falha persistente não impede o término. Ela aparece como pendência reprocessável.
 
-## 8. Ordem sugerida
+## 8. Citações classificadas como "fonte não disponível"
+
+### 8.1 Caso observado
+
+Análise `9828f3ca`: 4 parágrafos da introdução de um artigo (`material_kind: other`) e 188 artigos na biblioteca. As **26 afirmações** saíram como `fonte não disponível` / `não localizada`, sem evidência. O modelo só foi chamado para extrair e reescrever; nenhuma afirmação foi julgada. Os exemplos citam `(IBGE, 2022)`, `(OPAS, 2023)` e `(OPAS, 2020)`.
+
+### 8.2 Causas prováveis
+
+| # | Causa | Onde |
+|---|-------|------|
+| C1 | O trecho não traz a lista de referências e nenhuma foi informada. Sem bibliografia, a resolução depende de `metadata_match`: o primeiro sobrenome e o ano batendo com os metadados do corpus. | `resolve_sources`, `metadata_match` |
+| C2 | Autores institucionais: `IBGE` não está em `INSTITUTIONS`, e `OPAS` só resolve se os metadados do PDF trouxerem a instituição como autor, o que raramente acontece em relatórios. | `citations.INSTITUTIONS` |
+| C3 | Literatura cinzenta: relatórios do IBGE, da OPAS e da OMS e páginas web normalmente não estão numa biblioteca de artigos científicos. Nesses casos, a classificação está **correta**, mas não ajuda: o relatório não diz isso nem oferece alternativa. | Ingestão, tipos de documento |
+| C4 | Quando a fonte citada não é encontrada, o sistema para: não procura sustentação em outros artigos da biblioteca e só lista fontes complementares. | `judgment.audit_claim`, ramo `SOURCE_UNAVAILABLE`; `deep_analysis.analyze_claim` |
+| C5 | O diagnóstico não separa "a fonte não está na biblioteca" de "a fonte está, mas a resolução falhou". | `run_report` |
+| C6 | Não há verificação antes de iniciar: a análise rodou 26 afirmações com 0% de cobertura de citações. | `citation_preview`, `CitationCoverage` |
+
+### 8.3 Requisitos
+
+**RF-F01 Pré-verificação de cobertura.** Antes de iniciar, `citation_preview` roda para todo o escopo e mostra quantas citações foram localizadas, quantas são ambíguas e quantas não foram localizadas, com o motivo. Se a cobertura for menor que 30%, a interface avisa e oferece três ações: (a) colar ou anexar a lista de referências; (b) importar as fontes que faltam; (c) prosseguir assim mesmo. O custo estimado mostra a parcela que não será julgada.
+
+**RF-F02 Bibliografia a partir do documento inteiro.** Quando o escopo é parcial (páginas ou parágrafos) e o documento tem uma seção de referências fora do escopo, a bibliografia é extraída do documento inteiro. Hoje `split_thesis` só a encontra se a seção estiver nas páginas lidas.
+
+**RF-F03 Motivo de não localização por citação.** Cada citação não resolvida recebe um código, exibido no cartão e agregado no relatório:
+
+| Código | Significado |
+|---|---|
+| `sem_bibliografia` | Não há lista de referências para identificar a obra. |
+| `autor_institucional` | Autor institucional sem correspondência nos metadados. |
+| `ano_divergente` | Mesmo autor na biblioteca, com outro ano. `suggest_marker` já existe. |
+| `grafia_divergente` | Sobrenome parecido, mas não igual. |
+| `metadados_incompletos` | Há um artigo candidato sem autor ou ano nos metadados. Mostrar qual e permitir corrigir. |
+| `ausente` | Nenhum candidato. A obra não está na biblioteca. |
+
+Os quatro primeiros mostram o candidato mais próximo e um botão **Usar este artigo**, que grava a escolha em `citation_choices`.
+
+**RF-F04 Autores institucionais.** Ampliar `INSTITUTIONS` para uma tabela configurável por projeto, com sigla, nome completo, nomes em outras línguas e variações. A carga inicial inclui IBGE, OPAS/PAHO, OMS/WHO, MS, IPEA, ONU/UN, UNICEF, CDC, NIH, ANVISA, SUS e DATASUS. A resolução aceita a sigla na citação e o nome completo nos metadados, ou o contrário.
+
+**RF-F05 Fontes não científicas na biblioteca.** Aceitar os tipos `relatorio_institucional`, `documento_oficial`, `pagina_web` (PDF salvo ou HTML) e `livro`. Eles aparecem separados dos artigos no índice e nos filtros. Cada um tem um formulário de metadados com autor institucional, ano, título e URL. A resolução e o julgamento funcionam igual.
+
+**RF-F06 Sustentação alternativa.** Quando a fonte citada está indisponível, a afirmação passa por `verify_uncited`, como se não tivesse citação, mas o resultado é gravado à parte:
+- `verdict` continua `fonte não disponível`, porque a fidelidade à fonte citada não foi verificada;
+- `alternative_support` recebe o veredito, o artigo e a evidência encontrados na biblioteca, ou "nenhum";
+- o cartão mostra "A fonte citada não está na biblioteca. Outro artigo da biblioteca sustenta a afirmação: X (p. N)".
+
+Isso respeita a regra de não confundir fonte citada com fonte inferida e dá ao pesquisador uma informação útil. O passo é opcional por modo de execução (RF-Q02) e respeita o disjuntor e o orçamento.
+
+**RF-F07 Dados estatísticos oficiais.** Afirmações do tipo `numerica` com autor institucional (por exemplo, "782.721 pessoas com 90 anos ou mais, 0,39% (IBGE, 2022)") ganham a recomendação específica "Confira o valor na publicação oficial" e um link para a fonte, quando a URL estiver nos metadados. Não podem receber `sustentada` por uma fonte alternativa que não seja a mesma base de dados.
+
+**RF-F08 Diagnóstico.** O relatório de diagnóstico ganha a seção "Citações não localizadas", com a contagem por motivo (RF-F03), as 10 citações mais frequentes sem fonte e a cobertura de citações da análise. A recomendação final muda conforme o motivo predominante: "forneça a bibliografia", "importe estes documentos" ou "corrija os metadados destes artigos".
+
+**Critérios de aceite:**
+1. Com o mesmo trecho da análise `9828f3ca` e sem a lista de referências, a pré-verificação avisa antes de iniciar que 0 de N citações foram localizadas e mostra o motivo de cada uma.
+2. Com `OPAS 2020` importado como relatório institucional, `(OPAS, 2020)` é resolvida e julgada.
+3. Sem as fontes, ao menos as afirmações genéricas, como "O envelhecimento populacional é um fenômeno global", recebem `alternative_support` quando a biblioteca tiver artigos que as sustentem.
+4. Num teste de regressão com citações a artigos presentes na biblioteca, mas sem a lista de referências, a taxa de `não localizada` fica abaixo de 10%.
+
+## 9. Verificação de falsos positivos no risco de plágio
+
+### 9.1 Como funciona hoje
+
+`literal_overlap.document_matches` sinaliza um trecho quando há uma coincidência de **15 ou mais palavras consecutivas** com um artigo indexado. Trechos entre aspas recebem uma indicação própria. A busca usa âncoras de 7 palavras no FTS5, limitada a 60 trechos, e devolve só a primeira coincidência.
+
+### 9.2 Fontes prováveis de falso positivo
+
+| # | Situação | Por que é falso positivo |
+|---|----------|--------------------------|
+| P1 | O material analisado é o próprio artigo ou uma versão dele já presente na biblioteca. É provavelmente o caso do teste "intro do artigo de intro" e de uma tese com artigos publicados do próprio autor. O commit `43c32f2` desativou a deduplicação entre o material e a biblioteca. | Coincide consigo mesmo: 100% de "plágio". |
+| P2 | Citação direta longa, no padrão ABNT (mais de 3 linhas, recuada, sem aspas). | Os recuos se perdem na extração e o trecho é tratado como texto não marcado, embora esteja corretamente citado. |
+| P3 | Coincidência com a fonte **citada** no mesmo trecho. | É citação literal com crédito. Pode ser um problema de formatação (falta de aspas), não de plágio. |
+| P4 | Frases-padrão: aprovação no comitê de ética, critérios de inclusão, definições da OMS, nomes de escalas e instrumentos, textos de lei, termos de consentimento. | Linguagem comum da área, repetida em muitos artigos. |
+| P5 | Títulos de obras, referências bibliográficas e legendas que entram no trecho analisado. | São transcrições obrigatórias. |
+| P6 | Problemas de extração, como hifenização, colunas mescladas ou cabeçalhos repetidos, que criam ou desfazem coincidências. | O resultado depende do PDF, não do texto. |
+
+Há também o risco oposto, de **falso negativo**: com o limite de 60 trechos e o retorno da primeira coincidência, outras coincidências no mesmo trecho podem ficar de fora.
+
+### 9.3 Requisitos
+
+**RF-PL01 Autocoincidência.** Antes de procurar coincidências, o sistema verifica se o material analisado tem o mesmo hash, o mesmo DOI ou mais de 60% de coincidência de texto com algum documento da biblioteca. Se tiver, esse documento sai da busca de plágio e o relatório informa: "O material coincide com 'X' da biblioteca e não foi comparado com ele". Documentos marcados pelo usuário como "do próprio autor" seguem a mesma regra, com a indicação "coincidência com trabalho próprio".
+
+**RF-PL02 Classificação da coincidência.** Toda coincidência recebe um tipo, e só os dois últimos contam como **risco de plágio**:
+
+| Tipo | Regra |
+|---|---|
+| `citacao_direta_marcada` | Entre aspas ou num bloco recuado detectado pelo layout (`features` do PDF: margem esquerda maior e fonte menor), com citação. |
+| `citacao_literal_com_credito` | Sem aspas, mas com a fonte coincidente citada no mesmo trecho ou herdada (RF-02 das citações implícitas). Gera o alerta de formatação "Marque a citação direta". |
+| `linguagem_padrao` | O trecho coincidente aparece em 3 ou mais documentos diferentes da biblioteca, ou numa lista de frases-padrão configurável. |
+| `coincidencia_sem_credito` | Nenhuma das anteriores. |
+| `coincidencia_extensa` | Mais de 40 palavras ou mais de 30% do parágrafo sem crédito. |
+
+**RF-PL03 Todas as coincidências.** Mostrar todas as coincidências do trecho, não só a primeira, com a porcentagem do parágrafo coberta, o tamanho em palavras e a fonte. O limite de 60 trechos vira um parâmetro, e as coincidências do mesmo documento são agrupadas.
+
+**RF-PL04 Limpeza antes da comparação.** Antes de comparar, remover títulos, legendas, referências e cabeçalhos e corrigir a hifenização (P5 e P6), usando as `features` de layout já extraídas.
+
+**RF-PL05 Paráfrase próxima (opcional).** Detectar paráfrases muito próximas, com similaridade de embedding acima de um limiar calibrado e sobreposição de 8-gramas acima de X%, como **indício**, nunca como plágio, e só quando não houver crédito.
+
+**RF-PL06 Benchmark de plágio.** Criar um conjunto anotado com pelo menos 200 trechos:
+- positivos: cópia sem crédito, cópia com pequenas alterações, paráfrase próxima;
+- negativos: citação direta com aspas, bloco recuado ABNT, cópia com crédito, linguagem padrão, autocoincidência, títulos e legendas, texto original.
+
+Medir precisão, recall e taxa de falsos positivos por tipo de negativo. **Metas:** precisão do "risco de plágio" ≥ 95% e falso positivo ≤ 2% em cada classe de negativo. O teste roda no CI com um projeto de teste próprio.
+
+**RF-PL07 Linguagem na interface.** O selo continua "Risco de plágio" só para `coincidencia_sem_credito` e `coincidencia_extensa`. Os outros tipos aparecem como "Coincidência literal" com o tipo e a orientação. O tutorial e o relatório explicam que a coincidência textual é um indício e exige avaliação humana.
+
+**Critérios de aceite:**
+1. Analisar um artigo que já está na biblioteca não gera nenhum risco de plágio contra ele mesmo.
+2. Um bloco recuado ABNT com citação não gera risco de plágio.
+3. Uma frase-padrão de comitê de ética presente em 3 ou mais artigos é classificada como `linguagem_padrao`.
+4. RF-PL06 atinge as metas de precisão e de falso positivo.
+
+## 10. Ordem sugerida
 
 1. RF-P01, RF-P02, RF-T09: medir.
 2. RF-T03, RF-T04, RF-T01, RF-T02: parar o desperdício de tokens.
 3. RF-P07 (itens 1, 3 e 5), RF-P06, RF-P04, RF-P09: os maiores ganhos de tempo.
-4. RF-P05, RF-P08, RF-T05 a RF-T08, RF-Q02, RF-Q03.
+4. RF-F01, RF-F03, RF-F04, RF-F08 e RF-PL01, RF-PL02: corrigir as classificações enganosas ("fonte não disponível" em massa e plágio contra o próprio material).
+5. RF-P05, RF-P08, RF-T05 a RF-T08, RF-Q02, RF-Q03, RF-F02, RF-F05 a RF-F07, RF-PL03 a RF-PL07.
 
 Cada passo é validado por RF-Q01 antes do merge.
