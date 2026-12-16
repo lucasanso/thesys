@@ -6,8 +6,8 @@ import os
 import subprocess
 import sys
 
-from .db import DATA, db, document_pages, dump, initialize, original
-from .retrieval import index_texts, index_vectors
+from .db import DATA, db, document_pages, dump, identifier, initialize, original
+from .retrieval import COLLECTION, chunks as split_chunks, clear_vectors, index_texts, index_vectors, vector_client
 
 
 def refresh_layout(project=None):
@@ -43,7 +43,39 @@ def refresh_layout(project=None):
     return refreshed, len(documents) - refreshed
 
 
-def rebuild(project=None):
+def vector_count(project, document):
+    from qdrant_client import models
+    client = vector_client()
+    if not client.collection_exists(COLLECTION):
+        return 0
+    return client.count(COLLECTION, exact=True, count_filter=models.Filter(must=[
+        models.FieldCondition(key="project", match=models.MatchValue(value=project)),
+        models.FieldCondition(key="document", match=models.MatchValue(value=document))])).count
+
+
+def rechunk(document):
+    """Split the stored pages again, so documents indexed before a chunking fix gain the missing passages."""
+    with db() as conn:
+        pages = document_pages(conn, document["id"])
+        if not pages:
+            return False
+        pieces = list(split_chunks(pages))
+        stored = {(row["page"], row["start"], row["end"], row["section"], row["text"]): row["id"]
+                  for row in conn.execute("SELECT * FROM chunks WHERE document=? ORDER BY page,start", (document["id"],))}
+        if set(stored) == {(page, start, end, section, text) for page, section, start, end, text in pieces}:
+            return False
+        rows = [(stored.get((page, start, end, section, text)) or identifier(), document["id"], page, section, start, end, text)
+                for page, section, start, end, text in pieces]
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM lexical WHERE project=? AND id IN (SELECT id FROM chunks WHERE document=?)",
+                     (document["project"], document["id"]))
+        conn.execute("DELETE FROM chunks WHERE document=?", (document["id"],))
+        conn.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)", rows)
+        conn.executemany("INSERT INTO lexical VALUES (?,?,?)", [(row[0], document["project"], row[-1]) for row in rows])
+    return True
+
+
+def rebuild(project=None, *, again=False):
     with db() as conn:
         if project and not conn.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone():
             raise ValueError("Projeto não encontrado.")
@@ -51,11 +83,18 @@ def rebuild(project=None):
                                     AND (? IS NULL OR project=?) ORDER BY project,id""", (project, project)).fetchall()
     chunks = 0
     for document in documents:
+        changed = rechunk(document) if again else True
         with db() as conn:
             rows = [tuple(row) for row in conn.execute("SELECT * FROM chunks WHERE document=? ORDER BY page,start", (document["id"],))]
             pages = document_pages(conn, document["id"])
         texts = list(index_texts(rows, json.loads(document["metadata"]), pages))
-        index_vectors(document["project"], document["id"], rows, texts=texts)
+        with db() as conn:
+            current = dict(conn.execute("SELECT id,text FROM lexical WHERE project=? AND id IN (SELECT id FROM chunks WHERE document=?)",
+                                        (document["project"], document["id"])).fetchall())
+        changed = changed or any(current.get(row[0]) != text for row, text in zip(rows, texts))
+        if os.environ.get("QDRANT_URL") and (changed or vector_count(document["project"], document["id"]) != len(rows)):
+            clear_vectors(document["project"], document["id"])
+            index_vectors(document["project"], document["id"], rows, texts=texts)
         with db() as conn:
             conn.executemany("UPDATE lexical SET text=? WHERE id=? AND project=?",
                              [(value, row[0], document["project"]) for row, value in zip(rows, texts)])
@@ -68,6 +107,8 @@ def main():
     parser.add_argument("--project", help="ID local do projeto. Por padrão, reconstrói todos os projetos.")
     parser.add_argument("--refresh-layout", action="store_true",
                         help="Extrai a estrutura dos PDFs existentes e reconstrói também o índice lexical.")
+    parser.add_argument("--rechunk", action="store_true",
+                        help="Refaz também a divisão em trechos a partir das páginas salvas.")
     args = parser.parse_args()
     if not os.environ.get("QDRANT_URL") and not args.refresh_layout:
         parser.error("Configure QDRANT_URL para reconstruir os vetores.")
@@ -82,7 +123,7 @@ def main():
             if args.refresh_layout:
                 refreshed, failures = refresh_layout(args.project)
                 print(f"Estrutura revisitada: {refreshed} PDFs processados, {failures} indisponíveis.")
-            documents, chunks = rebuild(args.project)
+            documents, chunks = rebuild(args.project, again=args.rechunk)
         except ValueError as error:
             parser.error(str(error))
     print(f"Índice atualizado: {documents} artigos e {chunks} trechos.")

@@ -7,7 +7,7 @@ from typing import Literal, NotRequired, TypedDict
 from .citations import citation_attribution, grounded_citation
 from .db import dump
 from .judgment import indeterminate
-from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, object_schema, save_response
+from .llm import STRING, InvalidJSON, Refused, Truncated, array, cached_response, digest, enabled, object_schema, save_response
 from .messages import EXTRACTION_MESSAGES
 from .retrieval import HEADINGS
 from .segmentation import excerpt_spans
@@ -38,6 +38,7 @@ class Claim(TypedDict):
     span_ids: NotRequired[list[str]]
     extraction_issue: NotRequired[str]
     extraction_status: NotRequired[str]
+    citation_link: NotRequired[str]
 
 
 def span_id(value):
@@ -64,10 +65,13 @@ def make_claim(run, part, first, last, text, citation="", **data):
 
 def draft_claims(run, part, *, complete):
     text = part["text"]
+    allow_rewrite = enabled("LLM_REWRITE_CLAIMS", True)
     begin = part.get("content_start", 0)
     spans = {label: (begin + first, begin + last)
              for label, (first, last) in excerpt_spans(text[begin:]).items()}
     active = [label for label, (first, last) in spans.items() if candidate(text[first:last])]
+    if run["scope"].get("citation_only"):
+        active = [label for label in active if citation_attribution(part, *spans[label])["citation"]]
     if not active:
         return []
     claims = {}
@@ -134,12 +138,17 @@ def draft_claims(run, part, *, complete):
             first, last = sorted((first, last), key=int)
             citation = item.get("citation")
             claim = item.get("claim")
-            if "claim" in item and (not isinstance(claim, str) or not claim.strip()):
+            if not allow_rewrite:
+                claim = text[spans[first][0]:spans[last][1]]
+            elif "claim" in item and (not isinstance(claim, str) or not claim.strip()):
                 rejected[first] = "claim_vazio"
                 continue
             selected.append({"first": first, "last": last, "citation": citation if isinstance(citation, str) else "",
                              "claim": claim.strip() if isinstance(claim, str) else ""})
-        rewrite = [{"id": str(index), "quote": text[spans[item["first"]][0]:spans[item["last"]][1]]}
+        rewrite = [{"id": str(index), "quote": text[spans[item["first"]][0]:spans[item["last"]][1]],
+                    # The preceding sentence resolves pronouns such as "Isso" or "esse efeito".
+                    "previous": text[spans[str(int(item["first"]) - 1)][0]:spans[str(int(item["first"]) - 1)][1]]
+                    if str(int(item["first"]) - 1) in spans else ""}
                    for index, item in enumerate(selected) if not item["claim"]]
         if not rejected:
             valid_anchors = [{**{"first_span": item["first"], "last_span": item["last"], "citation": item["citation"]},
@@ -188,6 +197,8 @@ def draft_claims(run, part, *, complete):
             labels = [label for label in spans if int(item["first"]) <= int(label) <= int(item["last"])]
             extra = {"extraction_issue": item["issue"], "extraction_status": "trecho_original"} if item.get("issue") else {}
             claim = make_claim(run, part, first, last, item["claim"], item["citation"], span_ids=labels, **extra)
+            if run["scope"].get("citation_only") and not claim["citation"]:
+                continue
             key = first, last, " ".join(item["claim"].casefold().split())
             claims[key] = claim
         if start + WINDOW >= len(active):
@@ -219,7 +230,7 @@ def draft_claims(run, part, *, complete):
         claim = make_claim(run, part, first, last, title, span_ids=labels, extraction_issue=issue, extraction_status=status)
         if status == "localizacao_nao_confirmada":
             explanation = EXTRACTION_MESSAGES["extracao_pdf_revisao" if part["review"] else issue]
-            claim = indeterminate(claim, explanation)
+            claim = indeterminate(claim, explanation, "localizacao_nao_confirmada")
             claim["recommendation"] = "Reprocesse este trecho ou revise a extração do original."
         recovered.append(claim)
     return [*claims.values(), *recovered]

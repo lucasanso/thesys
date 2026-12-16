@@ -79,6 +79,7 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
       await waitForDocument(project.id, token, uploaded.id, controller.signal)
       const body = JSON.stringify({document: uploaded.id, material_kind: fields.get('material_kind'),
         language: fields.get('language') || null, profile_confirmed: fields.has('profile'),
+        citation_only: fields.has('citation_only'),
         citation_inheritance_paragraphs: Number(fields.get('citation_inheritance_paragraphs') ?? 3)})
       if (articles > 0) {
         setProgress('Conferindo referências…')
@@ -159,6 +160,7 @@ function WholeMaterial({project, articles, token, refresh, open, settings}: {
           <label className="toggle"><input type="checkbox" name="profile" disabled={Boolean(progress)}/> Confirmo que o material corresponde ao corpus de calibração acadêmico em português.</label>
         </details>
         {articles > 0 && <details><summary>Opções de verificação</summary>
+          <label className="toggle"><input type="checkbox" name="citation_only" disabled={Boolean(progress)}/> Verificar somente afirmações com citação explícita ou herdada</label>
           <label>Parágrafos subsequentes que podem herdar a citação inicial da subseção
             <input type="number" name="citation_inheritance_paragraphs" min={0} max={50} defaultValue={3} required disabled={Boolean(progress)}/>
           </label>

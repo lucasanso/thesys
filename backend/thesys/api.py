@@ -256,7 +256,7 @@ class ReviewEvidence(BaseModel):
 
 
 class Review(BaseModel):
-    verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte", "fonte não disponível", "indeterminada"]
+    verdict: Literal["sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte", "fonte não disponível", "sem referência", "indeterminada"]
     note: TRIMMED = Field(min_length=1, max_length=1000)
     evidence: ReviewEvidence | None = None
     false_positive: bool = False
@@ -374,8 +374,12 @@ def save(conn, project, kind, format, name, content, *, session=None):
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind='chat' AND sha=?",
                                 (project, sha)).fetchone()
     elif format == "pdf":
+        # Reference articles and materials under analysis are separate: a thesis sent for analysis never turns
+        # into (or is answered with) a library article, and only articles form the knowledge base.
+        kinds = ["article"] if kind == "article" else ["thesis", "analysis"]
         existing = conn.execute("""SELECT * FROM documents WHERE project=? AND chat_session IS NULL AND format='pdf' AND sha=?
-                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, kind)).fetchone()
+                                   AND kind IN (SELECT value FROM json_each(?))
+                                   ORDER BY (kind=?) DESC, rowid LIMIT 1""", (project, sha, dump(kinds), kind)).fetchone()
     else:
         existing = conn.execute("SELECT * FROM documents WHERE project=? AND kind=? AND sha=?",
                                 (project, kind, sha)).fetchone()
@@ -383,6 +387,15 @@ def save(conn, project, kind, format, name, content, *, session=None):
         if session is not None and format == "txt" and existing["chat_consumed"]:
             conn.execute("UPDATE documents SET chat_consumed=0 WHERE id=?", (existing["id"],))
             return doc_json(existing)
+        if session is None and existing["kind"] == kind and existing["status"] in {"cancelled", "failed"}:
+            # A cancelled or failed import is not in the library: sending the file again restarts it.
+            path = original(project, existing["id"], format)
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path.write_bytes(content)
+                path.chmod(0o600)
+            conn.execute("UPDATE documents SET status='queued',error=NULL,name=? WHERE id=?", (name, existing["id"]))
+            return doc_json(conn.execute("SELECT * FROM documents WHERE id=?", (existing["id"],)).fetchone())
         return {**doc_json(existing), "duplicate": True}
     doc = identifier()
     destination = original(project, doc, format)
@@ -853,8 +866,17 @@ def citation_choices(conn, document):
 def check_citations(project: str, document: str, user: User):
     with db() as conn:
         source = document_for(conn, document, user)
-        if source["project"] != project or source["kind"] not in {"thesis", "analysis"} or source["status"] != "ready":
-            raise HTTPException(422, "Selecione um material analisável e já extraído deste projeto.")
+        if source["project"] != project:
+            raise HTTPException(422, "Selecione um material deste projeto.")
+        if source["kind"] not in {"thesis", "analysis"}:
+            raise HTTPException(422, "Este PDF já está na biblioteca como artigo de referência, por isso não foi "
+                                     "importado de novo como material para análise. Remova-o da biblioteca e envie "
+                                     "de novo, ou escolha outro material.")
+        if source["status"] in {"queued", "running"}:
+            raise HTTPException(422, "O material ainda está sendo extraído. Aguarde a extração terminar.")
+        if source["status"] != "ready":
+            raise HTTPException(422, "A extração deste material foi cancelada ou falhou. Envie o PDF de novo para "
+                                     "reprocessá-lo.")
         pages = document_pages(conn, document)
         record = conn.execute("SELECT text FROM bibliographies WHERE document=?", (document,)).fetchone()
         parts, extracted = split_thesis(pages, {"bibliography_indices": [
@@ -1075,7 +1097,7 @@ def queue_comparison(project: str, selection: ComparisonRequest, user: User,
             material_kind = target["kind"] if target["kind"] in {"thesis", "article"} else "other"
             sample = "\n".join(page["text"][:3000] for page in pages[:4])
             scope.update(mode="deep", profile_confirmed=selection.profile_confirmed,
-                         citation_inheritance_paragraphs=selection.citation_inheritance_paragraphs,
+                         citation_inheritance_paragraphs=selection.citation_inheritance_paragraphs, citation_only=selection.citation_only,
                          citation_choices=citation_choices(conn, selection.document),
                          estimate=estimate_run(conn, project, len(parts)) if auto_corpus else {"parts": len(parts), "sample": 0, "cost_usd": 0, "seconds": None},
                          material_kind="thesis" if section else selection.material_kind or material_kind,
@@ -1229,7 +1251,7 @@ def report(conn, run):
             details["style"] = inspect_pages(only_section_pages(pages, scope.get("section")),
                                              scope.get("profile_confirmed", False) and scope.get("language") == "pt")
     fallback_percent = round(100 * len(technical) / run["total"], 1) if run["total"] else 0
-    payload = {**details, "metrics": metrics(results, include_unverified="citation_inheritance_paragraphs" in scope), "pending_review": sum(
+    payload = {**details, "metrics": metrics(results), "pending_review": sum(
         r["needs_review"] and not r["review"] for r in results
     ), "pages_processed": pages_processed, "pages_in_scope": pages_in_scope,
         "results": results, "usage": usage, "technical_health": {
@@ -1301,6 +1323,16 @@ def review(audit: str, claim: str, request: Review, user: User):
     return reviewed
 
 
+@app.get("/audits/{audit}/diagnostic")
+def diagnostic(audit: str, user: User):
+    """Diagnostic report of one analysis (results, failures, model calls, timings and log errors) in Markdown."""
+    with db() as conn:
+        audit_for(conn, audit, user)
+    from .run_report import report as diagnostic_report
+    return Response(diagnostic_report(audit), media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="thesys-diagnostico-{audit}.md"'})
+
+
 @app.get("/audits/{audit}/export/{format}")
 def export(audit: str, format: Literal["csv", "json", "pdf", "docx", "pdf-annotated"], user: User, chapter: str | None = None):
     with db() as conn:
@@ -1317,7 +1349,7 @@ def export(audit: str, format: Literal["csv", "json", "pdf", "docx", "pdf-annota
         if not rows:
             raise HTTPException(404, "Capítulo sem achados para exportar.")
         data["results"] = rows
-        data["metrics"] = metrics(rows, include_unverified="citation_inheritance_paragraphs" in data["scope"])
+        data["metrics"] = metrics(rows)
         data["pages_processed"] = data["pages_in_scope"] = len({row["location"]["page"] for row in rows})
     suffix = "-anotado.pdf" if format == "pdf-annotated" else f".{format}"
     headers = {"Content-Disposition": f'attachment; filename="thesys-{audit}{suffix}"'}

@@ -6,10 +6,11 @@ from itertools import chain
 
 from pydantic import ValidationError
 
-from .audit import CLASSES, Judgment, Quote, excerpt_spans, indeterminate, literal_evidence, normalize
+from .evidence import CLASSES, MODEL_CLASSES, Judgment, Quote, literal_evidence, normalize
+from .findings import indeterminate
+from .segmentation import excerpt_spans
 from .confidence import estimate_confidence
 from .db import dump
-from .evidence import MODEL_CLASSES
 from .llm import BOOLEAN, STRING, InvalidJSON, Paused, Refused, Truncated, array, cached_response, call, digest, object_schema, save_response
 
 VERSION = "comparison-1"

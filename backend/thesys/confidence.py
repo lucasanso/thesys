@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .calibration import lookup
-from .evidence import OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
+from .evidence import NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
 
 
 @lru_cache(maxsize=8)
@@ -32,10 +32,11 @@ def extraction_confidence(finding):
     return {"score": None, "level": "Sem estimativa", "factors": []}
 
 
-def estimate_confidence(verdict, evidence, *, cited=False, repeated=False, pending=False, extraction_issue=None):
+def estimate_confidence(verdict, evidence, *, cited=False, repeated=False, pending=False, extraction_issue=None,
+                        independent=False):
     verified = {item["document"] for item in evidence if item.get("document") and item.get("quote")
                 and not item.get("review_required")}
-    if verdict in {"indeterminada", OUTSIDE_SCOPE, SOURCE_UNAVAILABLE} or not verified:
+    if verdict in {"indeterminada", OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, NO_REFERENCE} or not verified:
         factors = ["A fonte identificada não cobre a afirmação."] if verdict == OUTSIDE_SCOPE else [
             "Evidência insuficiente para estimar a confiança em um julgamento conclusivo."]
         if extraction_issue:
@@ -51,6 +52,9 @@ def estimate_confidence(verdict, evidence, *, cited=False, repeated=False, pendi
     if repeated:
         score += 15
         factors.append("Classificação confirmada em uma segunda leitura das evidências.")
+    if independent:
+        score += 10
+        factors.append("Um modelo de inferência local, independente do modelo de linguagem, concorda com o veredito.")
     if len(verified) > 1:
         score += 10
         factors.append(f"O julgamento cita {len(verified)} documentos distintos.")

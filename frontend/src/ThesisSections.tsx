@@ -32,6 +32,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
   const [inheritanceLimit, setInheritanceLimit] = useState('3')
+  const [citationOnly, setCitationOnly] = useState(false)
   const validInheritanceLimit = /^\d{1,2}$/.test(inheritanceLimit) && Number(inheritanceLimit) <= 50
   const [prepared, setPrepared] = useState<{body: string; signature: string; estimate: Estimate; title: string}>()
   const controller = useRef<AbortController>(null)
@@ -117,7 +118,7 @@ export function ThesisSections({project, documents, articles, token, preview, op
       const section = payload.sections.find((item) => item.id === run)
       if (!section) throw new Error('Selecione uma seção salva.')
       const body = JSON.stringify({document: documentId, section_id: run, material_kind: 'thesis',
-        citation_inheritance_paragraphs: Number(inheritanceLimit)})
+        citation_inheritance_paragraphs: Number(inheritanceLimit), citation_only: citationOnly})
       const signature = JSON.stringify([body, section])
       const estimate = await json<Estimate>(path + '/preview', token, 'POST', JSON.parse(body))
       if (!pending.signal.aborted) setPrepared({body, signature, estimate, title: section.title})
@@ -193,6 +194,9 @@ export function ThesisSections({project, documents, articles, token, preview, op
       })}</div>
       {needsConsent && <p className="notice">Autorize o envio de trechos ao modelo. <button className="text-button" onClick={settings}>Revisar consentimento</button></p>}
       {articles > 0 && <details><summary>Opções de verificação</summary>
+        <label className="toggle"><input type="checkbox" checked={citationOnly} disabled={Boolean(progress)} onChange={(event) => {
+          setCitationOnly(event.target.checked); setPrepared(undefined)
+        }}/> Verificar somente afirmações com citação explícita ou herdada</label>
         <label>Parágrafos subsequentes que podem herdar a citação inicial da subseção
           <input type="number" min={0} max={50} value={inheritanceLimit} disabled={Boolean(progress)} onChange={(event) => {
             setInheritanceLimit(event.target.value); setPrepared(undefined)

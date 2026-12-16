@@ -18,13 +18,20 @@ from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
 from .language import identify_language
 from .llm import PROMPT_VERSION, Paused, digest, inference_identity, legacy_inference_identity, model
 from .literal_overlap import document_matches
+from .ocr_contract import ROCM_OCR_FAILED
 from .retrieval import chunks, clear_vectors, index_texts, index_vectors
 from .structure import enrich
+
+from .runlog import JOB, setup as setup_logging
 
 LOG = logging.getLogger(__name__)
 
 
 class DocumentCancelled(Exception):
+    pass
+
+
+class RocmPdfFailure(Exception):
     pass
 
 
@@ -45,17 +52,22 @@ def ensure_document_running(conn, document):
 
 
 def extract_pdf(source, checkpoint):
-    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED") if key in os.environ}
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED", "OCR_ROCM_URL")
+           if key in os.environ}
+    rocm = bool(env.get("OCR_ROCM_URL", "").strip())
+    timeout = 3600 if rocm else 150
     command = [sys.executable, "-m", "thesys.pdf", str(source)]
     with subprocess.Popen(command, env=env, cwd=Path(__file__).resolve().parents[1],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-        deadline = time.monotonic() + 150
+        deadline = time.monotonic() + timeout
         try:
             while True:
                 checkpoint()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, 150)
+                    if rocm:
+                        raise RocmPdfFailure("O PDF excedeu o tempo de processamento no perfil AMD. Divida o PDF e tente novamente.")
+                    raise subprocess.TimeoutExpired(command, timeout)
                 try:
                     stdout, stderr = process.communicate(timeout=min(1, remaining))
                     break
@@ -65,6 +77,8 @@ def extract_pdf(source, checkpoint):
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+        if rocm and process.returncode == ROCM_OCR_FAILED:
+            raise RocmPdfFailure("OCR AMD indisponível. Verifique se o serviço ROCm reconhece a GPU e reprocesse o PDF.")
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command, stdout, stderr)
     return json.loads(stdout)
@@ -269,6 +283,8 @@ def process_part(run, entry, comparing, deep, uses_model):
                    "location": {"document": run["document"],
                    "page": part["page"], "start": part["start"], "end": part["end"]}}]
     for claim in drafts:
+        if run["scope"].get("citation_only") and not comparing and not claim.get("citation"):
+            continue
         if claim["claim_id"] in saved:
             continue
         with db() as conn:
@@ -288,6 +304,7 @@ def process_once():
         record = take(table)
         if not record:
             continue
+        token = JOB.set((record["id"], table))
         try:
             if table == "documents" and record["kind"] == "chat":
                 with chat_source_lock():
@@ -299,7 +316,13 @@ def process_once():
                 handler(record)
         except DocumentCancelled:
             pass
+        except RocmPdfFailure as failure:
+            with db() as conn:
+                conn.execute("UPDATE documents SET status='failed',error=? WHERE id=? AND status='running'",
+                             (str(failure), record["id"]))
         except Paused as reason:
+            LOG.warning("Job paused table=%s id=%s code=%s reason=%s", table, record["id"],
+                        getattr(reason, "code", None), reason)
             with db() as conn:
                 if table == "audits":
                     conn.execute("UPDATE audits SET status='paused',error=?,error_code=? WHERE id=? AND status='running'",
@@ -308,7 +331,7 @@ def process_once():
                     conn.execute(f"UPDATE {table} SET status='paused',error=? WHERE id=? AND status='running'",
                                  (str(reason), record["id"]))
         except Exception as failure:
-            LOG.error("Job failure table=%s id=%s type=%s", table, record["id"], type(failure).__name__)
+            LOG.error("Job failure table=%s id=%s type=%s", table, record["id"], type(failure).__name__, exc_info=True)
             message = ("Não foi possível extrair ou indexar o documento." if table == "documents"
                        else "Falha de processamento. Retome após verificar a configuração.")
             with db() as conn:
@@ -317,6 +340,7 @@ def process_once():
         finally:
             if table == "documents":
                 finish_document_cancellation(record)
+            JOB.reset(token)
         return True
     return False
 
@@ -340,5 +364,5 @@ def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    setup_logging()
     main()

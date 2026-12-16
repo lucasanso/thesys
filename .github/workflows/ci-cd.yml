@@ -2,9 +2,9 @@ name: CI/CD
 
 on:
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, dev-local]
   push:
-    branches: [main, develop]
+    branches: [main, develop, dev-local]
   workflow_dispatch:
 
 permissions:
@@ -71,6 +71,12 @@ jobs:
             printf 'THESYS_IMAGE_TAG=sha-%s\n' "$GITHUB_SHA"
             printf 'THESYS_ENV_FILE=%s/thesys-ci.env\n' "$RUNNER_TEMP"
           } >> "$GITHUB_ENV"
+      - name: Verificar configuração do perfil AMD
+        env:
+          THESYS_ENV_FILE: .env.example
+          THESYS_AMD_KFD_GID: '109'
+          THESYS_AMD_RENDER_GID: '109'
+        run: docker compose -f compose.yaml -f compose.amd.yaml config --no-env-resolution --quiet
       - name: Construir imagens de produção
         run: |
           source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"

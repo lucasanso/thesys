@@ -1,7 +1,7 @@
 import type {StyleResult} from './StyleAnalysis'
 
-export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'fora do escopo da fonte', 'fonte não disponível', 'indeterminada'] as const
-export type Verdict = typeof classes[number]
+export const classes = ['sustentada', 'parcial', 'contraditória', 'não sustentada', 'fora do escopo da fonte', 'fonte não disponível', 'sem atribuição', 'indeterminada'] as const
+export type Verdict = typeof classes[number] | 'sem referência'
 export const citationOrigins = {
   explicita: 'Citação explícita',
   herdada: 'Citação herdada',
@@ -18,7 +18,7 @@ export type LiteralOverlap = {excerpt: string; words: number; start: number; end
   location?: {document: string; page: number; start: number; end: number}}
 export type Document = {
   id: string; name: string; kind: 'article' | 'thesis' | 'chat' | 'analysis'; format: 'pdf' | 'txt' | 'docx'; status: string; error?: string
-  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; language?: 'pt' | 'en' | 'und' }
+  metadata: { title?: string; authors?: string; year?: number; doi?: string; pages?: number; review_pages?: number[]; ocr_pages?: number[]; ocr_engine?: 'rocm' | 'tesseract'; language?: 'pt' | 'en' | 'und' }
 }
 export type PageRange = {first: number; last: number}
 export type ThesisSection = {id: string; title: string; ranges: PageRange[]}
@@ -35,6 +35,7 @@ export type Finding = {
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]; citation_status?: string
   citation_origin?: CitationOrigin; citation_reason?: string; citation_mention?: string
   citation_location?: {page: number; start: number; end: number}
+  hallucination_risk?: 'alta' | 'moderada' | null; hallucination_signals?: {code: string; label: string}[]
   extraction_status?: 'localizacao_nao_confirmada' | 'sem_afirmacao' | 'sem_citacao' | 'trecho_original'
   extraction_detail?: string; extraction_issue?: string; part?: number; chapter?: string
   readings?: {verdict: Verdict; rationale: string; scope_match: string}[]
@@ -49,8 +50,10 @@ export type BibliographyAvailability = {library_coverage: {available: number; am
   library_pending: {entry: string; status: 'ambiguous' | 'unavailable'}[]}
 export type Report = Run & {
   bibliography_coverage?: BibliographyAvailability
-  metrics: {iff: number | null; coverage: number | null; counts: Record<Verdict, number>; verified: number; total: number;
-    iff_denominator?: number; citation_origins?: Partial<Record<CitationOrigin, number>>}
+  metrics: {iff: number | null; coverage: number | null; integrity?: number | null; assessed?: number; uncited_evaluated?: number; hallucination_risk?: {alta: number; moderada: number}; counts: Record<Verdict, number>; verified: number; total: number;
+    iff_denominator?: number; citation_origins?: Partial<Record<CitationOrigin, number>>;
+    iff_by_origin?: Partial<Record<CitationOrigin, number | null>>; attribution_rate?: number | null;
+    indeterminate_reasons?: {code: string; label: string; count: number}[]}
   pages_processed: number; pages_in_scope: number; pending_review: number; results: Finding[]
   usage: {input: number; output: number; cost_usd: number; calls: number; unconfirmed_calls: number}
   literal_check?: {checked_parts: number; matches: LiteralOverlap[]}

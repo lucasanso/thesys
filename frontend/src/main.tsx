@@ -445,7 +445,6 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const [kind, setKind] = useState('article')
   const [message, setMessage] = useState('')
   const [entryMode, setEntryMode] = useState<'pdf' | 'text'>('pdf')
-  const [shownKind, setShownKind] = useState<'all' | 'article' | 'thesis'>('all')
   const [shownLanguage, setShownLanguage] = useState('')
   const [shownStatus, setShownStatus] = useState('')
   const [savingText, setSavingText] = useState(false)
@@ -453,6 +452,9 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const [editing, setEditing] = useState<string>()
   const [changingDocuments, setChangingDocuments] = useState<string[]>([])
   const searchInput = useRef<HTMLInputElement>(null)
+  // The document list is the knowledge base: only reference articles. Material sent for analysis and thesis
+  // versions stay out of it (thesis versions are reached through "Comparar versões").
+  const library = documents.filter((doc) => doc.kind === 'article')
   const pdfCounts = new Map<string, number>()
   for (const doc of documents) {
     if (doc.format === 'pdf') pdfCounts.set(doc.status, (pdfCounts.get(doc.status) ?? 0) + 1)
@@ -462,8 +464,8 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   const busy = savingText || Boolean(uploadProgress)
   const tooManyFiles = fileCount > maxLibraryPdfs
   const query = searchForm(filter).split(' ').filter(Boolean)
-  const filtersActive = Boolean(query.length || shownKind !== 'all' || shownLanguage || shownStatus)
-  const options = documents.filter((doc) => (shownKind === 'all' || doc.kind === shownKind) &&
+  const filtersActive = Boolean(query.length || shownLanguage || shownStatus)
+  const options = library.filter((doc) =>
     (!shownLanguage || (doc.metadata.language ?? 'und') === shownLanguage) && (!shownStatus || doc.status === shownStatus) &&
     [doc.name, doc.metadata.title, doc.metadata.authors, doc.metadata.doi, String(doc.metadata.year ?? '')].some((field) => {
       const normalized = searchForm(field ?? '')
@@ -492,7 +494,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
   }
 
   function clearFilters() {
-    setFilter(''); setShownKind('all'); setShownLanguage(''); setShownStatus('')
+    setFilter(''); setShownLanguage(''); setShownStatus('')
     searchInput.current?.focus()
   }
 
@@ -554,15 +556,11 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
       {entryMode === 'pdf' && upload?.message && <p className="notice upload-message" role="status">{upload.message}</p>}
       {entryMode === 'text' && message && <p className="notice upload-message" role="status">{message}</p>}
     </Panel>
-    <Panel title="Documentos">
+    <Panel title="Base de conhecimento · artigos de referência">
       <div className="section-flow">
       <div className="library-filters" role="group" aria-label="Filtros da biblioteca">
-      <input ref={searchInput} type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo ou tese"
+      <input ref={searchInput} type="search" aria-label="Pesquisar por título ou nome do arquivo" placeholder="Pesquisar artigo"
         value={filter} onChange={(e) => setFilter(e.target.value)}/>
-      <select aria-label="Filtrar por tipo" value={shownKind}
-        onChange={(e) => setShownKind(e.target.value as 'all' | 'article' | 'thesis')}>
-        <option value="all">Todos</option><option value="article">Artigos</option><option value="thesis">Teses</option>
-      </select>
       <select aria-label="Filtrar por idioma" value={shownLanguage} onChange={(e) => setShownLanguage(e.target.value)}>
         <option value="">Todos os idiomas</option><option value="pt">Português</option>
         <option value="en">Inglês</option><option value="und">Não identificado</option>
@@ -575,7 +573,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
       </select>
       </div>
       {filtersActive && <div className="filter-summary">
-        <small role="status">{options.length} de {documents.length} documentos</small>
+        <small role="status">{options.length} de {library.length} artigos</small>
         <button type="button" className="text-button" onClick={clearFilters}>Limpar filtros</button>
       </div>}
       {!options.length ? <div className="empty"><LibraryBig size={26}/><h3>{filtersActive ? 'Nenhum resultado' : 'Nenhum documento importado'}</h3></div>
@@ -586,6 +584,7 @@ function Library({project, documents, token, refresh, fail, open, compare, uploa
               {doc.metadata.language === 'pt' ? ' · Português' : doc.metadata.language === 'en' ? ' · Inglês' : ''}
               {doc.metadata.year ? ' · ' + doc.metadata.year : ''}{doc.metadata.pages ? ' · ' + doc.metadata.pages + ' pág.' : ''}</p>
             {Boolean(doc.metadata.review_pages?.length) && <p>Revisar extração nas páginas {doc.metadata.review_pages?.join(', ')}.</p>}
+            {Boolean(doc.metadata.ocr_pages?.length) && <p>Texto reconhecido por {doc.metadata.ocr_engine === 'rocm' ? 'OCR AMD' : 'OCR'} nas páginas {doc.metadata.ocr_pages?.join(', ')}.</p>}
             {doc.error && <p role="status">{doc.error}</p>}</div>
             {status(doc.status)}
           </div>
@@ -706,6 +705,14 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
+  async function downloadDiagnostic() {
+    const response = await request('/audits/' + runId + '/diagnostic', token)
+    const url = URL.createObjectURL(await response.blob())
+    const link = document.createElement('a')
+    link.href = url; link.download = 'thesys-diagnostico-' + runId + '.md'; link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
   async function vote(row: Finding, agree: boolean, source: string | undefined) {
     try {
       await json('/audits/' + runId + '/results/' + row.claim_id + '/feedback', token, 'PUT',
@@ -728,14 +735,16 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
           <ul>{report.sources?.map((item) => <li key={item.id}>{item.name} · {item.pages} pág.</li>)}</ul></>}
         {deep && <>
           <p>{report.next_part}/{report.total} trechos processados · {report.results.length} avaliações de trechos ou afirmações</p>
-          {report.metrics.total > 0 && <p>{report.metrics.verified} de {report.metrics.total} avaliações com evidência para classificar</p>}
+          {report.metrics.total > 0 && <p>{report.metrics.verified + (report.metrics.uncited_evaluated ?? 0)} de {report.metrics.total} avaliações com evidência para classificar</p>}
         </>}
         {report.comparison && <><p><strong>Classificação geral</strong> <VerdictBadge verdict={report.comparison.verdict}/></p>
           <ConfidenceNote confidence={report.comparison.confidence}/></>}
       </div>
     </Panel> : <div className="cards">
       <div className="metric"><span>Fidelidade às fontes</span><strong>{percent(report.metrics.iff)}</strong><small>{report.metrics.iff_denominator ?? report.metrics.verified} afirmações no denominador</small></div>
-      <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified} de {report.metrics.total} afirmações</small></div>
+      {report.metrics.hallucination_risk && <div className="metric"><span>Possível alucinação</span><strong>{report.metrics.hallucination_risk.alta + report.metrics.hallucination_risk.moderada}</strong><small>{report.metrics.hallucination_risk.alta} de risco alto · {report.metrics.hallucination_risk.moderada} moderado. Alerta de conteúdo sem lastro nas fontes, não indica a autoria</small></div>}
+      {report.metrics.integrity !== undefined && <div className="metric"><span>Integridade das citações</span><strong>{percent(report.metrics.integrity)}</strong><small>Inclui fontes fora do escopo e afirmações sem referência ({report.metrics.assessed ?? 0}){report.metrics.uncited_evaluated ? `; ${report.metrics.uncited_evaluated} sem citação avaliadas na biblioteca` : ''}</small></div>}
+      <div className="metric"><span>Cobertura de verificação</span><strong>{percent(report.metrics.coverage)}</strong><small>{report.metrics.verified + (report.metrics.uncited_evaluated ?? 0)} de {report.metrics.total} afirmações</small></div>
       <div className="metric"><span>Páginas processadas</span><strong>{report.pages_processed}/{report.pages_in_scope}</strong><small>{report.pending_review} pendências de revisão</small></div>
     </div>}
     <Panel title="Progresso e escopo" description={report.scope.chapter || (deep ? 'Texto extraível do material' : 'Intervalo selecionado da tese')}>
@@ -768,9 +777,17 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
             report.results.some((row) => row.citation_origin) &&
             <button className="secondary" onClick={() => void download('pdf-annotated').catch(fail)}><ArrowDownToLine size={16}/> PDF anotado</button>}
           <button className="secondary" onClick={() => void download('docx').catch(fail)}><ArrowDownToLine size={16}/> DOCX</button>
+          <button className="secondary" title="Resultados, falhas, chamadas ao modelo, tempos e erros do log, para enviar ao suporte"
+            onClick={() => void downloadDiagnostic().catch(fail)}><ArrowDownToLine size={16}/> Relatório de diagnóstico</button>
         </div>
       </div>
     </Panel>
+    {report.metrics.attribution_rate != null && <Panel title="Atribuição de fontes">
+      <p>{percent(report.metrics.attribution_rate)} das afirmações classificadas por origem receberam uma atribuição.</p>
+      <ul>{(Object.entries(citationOrigins) as [CitationOrigin, string][]).map(([origin, label]) =>
+        <li key={origin}>{label} · {report.metrics.citation_origins?.[origin] ?? 0} afirmações
+          {report.metrics.iff_by_origin?.[origin] != null && ` · Índice ${percent(report.metrics.iff_by_origin[origin])}`}</li>)}</ul>
+    </Panel>}
     {report.bibliography_coverage && <Panel title="Cobertura da bibliografia">
       <LibraryCoverage coverage={report.bibliography_coverage.library_coverage} pending={report.bibliography_coverage.library_pending}/>
     </Panel>}
@@ -793,6 +810,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       <div className="finding-controls">
       <div className="distribution">{classes.map((value) => <button data-analysis={value} aria-pressed={filter === value} key={value} onClick={() => setFilter(filter === value ? '' : value)}>
         {value} <strong>{report.metrics.counts[value] ?? 0}</strong></button>)}</div>
+      {Boolean(report.metrics.indeterminate_reasons?.length) && <ul className="indeterminate-reasons" aria-label="Motivos das indeterminações">
+        {report.metrics.indeterminate_reasons!.map((item) => <li key={item.code}>{item.label}: <strong>{item.count}</strong></li>)}</ul>}
       {(chapters.length > 1 || problemCounts.length > 0 || report.results.some((row) => row.citation_origin)) && <div className="button-row">
         {report.results.some((row) => row.citation_origin) &&
           <select aria-label="Filtrar por origem da fonte" value={originFilter} onChange={(event) => setOriginFilter(event.target.value as CitationOrigin | '')}>
@@ -813,7 +832,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
       </div>
       {!visibleFindings.length && <div className="empty"><h3>{comparison ? 'Nenhum trecho neste filtro' : 'Nenhuma afirmação neste filtro'}</h3></div>}
       <div className="findings">{visibleFindings.map((row) => <div className="finding" key={row.claim_id} data-analysis={row.verdict}>
-        <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small></div>
+        <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small>{row.hallucination_risk && <span className={`risk-badge risk-${row.hallucination_risk}`}>Possível alucinação · risco {row.hallucination_risk}</span>}</div>
+        {Boolean(row.hallucination_signals?.length) && <ul className="risk-signals" aria-label="Sinais de possível alucinação">{row.hallucination_signals!.map((item) => <li key={item.code}>{item.label}</li>)}</ul>}
         <h3>{row.extraction_status === 'trecho_original' ? 'Análise direta do trecho original' : row.claim}</h3>
         <p><strong>Justificativa</strong> {row.rationale}</p>
         {row.extraction_detail && <p><strong>Extração</strong> {row.extraction_detail}</p>}

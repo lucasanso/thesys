@@ -1,41 +1,97 @@
-import re
+import json
+import logging
+import math
+import os
+import time
+from functools import wraps
 
 from pydantic import ValidationError
 
-from .citations import resolve_sources
+from .citations import bibliography_author, bibliography_catalog, mentioned_sources, matches_author, resolve_sources
+from .comparison import compare_batch
 from .confidence import estimate_confidence
-from .db import db, dump
-from .evidence import MODEL_CLASSES, SOURCE_UNAVAILABLE, Judgment, Quote, literal_evidence
+from .findings import indeterminate
+from .evidence import JUDGE_CLASSES, NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE, Judgment, Quote, literal_evidence
 from .llm import BOOLEAN, STRING, InvalidJSON, Refused, Truncated, array, cached_response, call, object_schema, save_response
-from .retrieval import passage_windows, query_embedding_scope, retrieve, search_terms
+from . import nli
+from .risk import flag as flag_risk
+from .db import db, dump
+from .language import identify_language
+from .numbers import compare as compare_numbers
+from .retrieval import take_stats
+from .retrieval import document_chunks, passage_windows, query_embedding_scope, retrieve, search_terms
 
-NUMBERS = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?\s*(?:%|mg|kg|mm|cm|mL|µg|°C)?")
+CRITICAL = {"contraditória", "não sustentada"}
+CONCLUSIVE = {"sustentada", "parcial", *CRITICAL}
+# Why a finding stayed indeterminate; the report groups indeterminate findings by these codes.
+REASONS = {
+    "referencia_ambigua": "Referência ambígua",
+    "sem_trechos_recuperados": "Busca sem trechos da fonte",
+    "evidencia_insuficiente": "Trechos recuperados não tratam da afirmação",
+    "avaliacao_invalida": "Resposta do modelo sem evidência verificável",
+    "divergencia_critica": "Alerta crítico sem confirmação",
+    "localizacao_nao_confirmada": "Afirmação não localizada no trecho",
+    "sem_afirmacao": "Trecho sem afirmação verificável",
+    "biblioteca_vazia": "Biblioteca sem artigos",
+    "outro": "Outros motivos",
+}
 
 
-def indeterminate(claim, reason):
-    return {**claim, "verdict": "indeterminada", "issue_types": [], "rationale": reason, "evidence": [],
-            "recommendation": "Confira a referência e acrescente o artigo ou providencie uma extração revisada.",
-            "needs_review": True, "missing_information": [reason], "severity": "revisão",
-            "assessment": "pendente", "complementary": [],
-            "confidence": estimate_confidence("indeterminada", [], extraction_issue=claim.get("extraction_issue"))}
+def researcher_examples(project, limit=4):
+    """The researcher's own corrections, used as examples so the judgment follows their criteria."""
+    try:
+        with db() as conn:
+            rows = conn.execute("""
+                SELECT r.payload, r.review FROM results r JOIN audits a ON a.id=r.audit
+                WHERE a.project=? AND r.review IS NOT NULL ORDER BY a.rowid DESC, r.rowid DESC LIMIT 200
+            """, (project,)).fetchall()
+    except Exception:
+        return []
+    return select_examples(rows, limit)
 
 
-def judge(run, claim, rows, expanded):
+def select_examples(rows, limit=4):
+    corrected, confirmed = [], []
+    for payload, review in rows:
+        prediction, review = json.loads(payload), json.loads(review)
+        quote = next((item.get("quote") for item in [review.get("evidence") or {}, *prediction.get("evidence", [])]
+                      if item.get("quote")), "")
+        if not quote or review.get("verdict") not in JUDGE_CLASSES:
+            continue
+        example = {"claim": prediction.get("claim", ""), "evidence": quote[:400], "verdict": review["verdict"],
+                   "researcher_note": (review.get("note") or "")[:300]}
+        (corrected if review["verdict"] != prediction.get("verdict") else confirmed).append(example)
+    # Corrections teach the most; one confirmed case keeps the examples balanced.
+    chosen = corrected[:limit - 1] + confirmed[:1] if confirmed else corrected[:limit]
+    return chosen[:limit]
+
+
+def judge(run, claim, rows, expanded, *, tiebreak=False, whole=False):
     references = {str(index): row["id"] for index, row in enumerate(rows, 1)}
+    hints = nli.read(claim["claim"], rows)
     payload = {"claim": claim["claim"], "thesis_sentence": claim["quote"], "citation": claim["citation"],
                "cited_evidence": [
-                   {"chunk_id": str(index), "source": row["name"], "section": row["section"], "text": row["text"]}
+                   {"chunk_id": str(index), "source": row["name"], "section": row["section"], "text": row["text"],
+                    **({"inference_hint": {key: {"sentence": value["sentence"], "probability": value["score"]}
+                                           for key, value in hints[row["id"]].items() if value}}
+                       if row["id"] in hints else {})}
                    for index, row in enumerate(rows, 1)
-               ], "expanded": expanded}
+               ], "expanded": expanded, **({"tiebreak": True} if tiebreak else {}),
+               **({"whole_source": True} if whole else {}),
+               **({"uncited": True} if claim.get("citation_status") == "sem citação" else {})}
+    examples = researcher_examples(run["project"])
+    if examples:
+        payload["researcher_examples"] = examples
     cache_key, cached = cached_response(run["project"], "judgment", run["prompt"],
-                                       [claim["citation"], run["corpus"], references, payload, "v2"])
+                                       [claim["citation"], run["corpus"], references, payload, "v4"])
     if cached is not None:
         return cached, None
 
     schema = object_schema(
-        verdict={"type": "string", "enum": list(MODEL_CLASSES)}, issue_types=array(STRING), rationale=STRING,
+        verdict={"type": "string", "enum": list(JUDGE_CLASSES)}, issue_types=array(STRING), rationale=STRING,
         evidence=array(object_schema(chunk_id={"type": "string", "enum": list(references)}, quote=STRING)),
         recommendation=STRING, needs_review=BOOLEAN, missing_information=array(STRING),
+        parts=array(object_schema(part=STRING, verdict={"type": "string", "enum": list(JUDGE_CLASSES)})),
     )
     instruction = (
         "Você verifica se a fonte citada sustenta uma afirmação de uma tese. thesis_sentence é o trecho original da "
@@ -44,12 +100,31 @@ def judge(run, claim, rows, expanded):
         "coincidência de palavras. Use sustentada quando a fonte afirma o mesmo conteúdo, ainda que com outras "
         "palavras; parcial quando sustenta apenas parte, generaliza ou omite condições, população ou limitações; "
         "contraditória quando a mesma população e medida têm resultados explicitamente incompatíveis; não "
-        "sustentada somente na busca ampliada, quando os trechos tratam do tema e não sustentam a afirmação. Use "
-        "indeterminada apenas quando nenhum trecho trata do assunto da afirmação. Para cada evidência, copie em "
-        "quote uma ou mais frases exatas do campo text, sem traduzir, incluindo os acentos, e use o chunk_id desse "
-        "trecho. Toda classificação diferente de indeterminada exige ao menos uma evidência. Justifique e sugira "
-        "uma revisão em uma frase curta para cada campo."
+        "sustentada somente na busca ampliada, quando os trechos tratam do tema e não sustentam a afirmação; fora do "
+        "escopo da fonte quando a fonte trata de outro assunto, população, medida ou condição, citando em evidence uma "
+        "frase que mostre do que a fonte trata; indeterminada apenas quando os trechos não permitem concluir nada. "
+        "Se a afirmação tiver mais de uma proposição (por exemplo, dois efeitos, duas populações ou um número e uma "
+        "relação causal), liste cada uma em parts com sua própria classificação; para uma proposição só, deixe parts "
+        "vazio. Para cada evidência, copie em quote uma ou mais frases exatas do campo text, sem traduzir, incluindo "
+        "os acentos, e use o chunk_id desse trecho. Toda classificação diferente de indeterminada exige ao menos uma "
+        "evidência. Justifique e sugira uma revisão em uma frase curta para cada campo."
     )
+    if hints:
+        instruction += (" inference_hint traz frases que um modelo local de inferência marcou como confirmando "
+                        "(entails) ou contradizendo (contradicts) a afirmação: confira-as, mas decida pelo texto.")
+    if examples:
+        instruction += (" researcher_examples são classificações corrigidas pelo pesquisador deste projeto: siga o "
+                        "mesmo critério em casos semelhantes.")
+    if claim.get("citation_status") == "sem citação":
+        instruction += (" A afirmação não tem citação: cited_evidence traz trechos dos artigos da biblioteca mais "
+                        "próximos dela, não de uma fonte citada. Classifique pelo que esses artigos dizem; use fora do "
+                        "escopo da fonte quando nenhum deles trata do assunto.")
+    if whole:
+        instruction += (" cited_evidence contém o(s) artigo(s) inteiro(s): se nenhum trecho sustenta a afirmação, não use "
+                        "indeterminada por falta de busca.")
+    if tiebreak:
+        instruction += (" Duas leituras anteriores divergiram sobre um alerta crítico: leia todos os trechos com "
+                        "atenção a população, medida e condições antes de decidir.")
     for attempt in range(3):
         try:
             raw = call(run["project"], run["id"], "judgment",
@@ -69,19 +144,41 @@ def judge(run, claim, rows, expanded):
         evidence = literal_evidence([
             Quote(chunk_id=references.get(quote.chunk_id, ""), quote=quote.quote) for quote in result.evidence
         ], rows)
-        if (result.verdict in MODEL_CLASSES and evidence is not None
-                and (evidence or result.verdict == "indeterminada")):
+        verdict = combine([part.verdict for part in result.parts]) or result.verdict
+        if (verdict in JUDGE_CLASSES and evidence is not None
+                and (evidence or verdict == "indeterminada")):
             answer = result.model_dump()
             answer["evidence"] = evidence
+            if verdict != result.verdict:
+                answer["model_verdict"] = result.verdict
+            answer["verdict"] = verdict
             save_response(run["project"], cache_key, answer)
             return answer, None
         reason = "O modelo não forneceu uma passagem verificável da fonte."
     return None, reason
 
 
+def combine(verdicts):
+    """Derive the verdict of a compound claim from the verdicts of its propositions."""
+    verdicts = [verdict for verdict in verdicts if verdict in JUDGE_CLASSES]
+    if len(verdicts) < 2:
+        return None
+    found = set(verdicts)
+    if len(found) == 1:
+        return verdicts[0]
+    if "contraditória" in found:
+        return "contraditória"
+    if found & {"sustentada", "parcial"}:
+        return "parcial"
+    for verdict in ("não sustentada", OUTSIDE_SCOPE):
+        if verdict in found:
+            return verdict
+    return "indeterminada"
+
+
 def reconcile(first, second):
     """Combine the initial and expanded judgments without discarding consistent evidence."""
-    critical = {"contraditória", "não sustentada"}
+    critical = CRITICAL
     if second is None or second["verdict"] == "indeterminada":
         if first and first["verdict"] not in critical | {"indeterminada"}:
             return first
@@ -119,71 +216,351 @@ def fit(rows, budget=16500, *, query=""):
     return selected
 
 
+def merge(*groups):
+    """Interleave ranked result lists without duplicates."""
+    seen, merged = set(), []
+    for rank in range(max(map(len, groups), default=0)):
+        for group in groups:
+            if rank < len(group) and group[rank]["id"] not in seen:
+                seen.add(group[rank]["id"])
+                merged.append(group[rank])
+    return merged
+
+
+def with_neighbors(rows, chunks, hits):
+    """Follow each of the first hits with the chunks around it: results and numbers often sit a paragraph away."""
+    position = {row["id"]: index for index, row in enumerate(chunks)}
+    output, seen = [], set()
+    for rank, row in enumerate(rows):
+        group = [row]
+        index = position.get(row["id"])
+        if rank < hits and index is not None:
+            group = [chunks[i] for i in (index - 1, index, index + 1)
+                     if 0 <= i < len(chunks) and chunks[i]["document"] == row["document"]]
+            group = [row if item["id"] == row["id"] else item for item in group]
+        for item in group:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                output.append(item)
+    return output
+
+
+def english_query(run, claim):
+    """Translate the claim for lexical search in English sources; the embeddings are already multilingual."""
+    payload = {"claim": claim["claim"]}
+    key, cached = cached_response(run["project"], "query-en", "v1", payload)
+    if cached is not None:
+        return cached.get("query", "")
+    try:
+        raw = call(run["project"], run["id"], "query_translation",
+                   "Traduza a afirmação para o inglês técnico usado em artigos científicos, preservando números, "
+                   "unidades, populações e termos técnicos. Devolva só a tradução em query.",
+                   payload, object_schema(query=STRING), page=claim["location"]["page"])
+    except (InvalidJSON, Refused, Truncated):
+        return ""
+    query = raw.get("query", "") if isinstance(raw, dict) else ""
+    if isinstance(query, str) and query.strip():
+        save_response(run["project"], key, {"query": query.strip()})
+        return query.strip()
+    return ""
+
+
+def queries(run, claim, query, ids):
+    found = [query]
+    languages = {item["metadata"].get("language") for item in run["corpus"] if item["id"] in ids}
+    if "en" in languages and identify_language(claim["claim"] + " " + claim["quote"]) != "en":
+        translated = english_query(run, claim)
+        if translated:
+            found.append(translated)
+    return found
+
+
+def evaluate(run, claim, query, ids):
+    """Judge a claim against the given sources; return (result, first judgment, failure reason and code)."""
+    chunks = document_chunks(run["project"], ids)
+    whole = bool(chunks) and len(fit(chunks)) == len(chunks)
+    searches = queries(run, claim, query, ids)
+    if whole:
+        # The article fits in one request: the model reads all of it and retrieval cannot miss the passage.
+        initial = chunks
+    else:
+        ranked = merge(*(retrieve(run["project"], item, ids, 20, 7) for item in searches))
+        initial = fit(with_neighbors(ranked[:6], chunks, 3), query=query)
+    if initial:
+        first, reason = judge(run, claim, initial, False, whole=whole)
+    else:
+        first, reason = None, "A busca não encontrou trechos no artigo citado."
+    code = "avaliacao_invalida" if initial else "sem_trechos_recuperados"
+    ambiguous = (not first or first["verdict"] in CRITICAL | {OUTSIDE_SCOPE, "indeterminada"}
+                 or any(e["review_required"] for e in first["evidence"]))
+    if not ambiguous:
+        return first, first, None
+    if whole:
+        expanded = chunks
+    else:
+        ranked = merge(*(retrieve(run["project"], item, ids, 40, 15) for item in searches))
+        expanded = fit(with_neighbors(ranked, chunks, 6), query=query)
+    second, second_reason = judge(run, claim, expanded, True, whole=whole) if expanded else (None, reason)
+    if expanded:
+        code = "avaliacao_invalida" if second is None else code
+    result = reconcile(first, second)
+    if result is not None and result.get("disagreement"):
+        # A third reading settles a critical alert; only an unresolved split stays indeterminate.
+        third, _ = judge(run, claim, expanded, True, tiebreak=True, whole=whole)
+        verdicts = {first["verdict"], second["verdict"]}
+        if third and third["verdict"] in verdicts and third["verdict"] != "indeterminada":
+            result = note({**third, "tiebreak": True}, "Classificação decidida por uma terceira leitura após divergência.")
+        else:
+            return None, first, ("Alerta crítico aguarda confirmação independente: as leituras divergiram.",
+                                 "divergencia_critica")
+    if result is not None:
+        result = {**result, "second_reading": True}
+    if result is None:
+        return None, first, (second_reason or reason or "Evidência insuficiente nos trechos recuperados.", code)
+    if result["verdict"] == "indeterminada":
+        return None, first, (result["rationale"] or "Os trechos recuperados não tratam da afirmação.",
+                             "evidencia_insuficiente")
+    if result["verdict"] == "não sustentada" and len(expanded) < len(chunks):
+        result = note(result, "A recuperação ampliada não cobriu todo o artigo; confira o restante da fonte.")
+    return result, first, None
+
+
+def chunk_text_pairs(ids):
+    if not ids:
+        return []
+    try:
+        with db() as conn:
+            return [tuple(row) for row in conn.execute(
+                "SELECT id, text FROM chunks WHERE id IN (SELECT value FROM json_each(?))", (dump(list(dict.fromkeys(ids))),))]
+    except Exception:
+        return []
+
+
+def chunk_texts(ids):
+    return [text for _, text in chunk_text_pairs(ids)]
+
+
+def note(result, *messages):
+    return {**result, "needs_review": True, "missing_information": [*result["missing_information"], *messages]}
+
+
+def inference_threshold(name, default):
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) else default
+
+
+def score_candidates(query, rows):
+    reranked = bool(os.environ.get("RERANKER_MODEL")) or any("rerank_score" in row for row in rows)
+    minimum = inference_threshold("RAG_RERANK_MIN", .65) if reranked else inference_threshold("RAG_LEXICAL_MIN", .55)
+    margin = max(0, inference_threshold("RAG_RERANK_MARGIN", .15) if reranked else inference_threshold("RAG_LEXICAL_MARGIN", .15))
+    query_terms = set(search_terms(query))
+    candidates = {}
+    for row in rows:
+        if reranked:
+            score = row.get("rerank_score")
+        else:
+            overlap = query_terms.intersection(search_terms(row["text"]))
+            score = len(overlap) / len(query_terms) if len(overlap) >= 2 else 0
+        if score is not None and math.isfinite(score):
+            document = row["document"]
+            candidates[document] = max(candidates.get(document, -math.inf), score)
+    ranked = sorted(candidates.items(), key=lambda pair: (-pair[1], pair[0]))
+    best = ranked[0][1] if ranked else None
+    gap = best - ranked[1][1] if len(ranked) > 1 else None
+    supported = bool(best is not None and best >= minimum and (gap is None or gap > 0 and gap >= margin))
+    return (ranked[0][0] if supported else None), {"method": "reranker" if reranked else "sobreposição lexical",
+            "score": best, "minimum": minimum, "margin": gap, "required_margin": margin}
+
+
+def no_reference(claim, reason, rows=(), ranking=None):
+    related = {}
+    for row in rows:
+        related.setdefault(row["document"], {key: row[key] for key in ("document", "name", "page", "format", "rerank_score") if key in row})
+    return {**claim, "citation_status": "sem citação", "citation_origin": "sem_atribuicao",
+            "citation_reason": reason, "verdict": NO_REFERENCE, "issue_types": ["sem atribuição"], "rationale": reason,
+            "evidence": [], "needs_review": True, "missing_information": [reason],
+            "recommendation": "Considere citar uma fonte que sustente a afirmação" +
+                              (" e confira os artigos relacionados." if related else "."),
+            "severity": "revisão", "assessment": "pendente", "citation_documents": [],
+            "hallucination_risk": None, "hallucination_signals": [],
+            "complementary": list(related.values())[:6], "confidence": estimate_confidence(NO_REFERENCE, []),
+            **({"attribution_score": ranking} if ranking else {})}
+
+
+def verify_uncited(run, claim):
+    """Apply the same source selection and evidence budget in both audit modes."""
+    if claim.get("extraction_review"):
+        return indeterminate(claim, "O texto está marcado para revisão de extração.")
+    corpus = run["corpus"]
+    if not corpus:
+        return no_reference(claim, "O trecho não tem uma fonte atribuída e a biblioteca não tem artigos disponíveis.")
+    query = claim["claim"]
+    mention = claim.get("citation_mention")
+    matching = set(mentioned_sources(mention, corpus)) if mention else set()
+    if mention:
+        catalog = run.get("bibliography_entries")
+        if catalog is None:
+            catalog = bibliography_catalog(run.get("bibliography", ""), corpus)
+        for entry in catalog:
+            author = entry.get("author") or bibliography_author(entry["text"])
+            if matches_author(mention, author):
+                matching.update(entry.get("documents", ()))
+    ids = sorted(matching) if matching else [article["id"] for article in corpus]
+    rows = retrieve(run["project"], query, ids, 60, 12, allow_lexical_fallback=True, passage_size=1400, unrestricted=True)
+    rows = [row for row in rows if not row.get("review")]
+    selected, ranking = score_candidates(query, rows)
+    if len(matching) == 1 and rows:
+        selected = next(iter(matching))
+    if not selected:
+        reason = ("A menção corresponde a mais de um artigo e as passagens não distinguem uma fonte com segurança."
+                  if len(matching) > 1 else
+                  "A busca encontrou artigos próximos, mas a pontuação ou a diferença entre eles não permite atribuir uma fonte."
+                  if rows else "A busca não recuperou passagens adequadas para atribuir uma fonte.")
+        return no_reference(claim, reason, rows, ranking)
+    passages = fit([row for row in rows if row["document"] == selected][:6], budget=6800, query=query)
+    result = compare_batch({**run, "current_page": claim.get("location", {}).get("page")}, query, passages,
+                           purpose="deep_analysis",
+                           target_excerpt=None if claim.get("extraction_status") == "trecho_original" else claim["quote"]) if passages else None
+    if result and result.get("scope_match") == "parcial" and result["verdict"] == "sustentada":
+        result = {**result, "verdict": "parcial"}
+    verified = [item for item in result["evidence"] if item["document"] == selected and not item.get("review_required")] if result else []
+    if not verified or result["verdict"] not in {"sustentada", "parcial"} or result.get("scope_match") not in {"direto", "parcial"}:
+        return no_reference(claim, "Os artigos recuperados não permitem atribuir sustentação à afirmação.", rows, ranking)
+    title = next((article["metadata"].get("title") or article.get("name") or selected
+                  for article in corpus if article["id"] == selected), selected)
+    reason = ("A menção foi associada a um artigo pela autoria ou bibliografia, com passagem verificável."
+              if matching else "A busca identificou o artigo com pontuação suficiente e uma passagem verificável.")
+    return {**claim, **result, "citation_status": "sem citação", "citation_origin": "mencao_autoral" if matching else "inferida_rag",
+            "citation_reason": reason, "citation_documents": [selected], "attribution_score": ranking,
+            "evidence": verified, "recommendation": f"Considere citar {title}, após conferir a passagem.",
+            "needs_review": True, "assessment": "fonte sugerida", "severity": "revisão", "complementary": [],
+            "hallucination_risk": None, "hallucination_signals": [],
+            "confidence": estimate_confidence(result["verdict"], verified, pending=True)}
+
+
+def disambiguate(run, claim, query, candidates):
+    """Judge an ambiguous reference against each candidate and keep the only one that addresses the claim."""
+    outcomes = []
+    for document in candidates[:3]:
+        result, first, _ = evaluate(run, claim, query, [document])
+        if result:
+            outcomes.append((document, result, first))
+    conclusive = [item for item in outcomes if item[1]["verdict"] in CONCLUSIVE]
+    if len({item[1]["verdict"] for item in conclusive}) == 1:
+        # Several candidates may agree (for example two versions of the same article): any of them will do.
+        return conclusive[0]
+    if not conclusive and outcomes and all(item[1]["verdict"] == OUTSIDE_SCOPE for item in outcomes):
+        return outcomes[0]
+    return None
+
+
+LOG = logging.getLogger(__name__)
+
+
+def timed(function):
+    """Log how long each claim took and how much of it went to reranking and NLI."""
+    @wraps(function)
+    def wrapper(run, claim):
+        take_stats()
+        started = time.perf_counter()
+        try:
+            return flag_risk(function(run, claim), run.get("bibliography") or "")
+        finally:
+            LOG.info("Claim timing %s", dump({"run_id": run.get("id"), "claim_id": claim.get("claim_id"),
+                                              "total_s": round(time.perf_counter() - started, 2), **take_stats()}))
+    return wrapper
+
+
+@timed
 @query_embedding_scope
 def audit_claim(run, claim):
     citation = claim["citation"]
-    if claim["extraction_review"]:
-        return indeterminate(claim, "O texto da tese está marcado para revisão de extração.")
+    query = claim["claim"] if claim["claim"] == claim["quote"] else claim["claim"] + "\n" + claim["quote"]
+    first = None
     if not citation:
-        from .deep_analysis import analyze_claim
-
-        return analyze_claim(run, claim)
+        return verify_uncited(run, claim)
     ids, unresolved = resolve_sources(citation, run.get("bibliography_entries", run["bibliography"]), run["corpus"],
                                       choices=run["scope"].get("citation_choices"))
-    states = {state for _, state in unresolved}
+    states = {state for _, state, _ in unresolved}
     claim = {**claim, "citation_status": "localizada" if ids else "ambígua" if "ambígua" in states else "não localizada",
              "citation_documents": ids}
-    query = claim["claim"] if claim["claim"] == claim["quote"] else claim["claim"] + "\n" + claim["quote"]
-    if not ids:
-        detail = "; ".join(f"{marker}: referência {state}" for marker, state in unresolved[:5])
-        result = indeterminate(claim, "Referência ambígua." if "ambígua" in states and len(unresolved) == 1
-                               else (detail + ".") if detail else "Referência não localizada na biblioteca.")
-        if "ambígua" not in states:
+    if citation and ids:
+        result, first, failure = evaluate(run, claim, query, ids)
+        if result is None:
+            return indeterminate(claim, *failure)
+    elif citation:
+        candidates = list(dict.fromkeys(item for _, state, found in unresolved if state == "ambígua" for item in found))
+        chosen = disambiguate(run, claim, query, candidates) if candidates else None
+        if chosen:
+            ids = [chosen[0]]
+            result, first = note(chosen[1], "Referência ambígua: a fonte foi escolhida pelo conteúdo; confirme-a."), chosen[2]
+            claim = {**claim, "citation_status": "desambiguada", "citation_documents": ids}
+            unresolved = [item for item in unresolved if item[1] != "ambígua"]
+        elif candidates:
+            names = [item["metadata"].get("title") or item.get("name") or item["id"]
+                     for item in run["corpus"] if item["id"] in candidates]
+            return indeterminate(claim, "Referência ambígua entre: " + "; ".join(names[:4]) + ".", "referencia_ambigua")
+        else:
+            detail = "; ".join(f"{marker}: referência {state}" for marker, state, _ in unresolved[:5])
+            result = indeterminate(claim, (detail + ".") if detail else "Referência não localizada na biblioteca.")
             related = retrieve(run["project"], query, [item["id"] for item in run["corpus"]], 60, 6,
-                               allow_lexical_fallback=True, unrestricted=True)
+                               allow_lexical_fallback=True, rerank=False, unrestricted=True)
             result.update(verdict=SOURCE_UNAVAILABLE, recommendation="Importe o artigo citado na Biblioteca.",
                           complementary=[{key: row[key] for key in ("document", "name", "page")} for row in related])
-        return result
-    candidates = retrieve(run["project"], query, ids, 20, 7)
-    initial = fit(candidates[:6], query=query)
-    first, reason = judge(run, claim, initial, False) if initial else (None, "A busca não encontrou evidências no artigo citado.")
-    ambiguous = (not first or first["verdict"] in {"contraditória", "não sustentada", "indeterminada"}
-                 or any(e["review_required"] for e in first["evidence"]))
-    result = first
-    if ambiguous:
-        expanded = fit(retrieve(run["project"], query, ids, 40, 15), query=query)
-        second, second_reason = judge(run, claim, expanded, True) if expanded else (None, reason)
-        result = reconcile(first, second)
-        if result is None:
-            return indeterminate(claim, second_reason or reason or "Evidência insuficiente nos trechos recuperados.")
-        if result.pop("disagreement", False):
-            return indeterminate(claim, "Alerta crítico aguarda confirmação independente.")
-        if result["verdict"] == "não sustentada":
-            with db() as conn:
-                count = conn.execute("SELECT count(*) FROM chunks WHERE document IN (SELECT value FROM json_each(?))",
-                                     (dump(ids),)).fetchone()[0]
-            if len(expanded) < count:
-                result = {**result, "needs_review": True, "missing_information": [
-                    *result["missing_information"],
-                    "A recuperação ampliada não cobriu todo o artigo; confira o restante da fonte."]}
-    if result and unresolved:
-        result = {**result, "needs_review": True, "missing_information": [
-            *result["missing_information"], *(f"{marker}: referência {state}" for marker, state in unresolved)]}
-    if not result or any(e["review_required"] for e in result["evidence"]):
-        return indeterminate(claim, "Trechos recuperados exigem revisão de extração.")
+            result.pop("reason_code")
+            return result
+    if unresolved:
+        result = note(result, *(f"{marker}: referência {state}" for marker, state, _ in unresolved))
+    if claim.get("citation_link") == "fim do parágrafo" and result["verdict"] in CRITICAL | {OUTSIDE_SCOPE}:
+        result = note(result, "A citação foi associada pelo fim do parágrafo; confirme se ela sustenta esta frase.")
+    if claim["extraction_review"]:
+        result = note(result, "O texto da tese veio de uma página marcada para revisão de extração; confira o original.")
+    if any(e["review_required"] for e in result["evidence"]):
+        result = note(result, "A evidência vem de uma página da fonte marcada para revisão de extração; confira o PDF.")
+    repeated = bool(result.pop("second_reading", False)) and first is not None and first["verdict"] == result["verdict"]
     other_ids = [item["id"] for item in run["corpus"] if item["id"] not in ids]
     complementary = {}
-    for row in retrieve(run["project"], query, other_ids, 20, 6):
+    # Related sources are only suggestions: hybrid search is enough, without the expensive reranking.
+    for row in retrieve(run["project"], query, other_ids, 20, 6, rerank=False):
         complementary[row["document"]] = {"document": row["document"], "name": row["name"], "page": row["page"]}
-    source_numbers = set(NUMBERS.findall(" ".join(e["quote"] for e in result["evidence"])))
-    claim_numbers = {v.strip() for v in NUMBERS.findall(claim["quote"].replace(citation, ""))}
-    missing_numbers = sorted(claim_numbers - {v.strip() for v in source_numbers})
-    high = result["verdict"] in {"contraditória", "não sustentada"}
+    missing_numbers, conflicts = [], []
+    if result["verdict"] not in {OUTSIDE_SCOPE, "indeterminada"} and result["evidence"]:
+        quotes = " ".join(e["quote"] for e in result["evidence"])
+        context = quotes + " " + " ".join(chunk_texts([e["chunk_id"] for e in result["evidence"] if e.get("chunk_id")]))
+        missing_numbers, _ = compare_numbers(claim["quote"], context, citation=citation)
+        _, conflicts = compare_numbers(claim["quote"], quotes, citation=citation)
+        conflicts = [item for item in conflicts if item["thesis"] in missing_numbers]
+    if conflicts and result["verdict"] == "sustentada":
+        # A different value for the same unit cannot fully support the claim.
+        result = note({**result, "verdict": "parcial", "model_verdict": result.get("model_verdict", "sustentada")},
+                      *(f"Valor divergente: a tese informa {item['thesis']} e a fonte {', '.join(item['source'])}."
+                        for item in conflicts))
+    agreement = None
+    if result["evidence"] and nli.enabled():
+        texts = dict(chunk_text_pairs([e["chunk_id"] for e in result["evidence"] if e.get("chunk_id")]))
+        agreement = nli.evidence_agreement(claim["claim"], [
+            nli.premise_for(e["quote"], texts.get(e.get("chunk_id"), "")) for e in result["evidence"]])
+    independent = False
+    if agreement:
+        entails, contradicts = agreement
+        result = {**result, "inference": {"entailment": round(entails, 3), "contradiction": round(contradicts, 3)}}
+        if result["verdict"] == "sustentada" and contradicts >= nli.STRONG:
+            result = note(result, "O modelo de inferência local lê a evidência como contradição; confira a classificação.")
+        elif result["verdict"] in CRITICAL and entails >= nli.STRONG:
+            result = note(result, "O modelo de inferência local lê a evidência como confirmação; confira a classificação.")
+        independent = (result["verdict"] == "sustentada" and entails >= nli.STRONG) or (
+            result["verdict"] == "contraditória" and contradicts >= nli.STRONG)
+    # Without a citation, "não sustentada" only means that the library does not cover the claim.
+    high = result["verdict"] in CRITICAL and not (claim.get("citation_status") == "sem citação"
+                                                  and result["verdict"] == "não sustentada")
     pending = bool(result["missing_information"]) or (bool(missing_numbers) and not high)
     confidence = estimate_confidence(result["verdict"], result["evidence"], cited=True,
-                                     repeated=ambiguous and first is not None and first["verdict"] == result["verdict"],
-                                     pending=pending)
+                                     repeated=repeated, pending=pending, independent=independent)
     return {**claim, **result, "complementary": list(complementary.values()), "numbers_to_review": missing_numbers,
-            "needs_review": result["needs_review"] or high or bool(missing_numbers),
+            "numeric_conflicts": conflicts,
+            "needs_review": result["needs_review"] or high or bool(missing_numbers) or result["verdict"] == OUTSIDE_SCOPE,
             "severity": "alta" if high else "revisão" if result["verdict"] != "sustentada" or missing_numbers else "baixa",
             "assessment": "suspeita" if high else "avaliação assistida", "confidence": confidence}

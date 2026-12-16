@@ -115,7 +115,7 @@ def test_audits_classify_and_export_all_origins(tmp_path, monkeypatch, route):
                                files={"files": ("tese.pdf", original, "application/pdf")}
                                ).raise_for_status().json()["documents"][0]["id"]
         assert worker.process_once()
-        queued = client.post(path + "/" + route, json={"document": document, "citation_only": True}).raise_for_status().json()
+        queued = client.post(path + "/" + route, json={"document": document}).raise_for_status().json()
         run = f"/audits/{queued['id']}"
         assert worker.process_once()
         report = client.get(run + "/export/json").raise_for_status().json()
@@ -126,8 +126,10 @@ def test_audits_classify_and_export_all_origins(tmp_path, monkeypatch, route):
         assert by_line[paragraphs[2]]["citation_mention"] == "Bandura"
         assert by_line[paragraphs[3]]["citation"] == ""
         assert by_line[paragraphs[3]]["evidence"][0]["document"] == article
-        assert by_line[paragraphs[4]]["verdict"] == "indeterminada"
-        assert report["metrics"]["iff"] == 80 and report["metrics"]["iff_denominator"] == 5
+        assert by_line[paragraphs[4]]["verdict"] == "sem atribuição"
+        assert report["metrics"]["iff"] == 100 and report["metrics"]["iff_denominator"] == 2
+        assert report["metrics"]["attribution_rate"] == 80
+        assert report["metrics"]["iff_by_origin"]["inferida_rag"] == 100
         csv_rows = csv.DictReader(io.StringIO(client.get(run + "/export/csv").raise_for_status().text))
         assert [row["citation_origin"] for row in csv_rows] == origins
         annotated = client.get(run + "/export/pdf-annotated").raise_for_status().content
@@ -135,3 +137,8 @@ def test_audits_classify_and_export_all_origins(tmp_path, monkeypatch, route):
             notes = [item.info["content"] for item in pdf[0].annots()]
             assert len(notes) == 5 and all(any(f"({origin})" in note for note in notes) for origin in origins)
         assert client.get(f"/documents/{document}/file").raise_for_status().content == original
+
+        filtered = client.post(path + "/" + route, json={"document": document, "citation_only": True}).raise_for_status().json()
+        assert worker.process_once()
+        filtered_report = client.get(f"/audits/{filtered['id']}/results").raise_for_status().json()
+        assert [row["citation_origin"] for row in filtered_report["results"]] == origins[:2]

@@ -1,6 +1,9 @@
 import logging
 import os
 import re
+import threading
+import time
+from collections import OrderedDict
 import unicodedata
 from hashlib import sha256
 from functools import lru_cache, wraps
@@ -103,9 +106,12 @@ def focused_passages(rows, terms, size, rerank):
 
 def chunks(pages):
     section = "Corpo do documento"
-    for page in pages:
+    pages = list(pages)
+    boundaries = [bibliography_boundary(page["text"]) for page in pages]
+    ending = next((index for index in range(len(pages) - 1, -1, -1) if boundaries[index]), None)
+    for position, page in enumerate(pages):
         text = page["text"]
-        references = bibliography_boundary(text)
+        references = boundaries[position] if position == ending else None
         end = references.start() if references else len(text)
         breaks = [(0, section)]
         headings = {heading.start(): heading.group().strip() for pattern in (HEADINGS, NUMBERED_SECTION)
@@ -263,6 +269,55 @@ def reranker():
     return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=2, cache_dir=os.environ.get("MODEL_CACHE"))
 
 
+# Cross-encoder scores are the most expensive step of an audit (about 0.3 s per passage on two CPU threads).
+# The same query and passage are scored again in the expanded pass and in later claims; keep the scores.
+_SCORES = OrderedDict()
+# Per-thread timing of the expensive local steps, logged once per claim.
+STATS = threading.local()
+
+
+def record(name, seconds, count=0):
+    totals = getattr(STATS, "totals", None)
+    if totals is None:
+        totals = STATS.totals = {}
+    seconds_total, count_total = totals.get(name, (0.0, 0))
+    totals[name] = (seconds_total + seconds, count_total + count)
+
+
+def take_stats():
+    totals = getattr(STATS, "totals", None) or {}
+    STATS.totals = {}
+    return {name: {"s": round(seconds, 2), "n": count} for name, (seconds, count) in totals.items()}
+
+_SCORES_LOCK = threading.Lock()
+SCORE_CACHE_SIZE = 20000
+
+
+def rerank_scores(query, rows):
+    keys = [(query, sha256(row["text"].encode()).hexdigest()) for row in rows]
+    with _SCORES_LOCK:
+        known = {key: _SCORES[key] for key in keys if key in _SCORES}
+    missing = [(key, row) for key, row in zip(keys, rows) if key not in known]
+    if missing:
+        started = time.perf_counter()
+        scores = reranker().rerank(query, [row["text"] for _, row in missing], batch_size=4)
+        record("rerank", time.perf_counter() - started, len(missing))
+        with _SCORES_LOCK:
+            for (key, _), score in zip(missing, scores):
+                known[key] = _SCORES[key] = float(score)
+                _SCORES.move_to_end(key)
+            while len(_SCORES) > SCORE_CACHE_SIZE:
+                _SCORES.popitem(last=False)
+    return [known[key] for key in keys]
+
+
+def rerank_depth():
+    try:
+        return max(1, int(os.environ.get("RERANK_TOP", "12")))
+    except ValueError:
+        return 12
+
+
 def diversify(rows, max_per_document=2):
     selected, overflow, seen = [], [], {}
     for row in rows:
@@ -274,7 +329,7 @@ def diversify(rows, max_per_document=2):
 
 
 def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False,
-             passage_size=None, unrestricted=False):
+             passage_size=None, unrestricted=False, rerank=True):
     terms = search_terms(query)[:24]
     if not terms or not documents:
         return []
@@ -319,14 +374,17 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
     by_id = {row["id"]: dict(row) for row in rows}
     ordered = [by_id[item] for item in ids if item in by_id]
     ordered = (diversify(ordered) if unrestricted else ordered)[:candidate_limit]
-    use_reranker = bool(os.environ.get("RERANKER_MODEL"))
+    use_reranker = bool(os.environ.get("RERANKER_MODEL")) and rerank
     if passage_size is not None:
         ordered = focused_passages(ordered, terms, passage_size, use_reranker)
     if ordered and use_reranker:
         try:
-            scores = reranker().rerank(query, [row["text"] for row in ordered], batch_size=4)
+            # Hybrid fusion already puts the relevant passages near the top: rerank only the head of the list
+            # and keep the rest in fusion order after it.
+            head, tail = ordered[:max(rerank_depth(), limit)], ordered[max(rerank_depth(), limit):]
+            scores = rerank_scores(query, head)
             ordered = [{**row, "rerank_score": round(float(score), 4)}
-                       for score, row in sorted(zip(scores, ordered), key=lambda pair: pair[0], reverse=True)]
+                       for score, row in sorted(zip(scores, head), key=lambda pair: pair[0], reverse=True)] + tail
         except Exception as error:
             LOG.warning("Reranking failed project=%s type=%s", project, type(error).__name__)
             if not allow_lexical_fallback:
@@ -338,3 +396,17 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
         selected.setdefault(row["id"], row)
     unique = list(selected.values())
     return (diversify(unique) if unrestricted else unique)[:limit]
+
+
+def document_chunks(project, documents):
+    """Every chunk of the given ready documents, in reading order."""
+    if not documents:
+        return []
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT c.*, d.name, d.format, p.printed, p.review FROM chunks c JOIN documents d ON d.id=c.document
+            JOIN pages p ON p.document=c.document AND p.number=c.page
+            WHERE d.project=? AND d.status='ready' AND d.id IN (SELECT value FROM json_each(?))
+            ORDER BY c.document, c.page, c.start
+        """, (project, dump(documents))).fetchall()
+    return [dict(row) for row in rows]

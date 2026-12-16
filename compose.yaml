@@ -40,7 +40,8 @@ services:
   worker:
     <<: *backend
     command: ["python", "-m", "thesys.worker"]
-    mem_limit: 3300m
+    # 3.3 GB for embeddings and reranking, plus about 2 GB for the NLI model when NLI_MODEL is set.
+    mem_limit: 5400m
     depends_on:
       api:
         condition: service_healthy
