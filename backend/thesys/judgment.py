@@ -488,7 +488,7 @@ def verify_uncited(run, claim):
 
 DIAGNOSTIC_ACTIONS = {
     "sem_bibliografia": "Forneça a bibliografia da tese.",
-    "autor_institucional": "Confira a autoria institucional e os metadados da publicação.",
+    "autor_institucional": "Importe a publicação da instituição na biblioteca ou, se ela já estiver lá, informe a instituição como autora nos metadados.",
     "ano_divergente": "Confira o ano na bibliografia e nos metadados da fonte.",
     "grafia_divergente": "Confira a grafia do autor na bibliografia e nos metadados.",
     "metadados_incompletos": "Complete os metadados da fonte na biblioteca.",
