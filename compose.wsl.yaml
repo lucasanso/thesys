@@ -15,6 +15,21 @@ x-wsl-gpu: &wsl-gpu
     MIGRAPHX_LENGTHS: "1024"
     ORT_MIGRAPHX_MODEL_CACHE_PATH: /srv/models/migraphx
     ORT_MIGRAPHX_CACHE_PATH: /srv/models/migraphx
+    # Maritaca no tier de 1.000 req/min: começa em 8 chamadas simultâneas e sobe até 32 sem 429 (AIMD).
+    LLM_RPM: "900"
+    LLM_CONCURRENCY: "8"
+    LLM_CONCURRENCY_MAX: "32"
+    LLM_AIMD_RECOVER: "10"
+    AUDIT_CONCURRENCY: "16"
+    # Na GPU o rerank de 40 pares custa ~0,5 s: reranquear mais candidatos e artigos melhora a recuperação.
+    RERANK_TOP: "30"
+    ARTICLE_SHORTLIST: "12"
+    # NLI local na GPU (formato fixo 8x320, ~0,1 s) como segunda leitura; validado por backend/tests/check_nli_model.py.
+    NLI_PROVIDER: auto
+    NLI_MODEL: Xenova/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7
+    # Chat em até ~10 s: modelo sem raciocínio no chat; o julgamento da análise profunda segue no LLM_MODEL.
+    LLM_CHAT_MODEL: sabiazinho-4
+    LLM_CHAT_IS_REASONING: "0"
 
 services:
   api:
@@ -27,10 +42,12 @@ services:
       - data:/srv/thesys
       - models:/srv/models
       - /usr/lib/wsl:/usr/lib/wsl:ro
-    mem_limit: 6g
+    mem_limit: 8g
     environment:
       <<: *wsl-env
       LLM_REWRITE_CLAIMS: "0"
+      # A API só gera o vetor da consulta; carregar o reranker aqui estoura o limite de memória (OOM).
+      PREWARM_MODELS: "0"
   worker:
     build:
       context: backend
@@ -38,7 +55,8 @@ services:
         FROM thesys-worker-rocm
         USER root
         RUN curl -fsSLo /tmp/r.deb https://github.com/ROCm/librocdxg/releases/download/v1.2.2/rocdxg-roct_1.2.2_amd64.deb \
-         && dpkg -i /tmp/r.deb && rm /tmp/r.deb
+         && dpkg -i /tmp/r.deb && rm /tmp/r.deb \
+         && mkdir -p /srv/models/migraphx && chown -R 10001:10001 /srv/models
         USER 10001
     image: thesys-worker-rocm-wsl
     devices: !override
@@ -47,7 +65,7 @@ services:
       - data:/srv/thesys
       - models:/srv/models
       - /usr/lib/wsl:/usr/lib/wsl:ro
-    mem_limit: 12g
+    mem_limit: 16g
     environment:
       <<: *wsl-env
       LLM_REWRITE_CLAIMS: "0"
@@ -79,7 +97,7 @@ services:
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     networks: [ocr-local]
-    mem_limit: 6g
+    mem_limit: 8g
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8091/health', timeout=3).close()"]

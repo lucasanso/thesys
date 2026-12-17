@@ -389,7 +389,7 @@ def test_cancel_between_paid_calls_prevents_next_request(project, monkeypatch):
     (401, "sigilo-detalhe-provedor", "rejeitou a autenticação", 1, "failed"),
     (400, "invalid_json_schema", "resposta estruturada", 2, "failed"),
     (429, "insufficient_quota", "cota da API está esgotada", 1, "failed"),
-    (429, "rate_limit_exceeded", "limite temporário", 3, "failed"),
+    (429, "rate_limit_exceeded", "limite temporário", 6, "failed"),
     (None, None, "tempo limite", 3, "unknown"),
 ])
 def test_chat_reports_provider_failure_without_exposing_details(project, monkeypatch, caplog, http_status, code,

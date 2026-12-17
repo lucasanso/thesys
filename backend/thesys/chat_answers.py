@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from collections import Counter
 
+from . import telemetry
 from .audit import draft_claims
 from .chat_grounding import factual_text, form_edit_valid, sentence_parts, verify_answer
 from .chat_retrieval import (FOLLOW_UP, documents_for, evidence_budget, intent_for, material_excerpts, material_id_list,
@@ -225,7 +226,7 @@ def review_material(run, parts, excerpts, catalogue, groups, preferred):
 
     findings = []
     if pending:
-        with ThreadPoolExecutor(max_workers=min(4, len(pending))) as executor:
+        with ThreadPoolExecutor(max_workers=min(8, len(pending))) as executor:
             jobs = [executor.submit(copy_context().run, assess, context, claim) for context, claim in pending]
             for job in jobs:
                 finding, retrieved = job.result()
@@ -238,7 +239,7 @@ def review_material(run, parts, excerpts, catalogue, groups, preferred):
 def answer_chat(project, session, question, language, documents, consent, run_id, *, materials=None,
                 aliases=None, history_before=None):
     start = time.perf_counter()
-    with chat_cache_scope(session), institution_scope(aliases):
+    with telemetry.collect() as timings, chat_cache_scope(session), institution_scope(aliases):
         try:
             result = answer(project, session, question, language, documents, consent, run_id, materials, history_before)
         except Paused as reason:
@@ -247,7 +248,8 @@ def answer_chat(project, session, question, language, documents, consent, run_id
             LOG.error("Falha ao responder no chat id=%s type=%s", run_id, type(error).__name__)
             result = final_response(TECHNICAL, status="indisponivel")
     LOG.info("Chat %s", dump({"run_id": run_id, "coverage": result["coverage"],
-                             "seconds": round(time.perf_counter() - start, 3), **result["verification"]}))
+                             "seconds": round(time.perf_counter() - start, 3), **result["verification"],
+                             "stages": {name: round(value["s"], 2) for name, value in timings.items()}}))
     return result
 
 

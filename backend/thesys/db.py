@@ -175,6 +175,7 @@ def initialize():
             status TEXT NOT NULL, since REAL NOT NULL, active REAL NOT NULL DEFAULT 0,
             paused REAL NOT NULL DEFAULT 0, stage TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS llm_throttle (singleton INTEGER PRIMARY KEY CHECK (singleton=1), pause_until REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS provider_breakers (
             fingerprint TEXT PRIMARY KEY, failures INTEGER NOT NULL, first_failure REAL NOT NULL,
             opened REAL, probe_at REAL, detail TEXT NOT NULL, permanent INTEGER NOT NULL DEFAULT 0

@@ -79,3 +79,37 @@ docker compose -p thesys-amd -f compose.yaml -f compose.amd.yaml exec -T api pyt
 
 - `MODEL_THREADS` define quantas threads de CPU os modelos usam quando não há GPU. O padrão é usar todas as CPUs.
 - A LLM é configurada pelas variáveis `LLM_*` do `.env`. Por exemplo, `LLM_MODEL` para o julgamento e `LLM_CLAIMS_MODEL` para a extração, que é mais barata.
+
+## Windows 10/11 com Docker Desktop (WSL2)
+
+No WSL2 a GPU chega como `/dev/dxg`, sem `/dev/kfd` nem `/dev/dri`, então o `compose.amd.yaml` não sobe. Use o `compose.wsl.yaml`, que instala o `librocdxg` da AMD nas imagens e liga `HSA_ENABLE_DXG_DETECTION=1`.
+
+1. Dê memória à VM do Docker. Crie `%USERPROFILE%\.wslconfig` com o conteúdo abaixo e rode `wsl --shutdown`:
+
+   ```ini
+   [wsl2]
+   memory=24GB
+   swap=8GB
+   ```
+
+   Com o padrão de ~16 GB, o worker e a API são mortos por falta de memória (OOM) quando os modelos estão carregados.
+2. Construa as imagens base e suba:
+
+   ```bash
+   cd backend
+   docker build -t thesys-worker-rocm -f Dockerfile.worker-rocm .
+   docker build -t thesys-ocr-rocm -f Dockerfile.ocr-rocm .
+   cd ..
+   docker compose -p thesys-amd -f compose.yaml -f compose.wsl.yaml up -d --build --wait
+   ```
+
+3. Confira a GPU: `docker compose -p thesys-amd -f compose.yaml -f compose.wsl.yaml exec worker python -m thesys.gpu_smoke`.
+
+O que o perfil faz e por quê:
+
+- **Modelos fp16.** Com os ONNX int8, o MIGraphX roda praticamente na CPU (17,8 s contra 21 s por lote). Com fp16, um lote de 8×512 leva 0,05 s. Outro arquivo de embedding grava numa coleção própria do Qdrant, então a primeira subida exige `python -m thesys.reindex`.
+- **Formato fixo.** O MIGraphX compila o modelo a cada formato de entrada novo, de 3 a 17 min cada. `FixedShapeSession` completa toda chamada até 8×1.024 tokens (embedding e reranker) e 8×320 (NLI). O cache fica em `/srv/models/migraphx`, então a compilação só acontece uma vez.
+- **Limite de 1.024 tokens.** Um lote de 8×1.536 é cerca de 80× mais lento que um de 8×1.024 nessa GPU. Os 3,6% de textos maiores mantêm o trecho inteiro e perdem só o contexto (`fit_token_budget`).
+- **Pré-aquecimento.** O worker roda os três modelos na subida até todos responderem em menos de 1,5 s, o que leva cerca de 110 s. Na primeira rodada, cada modelo recarrega o programa compilado da GPU uma vez. A API não pré-aquece, porque só gera o vetor da consulta e estouraria o limite de memória.
+- **Chat em até ~10 s.** O chat usa `LLM_CHAT_MODEL=sabiazinho-4`, sem raciocínio. O julgamento da análise profunda continua no `LLM_MODEL`.
+- **Vazão da Maritaca.** `LLM_RPM`, `LLM_CONCURRENCY` e `LLM_CONCURRENCY_MAX` estão ajustados para o tier de 1.000 req/min. O limitador (`rate_limit.py`) reduz a concorrência pela metade a cada HTTP 429 e volta a subir sozinho.

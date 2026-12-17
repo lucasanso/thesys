@@ -1,6 +1,6 @@
 # Requisitos: GPU local, qualidade de classificação e custo da LLM
 
-Versão 0.1 · 16/12/2026 · Complementa [requisitos-desempenho-tolerancia-falhas.md](requisitos-desempenho-tolerancia-falhas.md) e [local-amd.md](local-amd.md). Referência de código: `develop` depois de `5588071`.
+Versão 0.2 · 17/12/2026 · Complementa [requisitos-desempenho-tolerancia-falhas.md](requisitos-desempenho-tolerancia-falhas.md) e [local-amd.md](local-amd.md). Referência de código: `develop` depois de `5588071`.
 
 ## 1. Contexto
 
@@ -90,17 +90,17 @@ Uso: `docker compose -p thesys-amd -f compose.yaml -f compose.wsl.yaml up -d --b
 
 **RF-G06 Trecho preservado no limite de tokens.** Feito. `retrieval.fit_token_budget`: quando o texto com contexto passa do limite da GPU, ele cai primeiro para seção + trecho e, se ainda passar, para o trecho sozinho. Afeta os 3,6% de textos longos (O-09).
 
-**RF-G07 Cache de compilação persistente.** Feito. `ORT_MIGRAPHX_MODEL_CACHE_PATH=/srv/models/migraphx` no volume `models`. Pendente: criar a pasta no build ou no entrypoint, em vez de manualmente (O-11).
+**RF-G07 Cache de compilação persistente.** Feito. `ORT_MIGRAPHX_MODEL_CACHE_PATH=/srv/models/migraphx` no volume `models`; a imagem do perfil WSL já cria a pasta (O-11).
 
-**RF-G08 Pré-aquecimento.** Pendente. Na subida, o worker e a API carregam o embedding e o reranker com uma chamada fictícia antes do healthcheck passar. Assim a primeira pergunta do usuário não paga de 10 a 30 s (O-12).
+**RF-G08 Pré-aquecimento.** Feito (`retrieval.prewarm`, só no worker). Na subida, o worker e a API carregam o embedding e o reranker com uma chamada fictícia antes do healthcheck passar. Assim a primeira pergunta do usuário não paga de 10 a 30 s (O-12).
 
-**RF-G09 Memória da VM.** Pendente, decisão do operador. Documentar `.wslconfig` com `memory=24GB` para o perfil GPU, ou carregar os modelos só no worker e fazer a API delegar o embedding das consultas a ele (O-13).
+**RF-G09 Memória da VM.** Feito: `.wslconfig` com 24 GB e limites de 16 GB (worker) e 8 GB (API). Documentar `.wslconfig` com `memory=24GB` para o perfil GPU, ou carregar os modelos só no worker e fazer a API delegar o embedding das consultas a ele (O-13).
 
-**RF-G10 Documentação.** Pendente. Acrescentar ao `local-amd.md` uma seção Windows/WSL2 com O-01 a O-13.
+**RF-G10 Documentação.** Feito (seção Windows/WSL2 do `local-amd.md`). Acrescentar ao `local-amd.md` uma seção Windows/WSL2 com O-01 a O-13.
 
 ## 4. Requisitos de requisições à LLM e tolerância a falhas
 
-**RF-L01 Controle de vazão adaptativo (AIMD).** Pendente. Prioridade alta. Substituir o semáforo fixo de `request_slots` por um limitador compartilhado no processo:
+**RF-L01 Controle de vazão adaptativo (AIMD).** Feito (`rate_limit.py`). Substituir o semáforo fixo de `request_slots` por um limitador compartilhado no processo:
 - começa em `LLM_CONCURRENCY`;
 - **a cada 429, reduz a concorrência pela metade** (mínimo 1) e pausa todas as chamadas pelo `Retry-After` ou por 5 a 30 s com jitter;
 - **a cada N sucessos seguidos** (`LLM_AIMD_RECOVER`, padrão 20), sobe 1 até o teto `LLM_CONCURRENCY_MAX`;
@@ -108,18 +108,18 @@ Uso: `docker compose -p thesys-amd -f compose.yaml -f compose.wsl.yaml up -d --b
 
 Critério: a avaliação de 140 casos com `LLM_CONCURRENCY_MAX=8` termina com 0 `ProviderError` e com vazão maior ou igual à da execução fixa em 2.
 
-**RF-L02 Limite por minuto.** Pendente. `LLM_RPM` e `LLM_TPM` opcionais (token bucket), para espaçar as chamadas antes de bater no limite do provedor em vez de reagir depois do 429. Os valores vêm do painel da Maritaca.
+**RF-L02 Limite por minuto.** Feito para `LLM_RPM` (900 no tier de 1.000 req/min); `LLM_TPM` segue pendente. `LLM_RPM` e `LLM_TPM` opcionais (token bucket), para espaçar as chamadas antes de bater no limite do provedor em vez de reagir depois do 429. Os valores vêm do painel da Maritaca.
 
-**RF-L03 Mesma política de nova tentativa fora da auditoria.** Pendente. O chat e o benchmark passam a usar a mesma recuperação da auditoria:
+**RF-L03 Mesma política de nova tentativa fora da auditoria.** Feito (timeouts continuam com 3 tentativas, para o chat não esperar minutos). O chat e o benchmark passam a usar a mesma recuperação da auditoria:
 - respeitam o `Retry-After`;
 - esperam com backoff exponencial e jitter até 60 s;
 - fazem até `LLM_MAX_RETRIES` tentativas (padrão 6) para 429 e 5xx.
 
 Corrige O-25.
 
-**RF-L04 Limite entre processos.** Pendente. A API e o worker compartilham o orçamento de requisições, com um contador em SQLite por janela de tempo ou com um único processo fazendo as chamadas. Assim o chat não estoura o limite durante uma auditoria (O-27).
+**RF-L04 Limite entre processos.** Feito: a pausa depois de um 429 fica na tabela `llm_throttle`, lida pela API e pelo worker. A API e o worker compartilham o orçamento de requisições, com um contador em SQLite por janela de tempo ou com um único processo fazendo as chamadas. Assim o chat não estoura o limite durante uma auditoria (O-27).
 
-**RF-L05 Tolerância a falhas: estado atual.** Avaliação: **parcialmente adequada.**
+**RF-L05 Tolerância a falhas: estado atual.** Avaliação: **adequada depois deste commit** (antes: parcialmente adequada). Um 429 não conta mais para o disjuntor.
 - A auditoria preserva o progresso, reagenda com `Retry-After`, abre o disjuntor (`LLM_BREAKER_FAILURES`) e cobra reserva conservadora quando o provedor não devolve o uso.
 - Falta igualar o chat e os scripts à auditoria (RF-L03) e evitar que 429 em rajada contem como falha do disjuntor. Um 429 é limite, não indisponibilidade.
 
@@ -138,9 +138,9 @@ Critério: um 429 nunca transforma uma afirmação em erro definitivo enquanto h
 
 Critério: menos da metade das indeterminações atuais nos casos com o artigo localizado, sem aumentar "sustentada falsa".
 
-**RF-Q03 Detecção de contradição.** Pendente. Ligar o NLI local (`NLI_MODEL`) na GPU como sinal adicional de contradição e medir o acerto do grupo "contraditória com citação" (hoje 50%). O NLI roda localmente, sem custo de API.
+**RF-Q03 Detecção de contradição.** Feito: NLI `Xenova/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7` validado sem inversões, na GPU com formato fixo 8×320 (~0,1 s). Também é ele que permite ao chat aceitar paráfrases verificadas. Ligar o NLI local (`NLI_MODEL`) na GPU como sinal adicional de contradição e medir o acerto do grupo "contraditória com citação" (hoje 50%). O NLI roda localmente, sem custo de API.
 
-**RF-Q04 Recuperação sem citação.** Pendente. Na GPU o reranker custa pouco, então:
+**RF-Q04 Recuperação sem citação.** Feito na configuração do perfil GPU: `RERANK_TOP=30`, `ARTICLE_SHORTLIST=12` (teto do código subiu para 20). Na GPU o reranker custa pouco, então:
 - testar `RERANK_TOP` de 12 para 30 e para 50;
 - testar `ARTICLE_SHORTLIST` de 8 para 10 e ampliar o teto do código;
 - medir artigo errado e "sem atribuição" no grupo "sustentada sem citação" (hoje 7 e 9 de 40).
@@ -149,7 +149,7 @@ Critério: menos da metade das indeterminações atuais nos casos com o artigo l
 
 **RF-Q06 Erro na busca semântica.** Investigar o `ValueError` de O-22 e registrar quantos casos caíram no fallback lexical (`--max-fallback`, já previsto no `benchmark.md`).
 
-**RF-Q07 Checagem do índice.** Investigar O-16. Ajustar o `index_check` para consultar com o mesmo texto indexado (`index_texts` + `fit_token_budget`), para que a checagem só acuse problemas reais.
+**RF-Q07 Checagem do índice.** Feito: a sonda consulta com o trecho inteiro e aceita os 10 primeiros, porque os trechos se sobrepõem. Ajustar o `index_check` para consultar com o mesmo texto indexado (`index_texts` + `fit_token_budget`), para que a checagem só acuse problemas reais.
 
 **RF-Q08 PDFs com páginas sem texto.** Pendente. Reprocessar com OCR na GPU os PDFs marcados pelo `index_check` e confirmar que as páginas deixam de ficar "para revisão".
 
@@ -161,9 +161,9 @@ Critério: menos da metade das indeterminações atuais nos casos com o artigo l
 
 **RF-C02 Orçamento igual aos créditos.** Pendente, ação do operador. `LLM_BUDGET_USD` igual ao valor real dos créditos em dólar, com folga para as reservas (O-30).
 
-**RF-C03 Custo por afirmação no relatório.** Pendente. O relatório da auditoria e o do benchmark mostram custo total, custo médio por afirmação e por tipo de chamada (extração, reescrita, julgamento, segunda leitura, desambiguação). É a base para decidir as otimizações abaixo.
+**RF-C03 Custo por afirmação no relatório.** Feito no `run_report` (custo por etapa, custo médio e chamadas por afirmação). O relatório da auditoria e o do benchmark mostram custo total, custo médio por afirmação e por tipo de chamada (extração, reescrita, julgamento, segunda leitura, desambiguação). É a base para decidir as otimizações abaixo.
 
-**RF-C04 Modelo do chat separado.** Pendente. A variável `LLM_CHAT_MODEL` permite usar um modelo mais barato e rápido no chat, mantendo o thinking no julgamento (O-31).
+**RF-C04 Modelo do chat separado.** Feito: `LLM_CHAT_MODEL=sabiazinho-4` no perfil GPU. A variável `LLM_CHAT_MODEL` permite usar um modelo mais barato e rápido no chat, mantendo o thinking no julgamento (O-31).
 
 **RF-C05 Menos chamadas por afirmação.** Pendente. Aplicar e medir os itens do RF-P07 de [requisitos-desempenho-tolerancia-falhas.md](requisitos-desempenho-tolerancia-falhas.md), com foco em custo:
 - segunda leitura só quando a primeira for indeterminada ou de baixa confiança;
@@ -183,3 +183,38 @@ Critério: custo por afirmação menor, com acerto igual ou maior no benchmark.
 5. RF-Q02, o maior ganho de acerto.
 6. RF-C03 a RF-C06.
 7. RF-G07 a RF-G10.
+
+## 8. Velocidade medida depois das mudanças (17/12/2026)
+
+| Fluxo | Antes | Depois | O que mudou |
+|---|---|---|---|
+| Chat, 1ª pergunta depois de reiniciar | 87–110 s | **9,3 s** | pré-aquecimento até os três modelos responderem rápido |
+| Chat, perguntas seguintes | 20–36 s | **6,6–9,8 s** | `sabiazinho-4` no chat (LLM: 15–20 s → 4–7 s) e NLI na GPU (19–27 s → 0,1 s) |
+| Análise profunda, texto com 9 afirmações | vários minutos | **46–62 s** | 16 afirmações em paralelo e de 8 a 32 chamadas simultâneas à Maritaca |
+
+Medido pela API, do jeito que a interface usa. No chat, o resto do tempo é a chamada à Maritaca (4–8 s); busca, rerank e NLI somam menos de 1,5 s.
+
+Falhas encontradas nos testes de ponta a ponta e corrigidas neste commit:
+- o chat quebrava com `ValueError` sempre que a verificação de números era acionada (`numbers_in` esperava 2 valores e recebia 3);
+- sem NLI, o verificador do chat rejeitava todas as frases parafraseadas e respondia "sem cobertura";
+- o NLI rodava com 1 thread (`onnx_threads()` dividia 12 CPUs por 16 afirmações paralelas);
+- a API e o worker morriam por falta de memória (OOM) quando os dois pré-aqueciam os modelos;
+- um registro duplicado do modelo de embedding quando duas threads o carregavam ao mesmo tempo.
+
+## 9. Avaliação de 140 casos depois das mudanças (`r2`)
+
+| | `r1` (16/12) | `r2` (17/12) |
+|---|---|---|
+| Acerto geral | 90/140 (64,3%) | **93/140 (66,4%)** |
+| Sem fonte | 20/20 | 20/20 |
+| Sustentada com citação | 27/40 | **29/40** |
+| Sustentada sem citação | 23/40 | **25/40** |
+| Contraditória com citação | 20/40 | 19/40 |
+| Artigo errado | 9 | 9 |
+| Erros do provedor | 4 | **0** |
+| Duração | 18 min 52 s | **6 min 23 s** |
+| Custo registrado (tarifas do `.env`) | US$ 9,57 em 251 chamadas* | US$ 8,10 em 159 chamadas |
+
+\* Inclui as tentativas interrompidas por 429.
+
+A detecção de contradição não melhorou: 16 casos com o artigo certo ainda terminam em "indeterminada". O próximo ganho de acerto vem do **RF-Q02**, que continua pendente. Também seguem pendentes: RF-Q01 (linha de base em CPU/int8), RF-Q05, RF-Q06, RF-Q08, RF-Q09, RF-C01, RF-C02 (ações do operador), RF-C05, RF-C06 e RF-L06.

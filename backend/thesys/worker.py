@@ -628,6 +628,9 @@ def work_loop(lane, lock_name):
     with (Path(DATA) / lock_name).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         recover(lane, restart=True)
+        if lane == "audit":
+            from .retrieval import prewarm
+            prewarm()
         last = 0
         while True:
             if time.monotonic() - last >= 30:

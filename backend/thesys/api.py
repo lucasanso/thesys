@@ -75,6 +75,8 @@ async def purge_chat_archives():
 @asynccontextmanager
 async def lifespan(_):
     initialize()
+    from .retrieval import prewarm
+    prewarm()
     await run_in_threadpool(clean_chat_archives)
     cleanup = asyncio.create_task(purge_chat_archives())
     try:

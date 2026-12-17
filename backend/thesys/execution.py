@@ -34,7 +34,7 @@ def env_int(name, default, low=1, high=1024):
 
 
 def concurrency():
-    return env_int("AUDIT_CONCURRENCY", min(8, max(2, CPU_COUNT)), high=8)
+    return env_int("AUDIT_CONCURRENCY", min(8, max(2, CPU_COUNT)), high=32)
 
 
 def onnx_threads():

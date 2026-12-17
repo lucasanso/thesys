@@ -77,3 +77,9 @@ def test_no_budget_on_cpu_leaves_texts_untouched(monkeypatch):
     monkeypatch.setattr(model_batches, "token_budget", lambda: None)
     texts = ["um texto bem longo " * 50]
     assert retrieval.fit_token_budget(Encoder(), [("i", "d", 1, "s", 0, 1, "x")], texts) == texts
+
+
+def test_chat_number_check_accepts_quantities_with_their_source_text():
+    from thesys.chat_grounding import numbers_in
+    found = numbers_in("A prevalência de sarcopenia foi de 12% em 2023, com 30 kg de força.")
+    assert ((0.12, 12.0), "%") in found

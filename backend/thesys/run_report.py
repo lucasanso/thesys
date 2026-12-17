@@ -172,12 +172,17 @@ def report(audit):
             out.append("")
 
     if usage:
-        out += ["## Chamadas ao modelo", "", "| etapa | status | chamadas | entrada | saída | latência média (ms) |",
-                "|---|---|---|---|---|---|"]
+        out += ["## Chamadas ao modelo", "", "| etapa | status | chamadas | entrada | saída | latência média (ms) | custo (US$) |",
+                "|---|---|---|---|---|---|---|"]
         for row in usage:
             out.append(f"| {row['step']} | {row['status']} | {row['calls']} | {row['input']} | {row['output']} | "
-                       f"{int(row['latency'] or 0)} |")
-        out.append(f"\nCusto registrado: US$ {sum(row['cost'] or 0 for row in usage):.4f}")
+                       f"{int(row['latency'] or 0)} | {row['cost'] or 0:.4f} |")
+        total = sum(row['cost'] or 0 for row in usage)
+        out.append(f"\nCusto registrado: US$ {total:.4f}")
+        if results:
+            calls = sum(row["calls"] for row in usage if row["status"] == "recorded")
+            out.append(f"- Custo médio por afirmação: US$ {total / len(results):.4f} · "
+                       f"{calls / len(results):.1f} chamadas por afirmação")
         reserved = sum(row["reserved"] or 0 for row in usage if row["status"] in {"pending", "unknown"})
         out.append(f"- Reserva pendente: US$ {reserved:.4f}")
         wasted = sum(row["cost"] or 0 for row in usage if row["status"] == "invalid")

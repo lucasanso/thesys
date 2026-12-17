@@ -44,7 +44,7 @@ def factual_text(sentence):
 
 
 def numbers_in(text):
-    return Counter((tuple(sorted(values)), unit) for values, unit in quantities(text))
+    return Counter((tuple(sorted(values)), unit) for values, unit, _ in quantities(text))
 
 
 def full_sentence(claim, source):

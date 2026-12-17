@@ -182,10 +182,14 @@ def embedding():
     }
     if EMBEDDING in conversions:
         repository, pooling, dimensions = conversions[EMBEDDING]
-        TextEmbedding.add_custom_model(
-            model=EMBEDDING, pooling=pooling, normalization=True, sources=ModelSource(hf=repository),
-            dim=dimensions, model_file=EMBEDDING_FILE, output_name="last_hidden_state",
-        )
+        try:
+            TextEmbedding.add_custom_model(
+                model=EMBEDDING, pooling=pooling, normalization=True, sources=ModelSource(hf=repository),
+                dim=dimensions, model_file=EMBEDDING_FILE, output_name="last_hidden_state",
+            )
+        except ValueError:
+            # Two threads may load the model at once; the second registration is harmless.
+            pass
     return fixed_shapes(TextEmbedding(EMBEDDING, threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers()))
 
 
@@ -200,7 +204,7 @@ def index_summary(conn, project, document, metadata, pages):
 
 
 def shortlist(project, query, documents):
-    size = env_int("ARTICLE_SHORTLIST", 8, low=5, high=10)
+    size = env_int("ARTICLE_SHORTLIST", 8, low=5, high=20)
     if len(documents) <= size:
         return documents
     with db() as conn:
@@ -565,3 +569,36 @@ def document_chunks(project, documents):
             ORDER BY c.document, c.page, c.start
         """, (project, dump(documents))).fetchall()
     return [dict(row) for row in rows]
+
+
+def prewarm():
+    """Load and run both models once so the first question does not pay the GPU load (10 to 40 s)."""
+    from .model_batches import token_budget
+    if os.environ.get("PREWARM_MODELS", "1" if token_budget() else "0") != "1":
+        return None
+
+    def warm():
+        started = time.perf_counter()
+        try:
+            # Go through the same queues the requests use: each queue runs its model in its own thread, and on
+            # MIGraphX the first run in a new thread reloads the compiled program (~20 s).
+            from . import nli
+            for round_ in range(5):
+                steps = {}
+                for label, run in (("embedding", lambda: embed_queue()([f"aquecimento dos modelos {round_}"])),
+                                   ("rerank", lambda: rerank_queue()([(f"aquecimento {round_}", f"texto {i}") for i in range(12)])),
+                                   ("nli", lambda: nli.enabled() and nli.inference_queue()([("O treino aumentou a força.",
+                                                                                            f"A força aumentou {round_}.")]))):
+                    began = time.perf_counter()
+                    run()
+                    steps[label] = round(time.perf_counter() - began, 1)
+                LOG.info("Aquecimento passada %d: %s", round_ + 1, steps)
+                if max(steps.values()) < 1.5:
+                    break
+            LOG.info("Modelos aquecidos em %.1f s", time.perf_counter() - started)
+        except Exception as error:
+            LOG.warning("Falha ao aquecer os modelos type=%s", type(error).__name__)
+
+    thread = threading.Thread(target=warm, name="prewarm", daemon=True)
+    thread.start()
+    return thread
