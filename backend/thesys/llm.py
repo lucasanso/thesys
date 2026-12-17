@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 from openai import APIConnectionError, APIStatusError, APITimeoutError, Omit, OpenAI
 
 from .db import CHAT_RETENTION, db, dump, identifier
-from .evidence import quote_span
+from .evidence import locate_quote, quote_span
 from .telemetry import measure, record
 from .execution import CLAIM, env_int, save_terminal
 from . import provider_recovery, rate_limit
@@ -333,7 +333,7 @@ def invalid_reason(value, schema, payload):
     for item in evidence:
         if item.get("chunk_id") not in available:
             return "trecho_inexistente"
-        if not quote_span(available[item["chunk_id"]], item.get("quote", "")):
+        if not locate_quote(available[item["chunk_id"]], item.get("quote", "")):
             return "citacao_nao_literal"
     return None
 

@@ -53,7 +53,7 @@ def literal_evidence(quotes, rows, *, allow_short_source=False):
         row = by_id.get(quote.chunk_id)
         if not row or not quote.quote.strip() or len(quote.quote) > 1800:
             continue
-        positions = quote_span(row["text"], quote.quote) or approximate_evidence(row["text"], quote.quote)
+        positions = locate_quote(row["text"], quote.quote)
         if positions is None:
             continue
         first, last = positions
@@ -139,3 +139,77 @@ def approximate_evidence(text, excerpt):
             if len(positions) > 1:
                 return None
     return positions[0] if positions else None
+
+
+ALIGN_TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _align_tokens(text):
+    """Lowercase alphanumeric runs with their offsets; ligatures and accents folded, soft hyphens dropped."""
+    tokens = []
+    for match in ALIGN_TOKEN.finditer(text):
+        folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", match[0]).casefold())
+        folded = "".join(char for char in folded if not unicodedata.combining(char))
+        if folded:
+            tokens.append((folded, match.start(), match.end()))
+    return tokens
+
+
+def aligned_evidence(text, excerpt, *, coverage=.9, max_gap=14, max_extra=.6):
+    """Locate a quote in text extracted from a PDF, where line numbers, hyphenation, ligatures and two-column
+    interleaving break an otherwise literal sentence.
+
+    The quote's words must appear in the source in the same order, covering at least `coverage` of them, with
+    every number present; at most `max_gap` source words may sit between two matched words and at most
+    `max_extra` times the quote length in total. Returns the (start, end) span of the original source text, so
+    the stored evidence is still the source's own words."""
+    source = [token for token in _align_tokens(text.replace("­", ""))]
+    quote = [token[0] for token in _align_tokens(excerpt.replace("­", ""))]
+    if len(quote) < 6 or not source:
+        return None
+    numbers = {word for word in quote if any(char.isdigit() for char in word)}
+    allowed_missing = int(len(quote) * (1 - coverage))
+    best = None
+    words = [token[0] for token in source]
+    for begin in range(len(source)):
+        if words[begin] != quote[0] and not (begin + 1 < len(source) and words[begin] + words[begin + 1] == quote[0]):
+            continue
+        position, matched, missing, extra, found_numbers, last = begin, 0, 0, 0, set(), None
+        for word in quote:
+            hit = None
+            for offset in range(max_gap + 1):
+                index = position + offset
+                if index >= len(source):
+                    break
+                if words[index] == word:
+                    hit = (index, index)
+                    break
+                # A word split by a line break ("irre-\nversible") is two source tokens.
+                if index + 1 < len(source) and words[index] + words[index + 1] == word:
+                    hit = (index, index + 1)
+                    break
+            if hit is None:
+                missing += 1
+                if missing > allowed_missing:
+                    break
+                continue
+            if last is not None:
+                extra += hit[0] - position
+            if extra > max_extra * len(quote):
+                missing = allowed_missing + 1
+                break
+            if any(char.isdigit() for char in word):
+                found_numbers.add(word)
+            first = source[begin][1] if last is None else first
+            last = source[hit[1]][2]
+            matched += 1
+            position = hit[1] + 1
+        if missing <= allowed_missing and matched and found_numbers == numbers:
+            candidate = (missing, extra, first, last)
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+    return (best[2], best[3]) if best else None
+
+
+def locate_quote(text, excerpt):
+    return quote_span(text, excerpt) or approximate_evidence(text, excerpt) or aligned_evidence(text, excerpt)

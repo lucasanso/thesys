@@ -33,9 +33,15 @@ def weigh_evidence(judgment, cited):
             return judgment
         return {**judgment, "verdict": "parcial", "needs_review": True,
                 "rationale": "A evidência recuperada cobre apenas parte da afirmação. Confira as demais condições no material original."}
-    if match == "incerto" and verdict in {"sustentada", "parcial"} and not cited and comparable_measure(judgment):
+    if match == "incerto" and verdict in {"sustentada", "parcial"} and comparable_measure(judgment):
         return {**judgment, "verdict": "parcial", "needs_review": True,
                 "rationale": judgment["rationale"] + " A medida é comparável. Ainda há incerteza em outra dimensão do escopo."}
+    if (match in {"parcial", "incerto"} and verdict == "contraditória" and cited and judgment["evidence"]
+            and comparable_measure(judgment)):
+        # The cited article reports the same measure with another result: a reviewer must see it, even if the
+        # population or conditions are only partly comparable.
+        return {**judgment, "needs_review": True,
+                "rationale": judgment["rationale"] + " Confira população e condições: o escopo é só parcialmente comparável."}
     if match == "incompatível":
         reason = "A passagem recuperada trata de população, condições ou medidas diferentes das descritas na afirmação."
         if cited and judgment["evidence"]:
