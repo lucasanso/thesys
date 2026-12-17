@@ -60,6 +60,8 @@ def test_chat_uses_the_library_as_the_single_factual_source(tmp_path, monkeypatc
     def simulate(project, run, name, instruction, payload, schema, **kwargs):
         generated.append(payload)
         mapped = {item["text"]: item["id"] for item in payload["knowledge_excerpts"]}
+        if not mapped:
+            return {"text": "A capital da França é Paris.", "coverage": "ausente"}
         assert RASCUNHO not in mapped
         assert not any(THESIS in item["text"] for item in payload["user_material"])
         if len(generated) == 1:
@@ -74,8 +76,22 @@ def test_chat_uses_the_library_as_the_single_factual_source(tmp_path, monkeypatc
     assert len(generated) == 2
     assert run("O que é sarcopenia?") == result and len(generated) == 2
     for materials in ((), ["draft"]):
-        assert run("Qual a capital da França?", materials)["text"] == chat_answers.NO_LIBRARY
-    assert len(generated) == 2
+        general = run("Qual a capital da França?", materials)
+        assert general["text"].startswith(chat_answers.GENERAL_ONLY) and general["documents"] == []
+
+
+def test_chat_keeps_explanations_and_drops_only_unsupported_citations(tmp_path, monkeypatch):
+    seed(tmp_path, monkeypatch)
+
+    def simulate(project, run, name, instruction, payload, schema, **kwargs):
+        mapped = {item["text"]: item["id"] for item in payload["knowledge_excerpts"]}
+        return {"text": f"Em termos simples, trata-se de um tema clínico. {THESIS[:-1]} [{mapped[THESIS]}]. "
+                        f"Isso ajuda a entender o quadro.", "coverage": "completa"}
+
+    monkeypatch.setattr(chat_answers, "call", simulate)
+    result = run("O que é sarcopenia?")
+    assert result["text"] == f"Em termos simples, trata-se de um tema clínico.\n{THESIS[:-1]} [1].\nIsso ajuda a entender o quadro."
+    assert result["coverage"] == "completa"
 
 
 def test_50_chat_questions_with_cached_synthetic_responses(tmp_path, monkeypatch):
@@ -88,6 +104,8 @@ def test_50_chat_questions_with_cached_synthetic_responses(tmp_path, monkeypatch
         if payload["intent"] == "revisar_forma":
             return {"text": RASCUNHO, "coverage": "completa"}
         excerpts = {item["text"]: item["id"] for item in payload["knowledge_excerpts"]}
+        if not excerpts:
+            return {"text": "A capital da França é Paris.", "coverage": "ausente"}
         used = THESIS if THESIS in excerpts else STUDY
         text = f"{used[:-1]} [{excerpts[used]}]."
         if material:
@@ -118,7 +136,7 @@ def test_50_chat_questions_with_cached_synthetic_responses(tmp_path, monkeypatch
             before = previous if category == "follow_up" else 0
             examples.append((category, question, materials, before))
             run(question, materials, before)
-    assert sum(calls.values()) == 45
+    assert sum(calls.values()) == 50
 
     # Form revisions also use the durable chat cache. No provider can be called during measurement.
     monkeypatch.setattr(chat_answers, "call", lambda *_, **__: (_ for _ in ()).throw(AssertionError("cache perdido")))

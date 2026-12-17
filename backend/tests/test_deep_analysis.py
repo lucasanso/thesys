@@ -39,6 +39,9 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         if "thesis_excerpt" in payload:
             anchor = payload["thesis_excerpt"][0]["id"]
             result = {"claims": [{"first_span": anchor, "last_span": anchor, "claim": CLAIM, "citation": ""}]}
+        elif "knowledge_excerpts" in payload:
+            assert payload["knowledge_excerpts"] == []
+            result = {"text": "Uma opção de título é Avaliação das medidas no estudo.", "coverage": "ausente"}
         elif "excerpts" in payload:
             assert payload["excerpts"] == []
             result = {"text": "Uma opção de título é Avaliação das medidas no estudo."}
@@ -97,7 +100,7 @@ def test_uncited_english_evidence_is_a_suggestion_and_never_a_contradiction(tmp_
         assert len(client.get(path + "/chat").json()) == 1
         # The uncited claim is searched in Portuguese and in its English translation, as cited claims are.
         assert any("voluntários" in query for query in searched) and any("volunteers" in query for query in searched)
-        assert len(captured) == 3
+        assert len(captured) == 4
 
 
 def test_resuming_an_extraction_with_invalid_locations_keeps_valid_claims_and_finishes(tmp_path, monkeypatch):
