@@ -621,7 +621,7 @@ def env_release_hours():
     return env_int("LLM_UNKNOWN_RESERVATION_HOURS", 72, low=1, high=8760)
 
 
-def work_loop(lane, lock_name):
+def work_loop(lane, lock_name, warm=None):
     setup_logging()
     if lane == "ingest":
         os.nice(5)
@@ -630,7 +630,14 @@ def work_loop(lane, lock_name):
         recover(lane, restart=True)
         if lane == "audit":
             from .retrieval import prewarm
-            prewarm()
+            try:
+                prewarm()
+            finally:
+                if warm is not None:
+                    warm.set()
+        elif warm is not None:
+            # Loading the GPU models peaks at several GB per process; two lanes loading at once exceed the container limit.
+            warm.wait(300)
         last = 0
         while True:
             if time.monotonic() - last >= 30:
@@ -654,7 +661,8 @@ def main():
         return
     # Keep the original single-service entry point. Each lane owns its lock and its model instances.
     context = multiprocessing.get_context("spawn")
-    children = [context.Process(target=work_loop, args=(lane, lock), name=lane) for lane, lock in
+    warm = context.Event()
+    children = [context.Process(target=work_loop, args=(lane, lock, warm), name=lane) for lane, lock in
                 (("audit", "audit-worker.lock"), ("ingest", "worker.lock"))]
     def stop(_signal, _frame):
         raise SystemExit(0)

@@ -65,7 +65,9 @@ services:
       - data:/srv/thesys
       - models:/srv/models
       - /usr/lib/wsl:/usr/lib/wsl:ro
-    mem_limit: 16g
+    # As duas filas carregam modelos na GPU uma de cada vez (worker.py); o limite deixa memória livre para o Windows.
+    mem_limit: 14g
+    memswap_limit: 18g
     environment:
       <<: *wsl-env
       LLM_REWRITE_CLAIMS: "0"
