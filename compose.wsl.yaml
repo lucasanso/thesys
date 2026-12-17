@@ -26,6 +26,8 @@ x-wsl-gpu: &wsl-gpu
     ARTICLE_SHORTLIST: "12"
     RAG_ARTICLE_SHORTLIST: "1"
     OPEN_METADATA: "1"
+    # Decisor calibrado (O-02), treinado só no lado de ajuste do benchmark externo (ECE 0,333 -> 0,075 na validação).
+    DECISOR_MODEL: /srv/thesys/decisor-ext-r4.json
     # Cascata de custo (O-06): primeira leitura barata, modelo forte só quando nada independente confirma.
     LLM_FIRST_READING_MODEL: sabiazinho-4
     LLM_FIRST_READING_IS_REASONING: "0"

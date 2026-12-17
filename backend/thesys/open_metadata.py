@@ -3,7 +3,7 @@
 - Off unless OPEN_METADATA=1 (only public bibliographic identifiers leave the machine: the DOI or the title).
 - Every answer is kept in the local table open_metadata, so the same work is never asked twice; a JSONL dump
   (OpenAlex works or Crossref items) can be loaded with `python -m thesys.open_metadata load dump.jsonl` to run
-  fully offline.
+  fully offline. `python -m thesys.open_metadata refresh <project>` completes documents imported earlier.
 - Never overwrites a field the researcher edited (metadata["edited"]) nor a field the PDF already gave.
 - Records where each field came from in metadata["field_origin"] (pdf, crossref, openalex, manual).
 """
@@ -143,8 +143,30 @@ def load(path):
     return count
 
 
+def refresh(project):
+    """Completes the stored metadata of a project's ready articles (documents imported before OPEN_METADATA=1)."""
+    from .db import dump
+    changed = 0
+    with db() as conn:
+        rows = conn.execute("SELECT id, metadata FROM documents WHERE project=? AND kind='article' AND status='ready'",
+                            (project,)).fetchall()
+    for document, raw in rows:
+        metadata = json.loads(raw or "{}")
+        with db() as conn:
+            first = conn.execute("SELECT group_concat(substr(text,1,3000), char(10)) FROM pages WHERE document=? AND number<=2",
+                                 (document,)).fetchone()[0] or ""
+        updated = complete(metadata, first)
+        if updated != metadata:
+            with db() as conn:
+                conn.execute("UPDATE documents SET metadata=? WHERE id=?", (dump(updated), document))
+            changed += 1
+    return changed, len(rows)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["load"] and len(sys.argv) == 3:
         print("registros carregados:", load(sys.argv[2]))
+    elif sys.argv[1:2] == ["refresh"] and len(sys.argv) == 3:
+        print("documentos atualizados: %d de %d" % refresh(sys.argv[2]))
     else:
         sys.exit(__doc__)

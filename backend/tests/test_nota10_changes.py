@@ -99,3 +99,31 @@ def test_o05_anaphora_detection():
     assert ANAPHORA.search("Esse efeito foi maior em mulheres.")
     assert ANAPHORA.search("Os autores relataram 12% de queda.")
     assert not ANAPHORA.search("A força de preensão caiu 12% em idosos.")
+
+
+def test_o06_cheap_first_reading_keeps_the_deep_schema(monkeypatch):
+    from thesys import comparison
+    seen = {}
+
+    def call(project, run, name, instruction, payload, schema, **kwargs):
+        seen["name"], seen["schema"] = name, schema
+        raise comparison.ContextFailure("stop")
+
+    monkeypatch.setattr(comparison, "call", call, raising=False)
+    monkeypatch.setattr(comparison, "cached_response", lambda *args, **kwargs: ("k", None))
+    try:
+        comparison.compare_batch({"project": "p", "id": "r", "prompt": "v"}, "x", [{"id": "1", "document": "a", "text": "t", "name": "n",
+                                                                   "page": 1, "start": 0, "end": 1}],
+                                 purpose="deep_analysis_first")
+    except Exception as error:
+        seen.setdefault("error", repr(error))
+    assert seen.get("name") == "deep_analysis_first", seen
+    assert "scope" in str(seen.get("schema")), "a primeira leitura barata precisa do esquema com escopo"
+
+
+def test_r20_undated_work_matches_by_unique_author():
+    corpus = [{"id": "a", "metadata": {"authors": "Ana Kamwa; B. Jackson", "year": None}},
+              {"id": "b", "metadata": {"authors": "Carla Souza", "year": None}}]
+    assert citations.metadata_match("(Kamwa et al., 2023)", corpus) == ["a"]
+    corpus.append({"id": "c", "metadata": {"authors": "Ana Kamwa", "year": None}})
+    assert citations.metadata_match("(Kamwa et al., 2023)", corpus) == []

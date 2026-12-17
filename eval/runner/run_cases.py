@@ -39,6 +39,9 @@ def main():
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
     cases = json.loads(args.cases.read_text(encoding="utf-8"))
+    for case in cases:  # some generators returned {"5": "frase"} instead of the sentence
+        if isinstance(case.get("claim"), dict):
+            case["claim"] = next(iter(case["claim"].values()), "")
     if args.split != "todos" and not any("side" in c for c in cases):
         cases = [c for c in cases if case_metrics.split_side(c) == args.split]
     elif args.split != "todos":
@@ -63,7 +66,9 @@ def main():
         try:
             result = deep_analysis.analyze_claim(run, claim)
         except Exception as failure:
-            return {**case, "doc": expected, "error": type(failure).__name__}
+            import traceback
+            return {**case, "doc": expected, "error": type(failure).__name__,
+                    "error_detail": traceback.format_exc(limit=-3)[-800:]}
         confidence = (result.get("confidence") or {}).get("score")
         return {**case, "doc": expected, "verdict": result.get("verdict"), "status": result.get("citation_status"),
                 "docs": result.get("citation_documents") or [], "origin": result.get("citation_origin"),

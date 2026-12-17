@@ -478,7 +478,13 @@ def metadata_match(citation, corpus):
     near = {str(int(year) + delta) for year in years for delta in (-1, 1)}
     close = [item["id"] for item in corpus if article_years(item["metadata"]) & near
              and matches_author(citation, item["metadata"].get("authors") or "")]
-    return close if len(close) == 1 else []
+    if len(close) == 1:
+        return close
+    # R-20: a work whose year the extractor could not read is matched by its authors alone, again only when it is
+    # the single candidate (a dated work by the same authors always wins).
+    undated = [item["id"] for item in corpus if not article_years(item["metadata"])
+               and matches_author(citation, item["metadata"].get("authors") or "")]
+    return undated if len(undated) == 1 and not close else []
 
 
 def narrow(citation, ids, corpus):
