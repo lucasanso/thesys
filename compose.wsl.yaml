@@ -26,8 +26,9 @@ x-wsl-gpu: &wsl-gpu
     ARTICLE_SHORTLIST: "12"
     RAG_ARTICLE_SHORTLIST: "1"
     OPEN_METADATA: "1"
-    # Decisor calibrado (O-02), treinado só no lado de ajuste do benchmark externo (ECE 0,333 -> 0,075 na validação).
-    DECISOR_MODEL: /srv/thesys/decisor-ext-r4.json
+    # Decisor calibrado v2 (O-02): todos os veredictos, inclusive sem citação. Treinado na Tese e no benchmark
+    # externo; na metade de validação da Tese o ECE foi de 0,245 para 0,045 (docs 4.2.3).
+    DECISOR_MODEL: /srv/thesys/decisor-v2.json
     # Cascata de custo (O-06): primeira leitura barata, modelo forte só quando nada independente confirma.
     LLM_FIRST_READING_MODEL: sabiazinho-4
     LLM_FIRST_READING_IS_REASONING: "0"
@@ -73,9 +74,11 @@ services:
       - models:/srv/models
       - /usr/lib/wsl:/usr/lib/wsl:ro
     # As duas filas carregam modelos na GPU uma de cada vez (worker.py), mas depois de carregadas somam ~15-17 GB:
-    # com 14g o worker reiniciava por OOM em ciclo. 17g cabe na VM de 24 GB e deixa folga para o Windows.
-    mem_limit: 17g
-    memswap_limit: 21g
+    # com 14g o worker reiniciava por OOM em ciclo. Com 17g ele chegava a 16,99 GB no aquecimento (compilação do
+    # MIGraphX), e as rodadas de benchmark com o código atual precisaram de 18,6 GB no pico: 20g cabe na VM de 24 GB
+    # porque os outros serviços ficam abaixo de 1 GB em uso.
+    mem_limit: 20g
+    memswap_limit: 24g
     environment:
       <<: *wsl-env
       LLM_REWRITE_CLAIMS: anaphora
@@ -84,6 +87,8 @@ services:
       PDF_ADDRESS_SPACE: "8000000000"
       # Modelos de layout do PDF na GPU (MIGraphX): pronto, mas medido sem ganho e com recompilação por formato.
       PDF_LAYOUT_PROVIDER: cpu
+      # Extrai na CPU os próximos PDFs da fila enquanto a GPU gera os embeddings do atual (58 MB por extração).
+      INGEST_PREFETCH: "4"
       OCR_ROCM_URL: http://ocr-rocm:8091
       ONNX_PROVIDER: auto
       ORT_MIGRAPHX_MODEL_CACHE_PATH: /srv/models/migraphx

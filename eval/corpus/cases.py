@@ -211,6 +211,7 @@ def main():
     ids, split, articles = load()
     side_of = {p: "tuning" for p in split["tuning"]} | {p: "validation" for p in split["validation"]}
     blocked_in_validation = set(split.get("shared_cited_kept_in_tuning", []))
+    pre_cutoff = set(split.get("validation_pre_cutoff", []))
     meta = {p: ncbi.metadata(a) for p, a in articles.items()}
     # R-04: two versions of one work (same normalised title) count as one; keep the lowest PMCID as canonical.
     canonical, by_title = {}, {}
@@ -261,7 +262,8 @@ def main():
             cases.append({"id": hashlib.sha256(f"{doc['pmcid']}|{transform}|{claim}".encode()).hexdigest()[:16],
                           "side": side, "area": doc["area"], "citing": doc["pmcid"], "label": label,
                           "transform": transform, "claim": claim, "citation": cite, "doc": work,
-                          "circular": CIRCULAR and transform in LLM_TRANSFORMS, **extra})
+                          "circular": CIRCULAR and transform in LLM_TRANSFORMS,
+                          "pre_cutoff": doc["pmcid"] in pre_cutoff, **extra})
 
         for index, pair in enumerate(pairs):
             sentence, work, passage = pair["sentence"], pair["work"], pair["passage"]

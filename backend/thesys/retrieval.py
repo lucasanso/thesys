@@ -301,6 +301,15 @@ def index_texts(rows, metadata, pages):
         yield re.sub(r"(?<=[^\W\d_])[-\u00ad][^\S\n]*\n[^\S\n]*(?=[^\W\d_])", "", "\n".join(filter(None, fields)))
 
 
+def index_batch():
+    """Passages per embedding call while indexing. On MIGraphX every call is padded to the compiled batch
+    (MIGRAPHX_BATCH), so smaller calls waste the GPU: 2 passages used a quarter of it. On CPU 2 keeps memory low."""
+    from .model_batches import onnx_providers
+    if onnx_providers()[0] == "MIGraphXExecutionProvider":
+        return env_int("MIGRAPHX_BATCH", 8, low=1, high=64)
+    return env_int("INDEX_EMBED_BATCH", 2, low=1, high=64)
+
+
 def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
     if not os.environ.get("QDRANT_URL") or not rows:
         return
@@ -320,7 +329,7 @@ def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
         batch_texts = fit_token_budget(encoder, batch, batch_texts)
         if EMBEDDING == "intfloat/multilingual-e5-small":
             batch_texts = ["passage: " + text for text in batch_texts]
-        vectors = encoder.embed(batch_texts, batch_size=2)
+        vectors = encoder.embed(batch_texts, batch_size=index_batch())
         points = [
             models.PointStruct(id=row[0], vector=vector.tolist(), payload={"project": project, "document": document})
             for row, vector in zip(batch, vectors)
@@ -547,7 +556,7 @@ def check_local_search_failures():
 
 
 def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False,
-             passage_size=None, unrestricted=False, rerank=True, use_shortlist=True):
+             passage_size=None, unrestricted=False, rerank=True, use_shortlist=True, rerank_top=None):
     terms = search_terms(query)[:24]
     if not terms or not documents:
         return []
@@ -601,7 +610,8 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
     ordered = [by_id[item] for item in ids if item in by_id]
     if not ordered and len(documents) < len(original):
         return retrieve(project, query, original, candidate_limit, limit, allow_lexical_fallback=allow_lexical_fallback,
-                        passage_size=passage_size, unrestricted=True, rerank=rerank, use_shortlist=False)
+                        passage_size=passage_size, unrestricted=True, rerank=rerank, use_shortlist=False,
+                        rerank_top=rerank_top)
     ordered = (diversify(ordered) if unrestricted else ordered)[:candidate_limit]
     use_reranker = bool(os.environ.get("RERANKER_MODEL")) and rerank
     if passage_size is not None:
@@ -610,7 +620,8 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
         try:
             # Hybrid fusion already puts the relevant passages near the top: rerank only the head of the list
             # and keep the rest in fusion order after it.
-            head, tail = ordered[:max(rerank_depth(), limit)], ordered[max(rerank_depth(), limit):]
+            depth = max(rerank_top or rerank_depth(), limit)
+            head, tail = ordered[:depth], ordered[depth:]
             scores = rerank_scores(query, head)
             ordered = [{**row, "rerank_score": round(float(score), 4)}
                        for score, row in sorted(zip(scores, head), key=lambda pair: pair[0], reverse=True)] + tail

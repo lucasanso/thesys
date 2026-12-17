@@ -46,12 +46,13 @@ def build(documents):
         if side is validation and any(int((d.get("year") or "0")[:4] or 0) <= JUDGE_CUTOFF for d in members):
             # Too old for validation (the judge may have read it); it is still useful for tuning.
             if group in holdout:
+                # Kept in validation but flagged: reported apart from the clean (post-cutoff) validation.
                 excluded.extend(d["pmcid"] for d in members)
-                continue
-            side = tuning
+            else:
+                side = tuning
         side.extend(d["pmcid"] for d in members)
     cited_tuning = {c for d in documents if d["pmcid"] in tuning for c in d["cited"]}
-    return {"holdout_area": HOLDOUT, "judge_cutoff": JUDGE_CUTOFF, "excluded_before_cutoff": sorted(excluded),
+    return {"holdout_area": HOLDOUT, "judge_cutoff": JUDGE_CUTOFF, "validation_pre_cutoff": sorted(excluded),
             "tuning": sorted(tuning), "validation": sorted(validation),
             "shared_cited_kept_in_tuning": sorted({c for d in documents if d["pmcid"] in validation
                                                     for c in d["cited"]} & cited_tuning)}

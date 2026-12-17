@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from pathlib import Path
 
 from .audit import audit_claim, draft_claims, split_thesis
@@ -96,6 +96,58 @@ def extract_pdf(source, checkpoint):
     return json.loads(stdout)
 
 
+class Prefetch:
+    """Extracts the next queued PDFs on the CPU while the current one is embedded on the GPU (INGEST_PREFETCH).
+
+    It only reads the queue (documents stay 'queued'); ingest() takes a finished extraction when the file's hash
+    still matches, otherwise it extracts again. A failed prefetch is dropped and the normal path reports the error."""
+
+    def __init__(self, workers):
+        from concurrent.futures import ThreadPoolExecutor
+        self.workers = workers
+        self.pool = ThreadPoolExecutor(workers, thread_name_prefix="prefetch")
+        self.jobs = {}
+        self.lock = Lock()
+
+    def refill(self):
+        with db() as conn:
+            queued = conn.execute("""SELECT id, project, format, sha FROM documents WHERE status='queued' AND format='pdf'
+                                     ORDER BY created,id LIMIT ?""", (self.workers * 2,)).fetchall()
+        with self.lock:
+            wanted = {row["id"] for row in queued}
+            for key in [key for key in self.jobs if key[0] not in wanted and self.jobs[key].done()]:
+                self.jobs.pop(key)
+            running = sum(not job.done() for job in self.jobs.values())
+            for row in queued:
+                key = (row["id"], row["sha"])
+                if key in self.jobs or running >= self.workers:
+                    continue
+                source = original(row["project"], row["id"], row["format"])
+                self.jobs[key] = self.pool.submit(extract_pdf, source, lambda: None)
+                running += 1
+
+    def take(self, document, sha):
+        with self.lock:
+            job = self.jobs.pop((document, sha), None)
+        if job is None:
+            return None
+        try:
+            return job.result()
+        except Exception:
+            return None
+
+
+PREFETCH = None
+
+
+def prefetch():
+    global PREFETCH
+    workers = env_int("INGEST_PREFETCH", 0, low=0, high=8)
+    if workers and PREFETCH is None:
+        PREFETCH = Prefetch(workers)
+    return PREFETCH
+
+
 def finish_document_cancellation(document):
     with db() as conn:
         current = conn.execute("SELECT status FROM documents WHERE id=?", (document["id"],)).fetchone()
@@ -122,7 +174,12 @@ def ingest(doc):
 
     if doc["format"] == "pdf":
         checkpoint()
-        extracted = extract_pdf(source, checkpoint)
+        ahead = prefetch()
+        extracted = ahead.take(doc_id, doc.get("sha")) if ahead else None
+        if ahead:
+            ahead.refill()
+        if extracted is None:
+            extracted = extract_pdf(source, checkpoint)
         checkpoint()
         metadata, bibliography = enrich(source, doc_id)
         extracted["metadata"].update(metadata)

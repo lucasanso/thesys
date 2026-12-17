@@ -90,6 +90,9 @@ def test_o02_decisor_is_off_without_model_and_learns(monkeypatch, tmp_path):
     path.write_text(json.dumps({"weights": weights}))
     monkeypatch.setenv("DECISOR_MODEL", str(path))
     decisor.model.cache_clear()
+    assert decisor.calibrated(good) is None  # a model trained on other features is ignored
+    path.write_text(json.dumps({"version": decisor.VERSION, "weights": weights}))
+    decisor.model.cache_clear()
     assert decisor.calibrated(good) > 80 > 20 > decisor.calibrated(bad)
     decisor.model.cache_clear()
 
@@ -150,3 +153,31 @@ def test_hyphenated_names_are_whole_words():
               {"id": "gold", "metadata": {"authors": "Kevin Perez; Serban Ciotlos", "year": 2022}}]
     assert citations.metadata_match("(PEREZ et al., 2022)", corpus) == ["gold"]
     assert citations.metadata_match("(PÉREZ-BELMONTE et al., 2022)", corpus) == ["compound"]
+
+
+def test_ingest_prefetch_hands_over_finished_extraction(monkeypatch):
+    from thesys import worker
+    calls = []
+    monkeypatch.setattr(worker, "extract_pdf", lambda source, checkpoint: calls.append(source) or {"pages": [source]})
+    monkeypatch.setattr(worker, "original", lambda project, document, kind: f"{project}/{document}.{kind}")
+
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args):
+            class Rows:
+                def fetchall(self):
+                    return [{"id": "d2", "project": "p", "format": "pdf", "sha": "s2"}]
+            return Rows()
+
+    monkeypatch.setattr(worker, "db", lambda: Conn())
+    ahead = worker.Prefetch(2)
+    ahead.refill()
+    assert ahead.take("d2", "other-hash") is None  # a changed file is extracted again
+    ahead.refill()
+    assert ahead.take("d2", "s2") == {"pages": ["p/d2.pdf"]}
+    assert ahead.take("d2", "s2") is None
