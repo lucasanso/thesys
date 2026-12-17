@@ -218,3 +218,36 @@ Falhas encontradas nos testes de ponta a ponta e corrigidas neste commit:
 \* Inclui as tentativas interrompidas por 429.
 
 A detecção de contradição não melhorou: 16 casos com o artigo certo ainda terminam em "indeterminada". O próximo ganho de acerto vem do **RF-Q02**, que continua pendente. Também seguem pendentes: RF-Q01 (linha de base em CPU/int8), RF-Q05, RF-Q06, RF-Q08, RF-Q09, RF-C01, RF-C02 (ações do operador), RF-C05, RF-C06 e RF-L06.
+
+## 10. Rodada de qualidade: menos indeterminadas sem sobreajuste (`r3`, `r4`)
+
+Para não ajustar a solução às respostas do benchmark, os 140 casos foram divididos: os pares servem para diagnóstico e ajuste, e os ímpares só para validação. Nenhuma mudança foi desenhada olhando os ímpares.
+
+Causas encontradas nas indeterminadas do conjunto de ajuste:
+- **A mais frequente:** o juiz dava o veredito certo, mas a citação literal que ele devolvia era descartada por artefatos de extração do PDF (hifenização na quebra de linha, números de linha de preprint, ligaduras, duas colunas intercaladas, marcadores de referência).
+- Contradições com população ou condições só parcialmente comparáveis viravam indeterminadas, mesmo quando era a mesma medida no artigo citado.
+
+Correções, todas gerais e com testes (`test_evidence_alignment.py`):
+- `evidence.aligned_evidence` localiza a citação tolerando esse ruído e mantém as garantias:
+  - 90% das palavras na ordem;
+  - todos os números iguais;
+  - pouco texto extra entre as palavras;
+  - rejeita frases invertidas ou inventadas.
+- `weigh_evidence` mantém "contraditória", marcada para revisão, quando é a mesma medida no artigo citado.
+
+| | `r2` | `r3` | `r4` |
+|---|---|---|---|
+| Ajuste (70) | 50 | 56 | 56 |
+| Validação (70) | 43 | 50 | **52** |
+| **Total** | 93 (66,4%) | 106 (75,7%) | **108 (77,1%)** |
+| Indeterminadas | 24 | 14 | 12 |
+| Fontes inventadas / contradições falsas | 0 / 0 | 0 / 0 | 0 / 0 |
+
+O que ainda separa o resultado de 100%:
+- **Recuperação sem citação:** cerca de 7 casos com o artigo errado ou sem atribuição.
+- **Ruído do gabarito:**
+  - artigos com duas versões na biblioteca (Pagotto 2018 em português e em inglês) contam como "artigo errado";
+  - citações geradas fora da ABNT, como "(Filho et al., 2009)" em vez de "(SILVA FILHO, 2009)";
+  - casos "sustentada" cujo texto inverte a frase original.
+
+Esses casos devem ser corrigidos no gabarito, não no sistema.

@@ -167,8 +167,14 @@ def aligned_evidence(text, excerpt, *, coverage=.9, max_gap=14, max_extra=.6):
     quote = [token[0] for token in _align_tokens(excerpt.replace("­", ""))]
     if len(quote) < 6 or not source:
         return None
+    # Superscript reference markers at the end of a sentence ("..., 30-32") are printed apart from it in the PDF.
+    while len(quote) > 6 and quote[-1].isdigit() and len(quote[-1]) <= 3:
+        quote = quote[:-1]
     numbers = {word for word in quote if any(char.isdigit() for char in word)}
     allowed_missing = int(len(quote) * (1 - coverage))
+    if len(quote) >= 15:
+        # Long quotes can only match their own sentence, so allow the wider gaps of two interleaved columns.
+        max_gap, max_extra = max(max_gap, 24), max(max_extra, 1.5)
     best = None
     words = [token[0] for token in source]
     for begin in range(len(source)):
