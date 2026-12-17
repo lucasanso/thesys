@@ -1,0 +1,101 @@
+"""Regression tests for the nota-10 plan (analise-arquitetura-nota-10.md): one per change, no network or LLM."""
+import json
+import os
+
+from thesys import citations, decisor, filelock, llm, open_metadata, verification
+
+
+def test_o01_numeric_conflict_turns_sustentada_into_parcial():
+    checks = {"missing_numbers": ["30%"], "conflicts": [{"thesis": "30%", "source": ["7%"]}], "inference": None}
+    result, independent = verification.apply_checks({"verdict": "sustentada", "missing_information": []}, checks)
+    assert result["verdict"] == "parcial" and result["needs_review"] and not independent
+
+
+def test_o01_nli_confirms_contradiction():
+    checks = {"missing_numbers": [], "conflicts": [], "inference": {"entailment": .01, "contradiction": .97}}
+    result, independent = verification.apply_checks({"verdict": "contraditória", "missing_information": []}, checks)
+    assert independent and result["inference"]["contradiction"] == .97
+
+
+def test_o01_settles_indeterminate_only_with_cited_evidence():
+    evidence = [{"document": "a", "quote": "x"}]
+    contradiction = {"missing_numbers": [], "conflicts": [], "inference": {"entailment": .02, "contradiction": .95}}
+    assert verification.settle_indeterminate(evidence, ["contraditória", "indeterminada"], contradiction, ["a"]) == "contraditória"
+    assert verification.settle_indeterminate(evidence, ["contraditória"], contradiction, ["b"]) is None
+    assert verification.settle_indeterminate([], ["contraditória"], contradiction, ["a"]) is None
+    support = {"missing_numbers": [], "conflicts": [], "inference": {"entailment": .96, "contradiction": .01}}
+    assert verification.settle_indeterminate(evidence, ["sustentada"], support, ["a"]) == "sustentada"
+    assert verification.settle_indeterminate(evidence, [], support, ["a"]) is None  # NLI alone never supports
+    conflict = {"missing_numbers": ["12%"], "conflicts": [{"thesis": "12%", "source": ["21%"]}],
+                "inference": {"entailment": .3, "contradiction": .6}}
+    assert verification.settle_indeterminate(evidence, ["sustentada"], conflict, ["a"]) == "contraditória"
+
+
+def test_o07_sampling_is_fixed_and_can_be_turned_off(monkeypatch):
+    monkeypatch.delenv("LLM_TEMPERATURE", raising=False)
+    monkeypatch.delenv("LLM_SEED", raising=False)
+    assert llm.sampling_options() == {"temperature": 0.0, "seed": 20261217}
+    monkeypatch.setenv("LLM_TEMPERATURE", "")
+    monkeypatch.setenv("LLM_SEED", "")
+    assert llm.sampling_options() == {}
+
+
+def test_o06_first_reading_uses_cheap_model(monkeypatch):
+    monkeypatch.setenv("LLM_MODEL", "strong-model")
+    monkeypatch.setenv("LLM_FIRST_READING_MODEL", "cheap-model")
+    assert llm.settings("deep_analysis_first")[0] == "cheap-model"
+    assert llm.settings("deep_analysis")[0] == "strong-model"
+
+
+def test_a09_file_lock_is_exclusive(tmp_path):
+    path = tmp_path / "x.lock"
+    with path.open("a") as first, path.open("a") as second:
+        filelock.lock(first, blocking=False)
+        try:
+            filelock.lock(second, blocking=False)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("o segundo bloqueio deveria falhar")
+
+
+def test_r20_year_one_off_only_when_unique():
+    corpus = [{"id": "a", "metadata": {"authors": "Silva Filho, J.", "year": 2019}}]
+    assert citations.metadata_match("(SILVA FILHO, 2020)", corpus) == ["a"]
+    corpus.append({"id": "b", "metadata": {"authors": "Silva Filho, J.", "year": 2021}})
+    assert citations.metadata_match("(SILVA FILHO, 2020)", corpus) == []
+    assert citations.metadata_match("(SILVA FILHO, 2019)", corpus) == ["a"]
+
+
+def test_r10_open_metadata_fills_missing_never_edited(monkeypatch):
+    monkeypatch.setenv("OPEN_METADATA", "1")
+    monkeypatch.setattr(open_metadata, "fetch", lambda doi=None, title=None: (
+        {"title": "T", "authors": "Ana Souza", "year": 2021, "doi": "10.1/x"}, "openalex"))
+    result = open_metadata.complete({"title": "Mine", "authors": "", "year": None, "doi": "10.1/x", "edited": ["year"]})
+    assert result["title"] == "Mine" and result["authors"] == "Ana Souza" and result["year"] is None
+    assert result["field_origin"] == {"title": "pdf", "doi": "pdf", "authors": "openalex"}
+    monkeypatch.setenv("OPEN_METADATA", "0")
+    assert "field_origin" not in open_metadata.complete({"title": "", "authors": ""})
+
+
+def test_o02_decisor_is_off_without_model_and_learns(monkeypatch, tmp_path):
+    monkeypatch.delenv("DECISOR_MODEL", raising=False)
+    decisor.model.cache_clear()
+    assert decisor.calibrated({"verdict": "sustentada"}) is None
+    good = {"verdict": "sustentada", "inference": {"entailment": .97, "contradiction": 0}}
+    bad = {"verdict": "sustentada", "inference": {"entailment": .05, "contradiction": .9}}
+    weights = decisor.train([decisor.features(good)] * 20 + [decisor.features(bad)] * 20, [1.] * 20 + [0.] * 20,
+                            epochs=400)
+    path = tmp_path / "d.json"
+    path.write_text(json.dumps({"weights": weights}))
+    monkeypatch.setenv("DECISOR_MODEL", str(path))
+    decisor.model.cache_clear()
+    assert decisor.calibrated(good) > 80 > 20 > decisor.calibrated(bad)
+    decisor.model.cache_clear()
+
+
+def test_o05_anaphora_detection():
+    from thesys.extraction import ANAPHORA
+    assert ANAPHORA.search("Esse efeito foi maior em mulheres.")
+    assert ANAPHORA.search("Os autores relataram 12% de queda.")
+    assert not ANAPHORA.search("A força de preensão caiu 12% em idosos.")

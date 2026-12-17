@@ -98,13 +98,31 @@ def test_local_cache_is_project_scoped(project):
         assert local_cache("test", ["same"], lambda _: [2.]) == [2.]
 
 
+def machine_factor():
+    """How much slower this run is than the reference machine on the same pure-Python work (O-12).
+
+    The throughput bound is a wall-clock time, so it is scaled by a reference workload measured in the same run;
+    coverage or a slow CI runner then raises the bound instead of failing the test.
+    """
+    import time
+    started = time.perf_counter()
+    total = 0
+    for value in range(300_000):
+        total += value * value % 7
+    return max(1., (time.perf_counter() - started) / REFERENCE_LOOP_SECONDS)
+
+
+REFERENCE_LOOP_SECONDS = .03  # the loop above on the machine where 4.764 s was measured
+
+
 def test_synthetic_audit_throughput(monkeypatch):
     monkeypatch.setenv("AUDIT_CONCURRENCY", "4")
     monkeypatch.setenv("LLM_CONCURRENCY", "4")
+    factor = machine_factor()
     result = profile("ci", paragraphs=5, articles=188, latency=.08)
     assert result["claims"] == 40 and result["articles"] == 188
-    assert result["active_seconds"] <= 2 * 4.764
-    assert result["claim_p95_seconds"] <= 20
+    assert result["active_seconds"] <= 2 * 4.764 * factor, (result["active_seconds"], factor)
+    assert result["claim_p95_seconds"] <= 20 * factor
 
 
 def test_quality_gate_rejects_missing_or_worse_required_evidence():

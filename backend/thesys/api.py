@@ -1,7 +1,6 @@
 import asyncio
 from collections import Counter
 import csv
-import fcntl
 import hashlib
 import hmac
 import io
@@ -26,6 +25,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from . import filelock
 from .audit import CLASSES, metrics, split_thesis
 from .audit_export import render_annotated_pdf, render_report
 from .citations import (DEFAULT_INHERITANCE_PARAGRAPHS, DOI, NUMBERED, bibliography_catalog, numbered_entries, bibliography_coverage,
@@ -518,7 +518,7 @@ def pdf_upload_lock(project):
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (folder / (project + ".lock")).open("ab") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            filelock.lock(lock, blocking=False)
         except BlockingIOError:
             raise HTTPException(409, PDF_BATCH_BUSY) from None
         yield

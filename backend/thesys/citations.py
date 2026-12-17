@@ -469,8 +469,16 @@ def matches_author(citation, authors):
 
 def metadata_match(citation, corpus):
     years = {year[:4] for year in YEAR.findall(secondary(citation))}
-    return [item["id"] for item in corpus if article_years(item["metadata"]) & years
-            and matches_author(citation, item["metadata"].get("authors") or "")]
+    exact = [item["id"] for item in corpus if article_years(item["metadata"]) & years
+             and matches_author(citation, item["metadata"].get("authors") or "")]
+    if exact or not years:
+        return exact
+    # R-20: online-first and print years often differ by one. Accept a year one off only when a single work by
+    # these authors fits, so the tolerance cannot pick between two candidates.
+    near = {str(int(year) + delta) for year in years for delta in (-1, 1)}
+    close = [item["id"] for item in corpus if article_years(item["metadata"]) & near
+             and matches_author(citation, item["metadata"].get("authors") or "")]
+    return close if len(close) == 1 else []
 
 
 def narrow(citation, ids, corpus):

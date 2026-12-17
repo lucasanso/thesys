@@ -614,9 +614,11 @@ def test_sections_cover_disjoint_ranges_in_a_200_page_thesis(tmp_path, monkeypat
 
 
 def test_grouped_citation_compares_all_cited_articles(monkeypatch):
+    # The numeric check would turn a 30%/7% "sustentada" into "parcial"; this test is about grouped citations.
+    SAME_VALUE_EVIDENCE = EVIDENCE.replace("7%", "30%")
     searched = []
     row = {"id": "p1", "document": "a", "name": "Artigo", "format": "pdf", "page": 1, "start": 0,
-           "end": len(EVIDENCE), "text": EVIDENCE, "review": False}
+           "end": len(SAME_VALUE_EVIDENCE), "text": SAME_VALUE_EVIDENCE, "review": False}
 
     def retrieve(project, query, ids, *args, **kwargs):
         searched.append(sorted(ids))
@@ -624,7 +626,7 @@ def test_grouped_citation_compares_all_cited_articles(monkeypatch):
 
     monkeypatch.setattr(deep_analysis, "retrieve", retrieve)
     monkeypatch.setattr(deep_analysis, "compare_batch", lambda *args, **kwargs: {
-        "verdict": "sustentada", "scope_match": "direto", "evidence": [{"document": "a", "quote": EVIDENCE}],
+        "verdict": "sustentada", "scope_match": "direto", "evidence": [{"document": "a", "quote": SAME_VALUE_EVIDENCE}],
         "rationale": "Base.", "needs_review": False, "missing_information": []})
     corpus = [{"id": "a", "metadata": {"title": "Estudo do sono", "authors": "Silva, J.", "year": "2020"}},
               {"id": "b", "metadata": {"title": "Outro", "authors": "Costa, A.", "year": "2019"}},

@@ -1,4 +1,3 @@
-import fcntl
 import json
 import logging
 import os
@@ -19,6 +18,7 @@ from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
 from .language import identify_language
 from .llm import (PROMPT_VERSION, Paused, ProviderWaiting, RetryLater, TechnicalFailure, check_provider,
                   digest, inference_identity, model, provider_check_fingerprint, stage_identity)
+from . import filelock, open_metadata
 from . import provider_recovery
 from .library import INDEXED_KINDS, html_text
 from .execution import claim_context, concurrency, env_int, save_terminal, step, transition
@@ -59,8 +59,13 @@ def ensure_document_running(conn, document):
 
 
 def extract_pdf(source, checkpoint):
-    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED", "OCR_ROCM_URL")
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED", "OCR_ROCM_URL",
+                                            "PDF_ADDRESS_SPACE", "PDF_LAYOUT_PROVIDER", "PDF_LAYOUT_FP16",
+                                            # GPU access for the layout models (WSL: /dev/dxg through librocdxg)
+                                            "HSA_ENABLE_DXG_DETECTION", "LD_LIBRARY_PATH", "HOME",
+                                            "ORT_MIGRAPHX_CACHE_PATH", "ORT_MIGRAPHX_MODEL_CACHE_PATH")
            if key in os.environ}
+    # OCR_ROCM_URL sends scanned pages to the GPU OCR service (OCR_ENABLED only controls the CPU fallback).
     rocm = bool(env.get("OCR_ROCM_URL", "").strip())
     timeout = 3600 if rocm else 150
     command = [sys.executable, "-m", "thesys.pdf", str(source)]
@@ -121,6 +126,9 @@ def ingest(doc):
         checkpoint()
         metadata, bibliography = enrich(source, doc_id)
         extracted["metadata"].update(metadata)
+        if doc["kind"] == "article":
+            first_pages = "\n".join(page["text"][:3000] for page in extracted["pages"][:2])
+            extracted["metadata"] = open_metadata.complete(extracted["metadata"], first_pages)
     else:
         sections = (docx_sections(source) if doc["format"] == "docx"
                     else [html_text(source)] if doc["format"] == "html" else [source.read_text()])
@@ -626,7 +634,7 @@ def work_loop(lane, lock_name, warm=None):
     if lane == "ingest":
         os.nice(5)
     with (Path(DATA) / lock_name).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        filelock.lock(lock, blocking=False)
         recover(lane, restart=True)
         if lane == "audit":
             from .retrieval import prewarm

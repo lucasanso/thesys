@@ -1,11 +1,11 @@
 """Rebuild the configured Qdrant collection from the canonical SQLite chunks."""
 import argparse
-import fcntl
 import json
 import os
 import subprocess
 import sys
 
+from . import filelock
 from .db import DATA, db, document_pages, dump, identifier, initialize, original
 from .library import INDEXED_KIND_SQL
 from .retrieval import index_summary, COLLECTION, chunks as split_chunks, clear_vectors, index_texts, index_vectors, vector_client
@@ -138,7 +138,7 @@ def main():
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (DATA / "worker.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            filelock.lock(lock, blocking=False)
         except BlockingIOError:
             parser.exit(1, "Pare o worker da aplicação antes de reconstruir o índice.\n")
         initialize()

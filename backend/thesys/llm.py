@@ -42,7 +42,10 @@ HTTP_ERRORS = {
     403: "O provedor negou acesso. Confira as permissões da chave e do projeto para usar o modelo.",
     429: "O provedor limitou as solicitações. Confira a cota e os limites de requisições antes de tentar novamente.",
 }
-PROVIDER_PARAMETERS = {"model", "messages", "max_completion_tokens", "response_format",
+# Sampling parameters the provider may refuse; once refused they are not sent again in this process (O-07).
+REFUSED_SAMPLING = set()
+PROVIDER_PARAMETERS = {"model", "messages", "max_completion_tokens", "response_format", "temperature", "seed",
+                       "reasoning_effort",
                        "response_format.json_schema", "response_format.json_schema.schema"}
 
 
@@ -150,13 +153,17 @@ def settings(name):
     extraction_model = os.environ.get("LLM_CLAIMS_MODEL", "").strip() if stage == "CLAIMS" else ""
     # Optional cheaper/faster model for the chat; the judgment keeps LLM_MODEL.
     chat_model = os.environ.get("LLM_CHAT_MODEL", "").strip() if stage == "CHAT" else ""
-    selected = extraction_model or chat_model or model()
+    # O-06 cascade: the first reading of a claim may use a cheaper model; the strong model reads again only on
+    # divergence, a critical verdict or when no independent check confirms the first reading.
+    first_model = os.environ.get("LLM_FIRST_READING_MODEL", "").strip() if name.endswith("_first") else ""
+    selected = extraction_model or chat_model or first_model or model()
     mode = os.environ.get("LLM_RESPONSE_MODE") or ("json_schema" if enabled("LLM_SUPPORTS_STRICT_SCHEMA", True) else "json_object")
     if mode not in {"json_schema", "json_object", "prompt"} or limit <= 0:
         raise Paused("Confira o modo de resposta e os limites de saída nas configurações do servidor.")
     detected = selected.startswith(("gpt-5", "o1", "o3", "o4"))
     reasoning = (enabled("LLM_CLAIMS_IS_REASONING", detected) if extraction_model else
-                 enabled("LLM_CHAT_IS_REASONING", detected) if chat_model else enabled("LLM_IS_REASONING", detected))
+                 enabled("LLM_CHAT_IS_REASONING", detected) if chat_model else
+                 enabled("LLM_FIRST_READING_IS_REASONING", detected) if first_model else enabled("LLM_IS_REASONING", detected))
     return selected, limit, mode, reasoning
 
 
@@ -342,6 +349,18 @@ def valid_cache_response(value, schema, payload):
     return invalid_reason(value, schema, payload) is None
 
 
+def sampling_options():
+    """O-07: fixed sampling so the same input gives the same verdict (R-42). Empty values turn a parameter off."""
+    options = {}
+    temperature = os.environ.get("LLM_TEMPERATURE", "0").strip()
+    seed = os.environ.get("LLM_SEED", "20261217").strip()
+    if temperature:
+        options["temperature"] = float(temperature)
+    if seed:
+        options["seed"] = int(seed)
+    return options
+
+
 def configure_request(project, run, name, instruction, payload, schema, *, max_output=None, page=None):
     lock = nullcontext()
     if CLAIM.get():
@@ -386,9 +405,16 @@ def request(project, run, name, instruction, payload, schema, *, max_output=None
     health = name.startswith("provider_health")
     # Only audit content uses the durable raw cache. Chat caches have session-specific retention.
     fingerprint = provider_check_fingerprint() if auditing or health else None
-    effort = (name in {"claims", "rewrite_claims"} or name.startswith("provider_health")) and reasoning
-    request_key = digest(["raw-audit-call-v2", project, stage_identity(name), name, instruction,
-                          serialized, schema, mode, output_limit, effort]) if auditing and not health else None
+    # O-06: reasoning models think at low effort everywhere unless LLM_REASONING_EFFORT says otherwise; the
+    # output of a reasoning model is mostly thinking, so this is the largest single cost lever.
+    wanted_effort = os.environ.get("LLM_REASONING_EFFORT", "low").strip().lower()
+    always_low = name in {"claims", "rewrite_claims"} or name.startswith("provider_health")
+    effort = (wanted_effort if wanted_effort in {"low", "medium", "high"} else "low" if always_low else False) \
+        if reasoning else False
+    sampling = sampling_options()
+    request_key = (digest(["raw-audit-call-v2", project, stage_identity(name), name, instruction,
+                          serialized, schema, mode, output_limit, effort, sorted(sampling.items())])
+                   if auditing and not health else None)
     attempts = 3 if auditing or health else env_int("LLM_MAX_RETRIES", 6, low=1, high=12)
     pacer = rate_limit.limiter()
     for attempt in range(attempts):
@@ -401,7 +427,9 @@ def request(project, run, name, instruction, payload, schema, *, max_output=None
             if not allowed or (not health and not allowed[0]):
                 raise Paused("Autorize o envio de trechos na configuração do projeto.")
             if request_key:
-                saved = conn.execute("SELECT payload FROM cache WHERE key=? AND project=?", (request_key, project)).fetchone()
+                # LLM_CACHE_BYPASS=1 measures reproducibility without the cache (R-42); results are still stored.
+                saved = None if os.environ.get("LLM_CACHE_BYPASS") == "1" else conn.execute(
+                    "SELECT payload FROM cache WHERE key=? AND project=?", (request_key, project)).fetchone()
                 if saved:
                     record("cache_llm", 0)
                     return json.loads(saved[0])
@@ -431,7 +459,8 @@ def request(project, run, name, instruction, payload, schema, *, max_output=None
                     save_terminal(conn, audit, claim, "chamadas_llm", "running", None)
 
         started = time.monotonic()
-        options = {"max_completion_tokens": output_limit}
+        options = {"max_completion_tokens": output_limit,
+                   **{key: value for key, value in sampling.items() if key not in REFUSED_SAMPLING}}
         if mode == "json_schema":
             options["response_format"] = {"type": "json_schema", "json_schema": {"name": name, "schema": schema, "strict": True}}
         else:
@@ -439,7 +468,7 @@ def request(project, run, name, instruction, payload, schema, *, max_output=None
                 options["response_format"] = {"type": "json_object"}
         reply_format = " Responda com um objeto JSON deste formato: " + dump(schema) if mode != "json_schema" else ""
         if effort:
-            options["reasoning_effort"] = "low"
+            options["reasoning_effort"] = effort
         try:
             with pacer:
                 started = time.monotonic()
@@ -471,6 +500,10 @@ def request(project, run, name, instruction, payload, schema, *, max_output=None
                     continue
                 if effort and parameter == "reasoning_effort":
                     effort = False
+                    continue
+                if parameter in sampling and parameter not in REFUSED_SAMPLING:
+                    REFUSED_SAMPLING.add(parameter)
+                    LOG.warning("Provider refused %s; sending requests without it", parameter)
                     continue
             transient = not status or status == 429 and known_code not in QUOTA_ERRORS or status >= 500
             permanent = status in {401, 403, 404} or known_code in QUOTA_ERRORS

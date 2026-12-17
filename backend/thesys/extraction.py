@@ -1,5 +1,6 @@
 """Extract claims with locally verified PDF anchors and bounded model responses."""
 import logging
+import os
 import re
 from collections import Counter
 from typing import Literal, NotRequired, TypedDict
@@ -54,6 +55,10 @@ def candidate(text):
                  or re.search(r"[^\W\d_].*\d|\d.*[^\W\d_]", text)))
 
 
+ANAPHORA = re.compile(r"(?i)\b(ess[ea]s?|est[ea]s?|isso|isto|tal|tais|o mesmo|a mesma|os autores|as autoras|"
+                      r"o autor|a autora|referid[oa]s?|mencionad[oa]s?|this|these|such|the authors)\b")
+
+
 def make_claim(run, part, first, last, text, citation="", **data):
     quote = part["text"][first:last]
     location: Location = {"document": run["document"], "page": part["page"],
@@ -65,7 +70,10 @@ def make_claim(run, part, first, last, text, citation="", **data):
 
 def draft_claims(run, part, *, complete):
     text = part["text"]
-    allow_rewrite = enabled("LLM_REWRITE_CLAIMS", True)
+    # O-05: LLM_REWRITE_CLAIMS=anaphora rewrites (with LLM_CLAIMS_MODEL, the cheap model) only the claims that
+    # depend on the previous sentence ("esse efeito", "os autores"); the others keep the literal excerpt.
+    anaphora_only = os.environ.get("LLM_REWRITE_CLAIMS", "").strip().lower() == "anaphora"
+    allow_rewrite = anaphora_only or enabled("LLM_REWRITE_CLAIMS", True)
     begin = part.get("content_start", 0)
     spans = {label: (begin + first, begin + last)
              for label, (first, last) in excerpt_spans(text[begin:]).items()}
@@ -138,8 +146,10 @@ def draft_claims(run, part, *, complete):
             first, last = sorted((first, last), key=int)
             citation = item.get("citation")
             claim = item.get("claim")
-            if not allow_rewrite:
+            if not allow_rewrite or (anaphora_only and not ANAPHORA.search(text[spans[first][0]:spans[last][1]])):
                 claim = text[spans[first][0]:spans[last][1]]
+            elif anaphora_only:
+                claim = ""
             elif "claim" in item and (not isinstance(claim, str) or not claim.strip()):
                 rejected[first] = "claim_vazio"
                 continue

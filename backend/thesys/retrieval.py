@@ -54,10 +54,32 @@ def search_terms(text):
     return [term for term in terms if term not in COMMON_TERMS] or terms
 
 
+def informative_terms(terms):
+    """O-08: the LEXICAL_TERMS (15) rarest terms of the query in the index (highest IDF), instead of the first 24.
+
+    Frequent words dominate an OR query and bury the passage with the rare, specific terms. Terms absent from the
+    index match nothing and are dropped (their stems are still tried). Falls back to the original order on error.
+    """
+    keep = env_int("LEXICAL_TERMS", 15, low=4, high=40)
+    unique = list(dict.fromkeys(terms))
+    if len(unique) <= keep:
+        return unique
+    try:
+        with db() as conn:
+            frequency = dict(conn.execute("SELECT term, doc FROM lexical_vocab WHERE term IN (SELECT value FROM json_each(?))",
+                                          (dump(unique),)).fetchall())
+    except Exception:
+        return unique[:24]
+    present = [term for term in unique if frequency.get(term)]
+    return sorted(present, key=lambda term: (frequency[term], unique.index(term)))[:keep] or unique[:keep]
+
+
 def lexical_expression(query):
-    terms = search_terms(query)[:24]
+    terms = search_terms(query)
+    stems_from = terms[:24]
+    terms = informative_terms(terms)
     alternatives = [f'"{term}"' for term in terms]
-    stems = {PORTUGUESE_SUFFIX.sub("", term) for term in terms}
+    stems = {PORTUGUESE_SUFFIX.sub("", term) for term in stems_from}
     alternatives.extend(f'"{stem}"*' for stem in sorted(stems - set(terms)) if len(stem) >= 5)
     return " OR ".join(alternatives)
 
@@ -219,7 +241,23 @@ def shortlist(project, query, documents):
                                AND s.document IN (SELECT value FROM json_each(?))
                                ORDER BY bm25(article_summaries),s.document LIMIT ?""",
                             (lexical_expression(query), project, project, dump(documents), size)).fetchall()
-    return [row[0] for row in rows] if len(rows) >= 5 else documents
+    lexical = [row[0] for row in rows]
+    # O-03, stage 1 by article: the summary index (lexical) fused by reciprocal rank with the articles that hold the
+    # best vector hits (aggregated per article), so a claim worded differently from the abstract still finds it.
+    try:
+        hits = semantic_hits(project, query, documents, size * 6)
+        with db() as conn:
+            owners = dict(conn.execute("SELECT id, document FROM chunks WHERE id IN (SELECT value FROM json_each(?))",
+                                       (dump([key for key, _ in hits]),)).fetchall())
+        vector = list(dict.fromkeys(owners[key] for key, _ in hits if key in owners))
+    except Exception:
+        vector = []
+    scores = {}
+    for ranking in (lexical, vector):
+        for position, document in enumerate(ranking):
+            scores[document] = scores.get(document, 0.) + 1 / (60 + position)
+    fused = sorted(scores, key=lambda document: -scores[document])[:size]
+    return fused if len(fused) >= 5 else documents
 
 
 def index_texts(rows, metadata, pages):

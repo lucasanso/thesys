@@ -24,6 +24,11 @@ x-wsl-gpu: &wsl-gpu
     # Na GPU o rerank de 40 pares custa ~0,5 s: reranquear mais candidatos e artigos melhora a recuperação.
     RERANK_TOP: "30"
     ARTICLE_SHORTLIST: "12"
+    RAG_ARTICLE_SHORTLIST: "1"
+    OPEN_METADATA: "1"
+    # Cascata de custo (O-06): primeira leitura barata, modelo forte só quando nada independente confirma.
+    LLM_FIRST_READING_MODEL: sabiazinho-4
+    LLM_FIRST_READING_IS_REASONING: "0"
     # NLI local na GPU (formato fixo 8x320, ~0,1 s) como segunda leitura; validado por backend/tests/check_nli_model.py.
     NLI_PROVIDER: auto
     NLI_MODEL: Xenova/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7
@@ -45,7 +50,7 @@ services:
     mem_limit: 8g
     environment:
       <<: *wsl-env
-      LLM_REWRITE_CLAIMS: "0"
+      LLM_REWRITE_CLAIMS: anaphora
       # A API só gera o vetor da consulta; carregar o reranker aqui estoura o limite de memória (OOM).
       PREWARM_MODELS: "0"
   worker:
@@ -65,13 +70,18 @@ services:
       - data:/srv/thesys
       - models:/srv/models
       - /usr/lib/wsl:/usr/lib/wsl:ro
-    # As duas filas carregam modelos na GPU uma de cada vez (worker.py); o limite deixa memória livre para o Windows.
-    mem_limit: 14g
-    memswap_limit: 18g
+    # As duas filas carregam modelos na GPU uma de cada vez (worker.py), mas depois de carregadas somam ~15-17 GB:
+    # com 14g o worker reiniciava por OOM em ciclo. 17g cabe na VM de 24 GB e deixa folga para o Windows.
+    mem_limit: 17g
+    memswap_limit: 21g
     environment:
       <<: *wsl-env
-      LLM_REWRITE_CLAIMS: "0"
+      LLM_REWRITE_CLAIMS: anaphora
       OCR_ENABLED: "0"
+      # Extração de PDF: o ONNX Runtime da imagem ROCm reserva vários GB de endereço virtual (não é RAM).
+      PDF_ADDRESS_SPACE: "8000000000"
+      # Modelos de layout do PDF na GPU (MIGraphX): pronto, mas medido sem ganho e com recompilação por formato.
+      PDF_LAYOUT_PROVIDER: cpu
       OCR_ROCM_URL: http://ocr-rocm:8091
       ONNX_PROVIDER: auto
       ORT_MIGRAPHX_MODEL_CACHE_PATH: /srv/models/migraphx
