@@ -13,7 +13,7 @@ from .db import db, dump
 from .llm import Paused
 from . import telemetry
 from .execution import CLAIM, CPU_COUNT, claim_profile, env_int, local_cache, save_terminal
-from .model_batches import Batches, onnx_providers
+from .model_batches import Batches, fixed_shapes, onnx_providers
 
 LOG = logging.getLogger(__name__)
 QUERY_VECTORS = ContextVar("audit_query_vectors", default=None)
@@ -36,7 +36,11 @@ COMMON_TERMS = set("""
     should than that the their them there these they this those was were what when where which while will with would your
 """.split())
 EMBEDDING = os.environ.get("EMBEDDING_MODEL", "BAAI/bge-m3")
-COLLECTION = "thesys_chunks_v1_" + sha256(EMBEDDING.encode()).hexdigest()[:10]
+# ONNX file of the converted embedding model. The quantized default suits the CPU; fp16 suits a GPU.
+# Another file gives other vectors, so it gets its own collection and the current index stays untouched.
+EMBEDDING_FILE = os.environ.get("EMBEDDING_ONNX_FILE", "").strip() or "onnx/model_quantized.onnx"
+EMBEDDING_KEY = EMBEDDING if EMBEDDING_FILE == "onnx/model_quantized.onnx" else EMBEDDING + "|" + EMBEDDING_FILE
+COLLECTION = "thesys_chunks_v1_" + sha256(EMBEDDING_KEY.encode()).hexdigest()[:10]
 
 
 def tokenize(text):
@@ -180,9 +184,9 @@ def embedding():
         repository, pooling, dimensions = conversions[EMBEDDING]
         TextEmbedding.add_custom_model(
             model=EMBEDDING, pooling=pooling, normalization=True, sources=ModelSource(hf=repository),
-            dim=dimensions, model_file="onnx/model_quantized.onnx", output_name="last_hidden_state",
+            dim=dimensions, model_file=EMBEDDING_FILE, output_name="last_hidden_state",
         )
-    return TextEmbedding(EMBEDDING, threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
+    return fixed_shapes(TextEmbedding(EMBEDDING, threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers()))
 
 
 def index_summary(conn, project, document, metadata, pages):
@@ -249,6 +253,7 @@ def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
             checkpoint()
         batch = rows[start:start + 16]
         batch_texts = texts[start:start + 16]
+        batch_texts = fit_token_budget(encoder, batch, batch_texts)
         if EMBEDDING == "intfloat/multilingual-e5-small":
             batch_texts = ["passage: " + text for text in batch_texts]
         vectors = encoder.embed(batch_texts, batch_size=2)
@@ -261,12 +266,34 @@ def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
         client.upsert(COLLECTION, points, wait=True)
 
 
-def clear_vectors(project, document=None):
+def fit_token_budget(encoder, rows, texts):
+    """On the GPU the model sees at most a fixed number of tokens and cuts the rest. When the context added
+    around a passage pushes it over that budget, drop the context first so the passage itself stays whole."""
+    from .model_batches import token_budget
+    budget = token_budget()
+    if not budget:
+        return texts
+    tokenizer = encoder.model.tokenizer
+    fitted = []
+    for row, text in zip(rows, texts):
+        if len(tokenizer.encode(text).ids) > budget:
+            section, passage = row[3], row[-1]
+            shorter = "\n".join(filter(None, (section, passage)))
+            text = shorter if len(tokenizer.encode(shorter).ids) <= budget else passage
+        fitted.append(text)
+    return fitted
+
+
+def clear_vectors(project, document=None, *, current_only=False):
+    """Delete a project's or document's vectors. By default from every Thesys collection, so a deleted
+    document leaves nothing behind; reindexing passes current_only and leaves the other collections alone."""
     if not os.environ.get("QDRANT_URL"):
         return
     from qdrant_client import models
     client = vector_client()
     collections = [item.name for item in client.get_collections().collections if item.name.startswith("thesys_chunks_v1_")]
+    if current_only:
+        collections = [name for name in collections if name == COLLECTION]
     for collection in collections:
         fields = {"project": project}
         if document:
@@ -303,7 +330,7 @@ def query_vector(query):
     cache = QUERY_VECTORS.get()
     if cache is not None and query in cache:
         return cache[query]
-    identity = ["embedding-v1", EMBEDDING, os.environ.get("EMBEDDING_MODEL_REVISION"), onnx_providers()]
+    identity = ["embedding-v1", EMBEDDING_KEY, os.environ.get("EMBEDDING_MODEL_REVISION"), onnx_providers()]
     vector = local_cache(identity, [query], embed_queue())[0]
     if cache is not None:
         cache[query] = vector
@@ -334,7 +361,12 @@ def semantic_hits(project, query, documents, limit):
 @lru_cache
 def reranker():
     from fastembed.rerank.cross_encoder import TextCrossEncoder
-    return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
+    from fastembed.common.model_description import ModelSource
+    if os.environ["RERANKER_MODEL"] == "BAAI/bge-reranker-v2-m3-fp16":
+        if not any(m.model == "BAAI/bge-reranker-v2-m3-fp16" for m in TextCrossEncoder._list_supported_models()):
+            TextCrossEncoder.add_custom_model("BAAI/bge-reranker-v2-m3-fp16",
+                                              ModelSource(hf="onnx-community/bge-reranker-v2-m3-ONNX"), model_file="onnx/model_fp16.onnx")
+    return fixed_shapes(TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers()))
 
 
 # Cross-encoder scores are the most expensive step of an audit (about 0.3 s per passage on two CPU threads).

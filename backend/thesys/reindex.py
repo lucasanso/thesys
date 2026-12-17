@@ -111,7 +111,7 @@ def rebuild(project=None, *, again=False):
                                         (document["project"], document["id"])).fetchall())
         changed = changed or any(current.get(row[0]) != text for row, text in zip(rows, texts))
         if os.environ.get("QDRANT_URL") and (changed or vector_count(document["project"], document["id"]) != len(rows)):
-            clear_vectors(document["project"], document["id"])
+            clear_vectors(document["project"], document["id"], current_only=True)
             index_vectors(document["project"], document["id"], rows, texts=texts)
         with db() as conn:
             index_summary(conn, document["project"], document["id"], json.loads(document["metadata"]), pages)

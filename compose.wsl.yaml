@@ -1,0 +1,93 @@
+# Local override: perfil AMD (compose.amd.yaml) adaptado para Docker Desktop no Windows/WSL2.
+# No WSL a GPU chega por /dev/dxg (sem /dev/kfd); o ROCm precisa do librocdxg da AMD.
+# Uso: docker compose -p thesys-amd -f compose.yaml -f compose.wsl.yaml up -d --build --wait
+x-wsl-gpu: &wsl-gpu
+  devices:
+    - /dev/dxg:/dev/dxg
+  volumes:
+    - /usr/lib/wsl:/usr/lib/wsl:ro
+  environment: &wsl-env
+    HSA_ENABLE_DXG_DETECTION: "1"
+    LD_LIBRARY_PATH: /usr/lib/wsl/lib
+    # fp16 na GPU: grava numa coleção própria do Qdrant; a coleção int8 anterior fica intacta.
+    EMBEDDING_ONNX_FILE: onnx/model_fp16.onnx
+    RERANKER_MODEL: BAAI/bge-reranker-v2-m3-fp16
+    MIGRAPHX_LENGTHS: "1024"
+    ORT_MIGRAPHX_MODEL_CACHE_PATH: /srv/models/migraphx
+    ORT_MIGRAPHX_CACHE_PATH: /srv/models/migraphx
+
+services:
+  api:
+    # Same GPU image as the worker: the API embeds queries too and must match the worker's vectors.
+    image: thesys-worker-rocm-wsl
+    build: !reset null
+    devices:
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - data:/srv/thesys
+      - models:/srv/models
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+    mem_limit: 6g
+    environment:
+      <<: *wsl-env
+      LLM_REWRITE_CLAIMS: "0"
+  worker:
+    build:
+      context: backend
+      dockerfile_inline: |
+        FROM thesys-worker-rocm
+        USER root
+        RUN curl -fsSLo /tmp/r.deb https://github.com/ROCm/librocdxg/releases/download/v1.2.2/rocdxg-roct_1.2.2_amd64.deb \
+         && dpkg -i /tmp/r.deb && rm /tmp/r.deb
+        USER 10001
+    image: thesys-worker-rocm-wsl
+    devices: !override
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - data:/srv/thesys
+      - models:/srv/models
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+    mem_limit: 12g
+    environment:
+      <<: *wsl-env
+      LLM_REWRITE_CLAIMS: "0"
+      OCR_ENABLED: "0"
+      OCR_ROCM_URL: http://ocr-rocm:8091
+      ONNX_PROVIDER: auto
+      ORT_MIGRAPHX_MODEL_CACHE_PATH: /srv/models/migraphx
+      ORT_MIGRAPHX_CACHE_PATH: /srv/models/migraphx
+    depends_on:
+      ocr-rocm:
+        condition: service_healthy
+    networks: [default, ocr-local]
+  ocr-rocm:
+    platform: linux/amd64
+    build:
+      context: backend
+      dockerfile_inline: |
+        FROM thesys-ocr-rocm
+        USER root
+        RUN curl -fsSLo /tmp/r.deb https://github.com/ROCm/librocdxg/releases/download/v1.2.2/rocdxg-roct_1.2.2_amd64.deb \
+         && dpkg -i /tmp/r.deb && rm /tmp/r.deb
+        USER 10001:10001
+    image: thesys-ocr-rocm-wsl
+    <<: *wsl-gpu
+    environment:
+      <<: *wsl-env
+      USER: thesys
+    user: "10001:10001"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    networks: [ocr-local]
+    mem_limit: 6g
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8091/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      start_period: 30s
+      retries: 12
+
+networks:
+  ocr-local:
+    internal: true
