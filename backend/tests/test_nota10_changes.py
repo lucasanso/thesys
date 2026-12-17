@@ -140,3 +140,13 @@ def test_fuzzy_title_needs_long_close_titles():
     assert open_metadata.same_title("Frailty prevalence and aging in Lianyungang: a cross-sectional study",
                                     "Frailty prevalence and aging in Lianyungang")
     assert not open_metadata.same_title("Frailty", "Frailty in older adults")
+
+
+def test_hyphenated_names_are_whole_words():
+    corpus = [{"id": "coauthor", "metadata": {"authors": "Li Meng; Pu-lin Yu", "year": 2022}},
+              {"id": "gold", "metadata": {"authors": "Hongxiao Lin; Dongyan Wang", "year": 2023}}]
+    assert citations.metadata_match("(Lin et al., 2022)", corpus) == ["gold"]
+    corpus = [{"id": "compound", "metadata": {"authors": "Miguel Pérez-Belmonte; R. Gómez", "year": 2022}},
+              {"id": "gold", "metadata": {"authors": "Kevin Perez; Serban Ciotlos", "year": 2022}}]
+    assert citations.metadata_match("(PEREZ et al., 2022)", corpus) == ["gold"]
+    assert citations.metadata_match("(PÉREZ-BELMONTE et al., 2022)", corpus) == ["compound"]

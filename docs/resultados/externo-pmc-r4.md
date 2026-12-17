@@ -9,6 +9,9 @@
 | ext-r3 | Correção do esquema da primeira leitura barata | 84,1% | 76,7–91,2% | 0,799 | 6,4% | 0 |
 | ext-r4 | Obra sem ano casa pelo autor quando é a única candidata (R-20) | 86,6% | 79,7–93,5% | 0,812 | 7,0% | 0 |
 | ext-r5 | Autores e ano do registro aberto guardados ao lado dos do PDF; prioridade ao primeiro autor em «et al.»; título truncado aceito na busca | **91,1%** | 85,1–96,4% | 0,836 | 4,5% | 0 |
+| ext-r6 | Nomes comparados por palavra inteira: «Lin» não casa com «Pu-lin», «Perez» não casa com «Pérez-Belmonte» | **93,0%** | 87,7–97,4% | 0,845 | 1,9% | 0 |
+
+ext-r6: ajuste 93,6%, validação 91,7% (sem mudança: os erros corrigidos estavam no ajuste). Artigo errado 0,8%, indeterminadas 1,9% (meta 3% atingida).
 
 **Sem sobreajuste (ext-r5):** as correções vieram só da leitura dos erros do lado de ajuste e são regras gerais de bibliografia. Ajuste 87,2% → 90,8%; validação, que não foi olhada, 85,4% → 91,7%. Artigo errado caiu de 6,1% para 2,6%. O portão de citações do CI continua passando.
 

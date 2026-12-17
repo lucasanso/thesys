@@ -17,7 +17,9 @@ AREAS = {
 }
 FILTER = ' AND "open access"[filter] AND "cc by license"[filter] AND review[pt] AND 2012:2025[pdat]'
 PER_AREA = int(os.environ.get("PER_AREA", "8"))
-MIN_COVERAGE = 0.7
+# R-01 asks for 70%; PMC alone rarely reaches it, so the threshold is configurable (citations to closed works
+# become "fonte não disponível" cases). The value used is recorded in ids.json.
+MIN_COVERAGE = float(os.environ.get("MIN_COVERAGE", "0.7"))
 here = os.path.dirname(os.path.abspath(__file__))
 chosen, seen = [], set()
 for area, query in AREAS.items():
@@ -47,7 +49,8 @@ for area, query in AREAS.items():
                        "citations": ncites, "cited": oa, "first_author": (meta["authors"] or [""])[0],
                        "journal": meta["journal"], "year": meta["year"]})
         seen.add(pmcid)
-json.dump({"version": 1, "source": "PMC Open Access subset (E-utilities)", "documents": chosen},
+json.dump({"version": 1, "source": "PMC Open Access subset (E-utilities)", "min_coverage": MIN_COVERAGE,
+           "documents": chosen},
           open(os.path.join(here, "ids.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 cited = {c for d in chosen for c in d["cited"]}
 print("citantes", len(chosen), "por area", {a: sum(d["area"] == a for d in chosen) for a in AREAS},

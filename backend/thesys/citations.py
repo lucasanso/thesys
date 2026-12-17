@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
@@ -497,17 +498,48 @@ def matches_author(citation, authors):
     return bool(groups)
 
 
+PARTICLES = {"et", "al", "de", "da", "do", "dos", "das", "e", "and", "van", "von", "der", "den", "la", "le", "di", "del"}
+
+
+def strict_words(text):
+    """Whole name words with hyphenated compounds kept intact ("pu-lin", "perez-belmonte")."""
+    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().casefold()
+    return re.findall(r"[a-z]+(?:-[a-z]+)*", plain)
+
+
+def strictly_cites(citation, meta):
+    """The cited surnames appear as whole words of one person: "Lin" does not match "Pu-lin Yu" and "Perez" does
+    not match "Pérez-Belmonte" (a compound surname is cited in full)."""
+    author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
+    groups = [[word for word in strict_words(group) if len(word) > 1 and word not in PARTICLES]
+              for group in re.split(r"(?i)\s*(?:&|\band\b|\be\b|;)\s*", author)]
+    groups = [group for group in groups if group]
+    if not groups:
+        return False
+    people = [set(strict_words(person)) for authors in author_lists(meta)
+              for person in re.split(r";|\band\b|&", authors)]
+    return all(any(set(group) <= person for person in people) for group in groups)
+
+
 def metadata_match(citation, corpus):
     years = {year[:4] for year in YEAR.findall(secondary(citation))}
     exact = [item["id"] for item in corpus if article_years(item["metadata"]) & years
              and cites_author(citation, item["metadata"])]
-    if exact or not years:
-        return prefer_first_author(citation, exact, corpus) if exact else exact
+    by_id = {item["id"]: item for item in corpus}
+    strict = [item for item in exact if strictly_cites(citation, by_id[item]["metadata"])]
+    if strict or not years:
+        return prefer_first_author(citation, strict, corpus) if strict else exact
     # R-20: online-first and print years often differ by one. Accept a year one off only when a single work by
     # these authors fits, so the tolerance cannot pick between two candidates.
     near = {str(int(year) + delta) for year in years for delta in (-1, 1)}
     close = prefer_first_author(citation, [item["id"] for item in corpus if article_years(item["metadata"]) & near
                                            and cites_author(citation, item["metadata"])], corpus)
+    # A same-year work that only shares a fragment of a name ("Pu-lin" for "Lin") loses to the single work one
+    # year off that cites the name in full.
+    if exact and len(close) == 1 and strictly_cites(citation, by_id[close[0]]["metadata"]):
+        return close
+    if exact:
+        return prefer_first_author(citation, exact, corpus)
     if len(close) == 1:
         return close
     # R-20: a work whose year the extractor could not read is matched by its authors alone, again only when it is
