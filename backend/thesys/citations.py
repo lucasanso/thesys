@@ -426,8 +426,38 @@ def entry_documents(text, corpus):
 
 
 def article_years(meta):
-    """Every year an article can be cited by: the issue year and the online publication year."""
-    return {str(year) for year in [meta.get("year"), *(meta.get("years") or ())] if year}
+    """Every year an article can be cited by: the issue year, the online year and the open registry's year."""
+    registry = meta.get("registry") or {}
+    return {str(year) for year in [meta.get("year"), *(meta.get("years") or ()), registry.get("year")] if year}
+
+
+def author_lists(meta):
+    """The extracted author list and, when known, the open registry's (open_metadata)."""
+    lists = [meta.get("authors") or "", (meta.get("registry") or {}).get("authors") or ""]
+    return [item for index, item in enumerate(lists) if item and item not in lists[:index]]
+
+
+def cites_author(citation, meta):
+    return any(matches_author(citation, authors) for authors in author_lists(meta))
+
+
+def first_author_of(citation, meta):
+    """The cited surname is the work's first author in some author list."""
+    author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
+    names = [word for word in author_tokens(re.split(r"(?i)\s*(?:&|\band\b|\be\b|;)\s*", author)[0]) if len(word) > 1]
+    for authors in author_lists(meta):
+        first = re.split(r";|\band\b|&", authors)[0]
+        tokens = set(author_tokens(first, institutional_aliases=False))
+        if names and set(names) <= tokens:
+            return True
+    return False
+
+
+def prefer_first_author(citation, ids, corpus):
+    """Among candidates, keep those where the cited name is the first author, when there are any."""
+    by_id = {item["id"]: item for item in corpus}
+    first = [item for item in ids if first_author_of(citation, by_id[item]["metadata"])]
+    return first or ids
 
 
 def split_citation(citation):
@@ -470,20 +500,20 @@ def matches_author(citation, authors):
 def metadata_match(citation, corpus):
     years = {year[:4] for year in YEAR.findall(secondary(citation))}
     exact = [item["id"] for item in corpus if article_years(item["metadata"]) & years
-             and matches_author(citation, item["metadata"].get("authors") or "")]
+             and cites_author(citation, item["metadata"])]
     if exact or not years:
-        return exact
+        return prefer_first_author(citation, exact, corpus) if exact else exact
     # R-20: online-first and print years often differ by one. Accept a year one off only when a single work by
     # these authors fits, so the tolerance cannot pick between two candidates.
     near = {str(int(year) + delta) for year in years for delta in (-1, 1)}
-    close = [item["id"] for item in corpus if article_years(item["metadata"]) & near
-             and matches_author(citation, item["metadata"].get("authors") or "")]
+    close = prefer_first_author(citation, [item["id"] for item in corpus if article_years(item["metadata"]) & near
+                                           and cites_author(citation, item["metadata"])], corpus)
     if len(close) == 1:
         return close
     # R-20: a work whose year the extractor could not read is matched by its authors alone, again only when it is
     # the single candidate (a dated work by the same authors always wins).
-    undated = [item["id"] for item in corpus if not article_years(item["metadata"])
-               and matches_author(citation, item["metadata"].get("authors") or "")]
+    undated = prefer_first_author(citation, [item["id"] for item in corpus if not article_years(item["metadata"])
+                                             and cites_author(citation, item["metadata"])], corpus)
     return undated if len(undated) == 1 and not close else []
 
 

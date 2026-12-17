@@ -127,3 +127,16 @@ def test_r20_undated_work_matches_by_unique_author():
     assert citations.metadata_match("(Kamwa et al., 2023)", corpus) == ["a"]
     corpus.append({"id": "c", "metadata": {"authors": "Ana Kamwa", "year": None}})
     assert citations.metadata_match("(Kamwa et al., 2023)", corpus) == []
+
+
+def test_registry_authors_fix_misread_first_author():
+    corpus = [{"id": "gold", "metadata": {"authors": "Solange Dellaroza; Susanne Betiolli", "year": None,
+                                          "registry": {"authors": "Jorge Sousa; Solange Dellaroza", "year": 2018}}},
+              {"id": "other", "metadata": {"authors": "Hermínia Sichinels; Antonio Carlos Sobral Sousa", "year": 2018}}]
+    assert citations.metadata_match("(SOUSA et al., 2018)", corpus) == ["gold"]
+
+
+def test_fuzzy_title_needs_long_close_titles():
+    assert open_metadata.same_title("Frailty prevalence and aging in Lianyungang: a cross-sectional study",
+                                    "Frailty prevalence and aging in Lianyungang")
+    assert not open_metadata.same_title("Frailty", "Frailty in older adults")

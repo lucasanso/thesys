@@ -7,7 +7,10 @@
 | ext-r1 | Linha de base (metadados sem ano) | 27,4% | — | 0,247 | 0,0% | 39 |
 | ext-r2 | Metadados abertos: ano de 61 dos 69 artigos pelo OpenAlex | 43,3% | 39,2–48,6% | 0,442 | 2,5% | 72 (cascata sem esquema de escopo) |
 | ext-r3 | Correção do esquema da primeira leitura barata | 84,1% | 76,7–91,2% | 0,799 | 6,4% | 0 |
-| ext-r4 | Obra sem ano casa pelo autor quando é a única candidata (R-20) | **86,6%** | 79,7–93,5% | 0,812 | 7,0% | 0 |
+| ext-r4 | Obra sem ano casa pelo autor quando é a única candidata (R-20) | 86,6% | 79,7–93,5% | 0,812 | 7,0% | 0 |
+| ext-r5 | Autores e ano do registro aberto guardados ao lado dos do PDF; prioridade ao primeiro autor em «et al.»; título truncado aceito na busca | **91,1%** | 85,1–96,4% | 0,836 | 4,5% | 0 |
+
+**Sem sobreajuste (ext-r5):** as correções vieram só da leitura dos erros do lado de ajuste e são regras gerais de bibliografia. Ajuste 87,2% → 90,8%; validação, que não foi olhada, 85,4% → 91,7%. Artigo errado caiu de 6,1% para 2,6%. O portão de citações do CI continua passando.
 
 ext-r4 por classe: «sustentada» 79,5%, «contraditória» 75,0%, citação removida 97,7%, sem fonte 100%. Precisão de «sustentada» 0,984 e de «contraditória» 1,000. Fontes inventadas: 0.
 

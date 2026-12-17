@@ -31,6 +31,17 @@ def normalized_title(title):
     return " ".join(re.findall(r"[a-z0-9]+", text))
 
 
+def same_title(found, extracted):
+    """Equal titles, or a title the extractor cut or merged with a subtitle (very close and long enough)."""
+    import difflib
+    a, b = normalized_title(found), normalized_title(extracted)
+    if not a or not b:
+        return False
+    if a == b or (min(len(a), len(b)) >= 40 and (a.startswith(b) or b.startswith(a))):
+        return True
+    return min(len(a), len(b)) >= 30 and difflib.SequenceMatcher(None, a, b).ratio() >= .92
+
+
 def _cached(key):
     with db() as conn:
         conn.execute(SCHEMA)
@@ -94,7 +105,7 @@ def fetch(doi=None, title=None):
             if response.status_code == 200:
                 for work in response.json().get("results", []):
                     candidate = from_openalex(work)
-                    if normalized_title(candidate["title"]) == normalized_title(title):
+                    if same_title(candidate["title"], title):
                         record, source = candidate, "openalex"
                         break
     except (httpx.HTTPError, ValueError, KeyError):
@@ -113,7 +124,7 @@ def complete(metadata, text=""):
     for field in FIELDS:
         if metadata.get(field) and field not in origin:
             origin[field] = "manual" if field in edited else "pdf"
-    if all(metadata.get(field) for field in FIELDS):
+    if all(metadata.get(field) for field in FIELDS) and metadata.get("registry"):
         return {**metadata, "field_origin": origin}
     doi = metadata.get("doi") or next(iter(DOI.findall(text[:6000])), None)
     record, source = fetch(doi=doi.rstrip(".,;)") if doi else None, title=None if doi else metadata.get("title"))
@@ -125,6 +136,9 @@ def complete(metadata, text=""):
             updated[field] = record[field]
             origin[field] = source
     updated["field_origin"] = origin
+    # The registry's authors and year are kept beside the extracted ones: the PDF reader sometimes drops the first
+    # author or reads the affiliations, and citation matching looks at both (citations.author_lists).
+    updated["registry"] = {"authors": record.get("authors") or "", "year": record.get("year"), "source": source}
     return updated
 
 
