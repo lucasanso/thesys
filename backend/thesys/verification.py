@@ -2,7 +2,8 @@
 
 The LLM reading decides first; these checks never invent evidence. They only use the literal quotes already
 accepted, and they
-- turn «sustentada» into «parcial» when the same unit appears in the source with another value;
+- turn «sustentada» into «parcial» when the same unit appears in the source with another value, and into
+  «contraditória» when the NLI model also reads the evidence as a contradiction;
 - flag a verdict that the NLI model reads the other way;
 - settle a reading that ended «indeterminada» with quoted evidence from the cited source, when the numbers and the
   NLI model agree with one of the readings (the largest block of judgment errors in r4: contradictions that ended
@@ -14,6 +15,9 @@ from .db import db, dump
 from .numbers import compare as compare_numbers
 
 CRITICAL = {"contraditória", "não sustentada"}
+# Verdicts a numeric conflict confirmed by the NLI model turns into «contraditória».
+NUMERIC_OVERRIDE = {"sustentada", "parcial", "fora do escopo da fonte"}
+NUMERIC_CONTRADICTION = .5
 
 
 def chunk_text_pairs(ids):
@@ -54,7 +58,15 @@ def note(result, *messages):
 def apply_checks(result, checks):
     """Applies the checks to a conclusive verdict. Returns (result, independent)."""
     verdict = result["verdict"]
-    if checks["conflicts"] and verdict == "sustentada":
+    contradicts = (checks["inference"] or {}).get("contradiction", 0.)
+    if checks["conflicts"] and verdict in NUMERIC_OVERRIDE and contradicts >= NUMERIC_CONTRADICTION:
+        # A value the source reports differently, read as a contradiction by the NLI model too: the claim is wrong,
+        # not partly right (docs 4.2.2: 848 Tese cases, 10 contradictions fixed and no supported claim changed).
+        result = note({**result, "verdict": "contraditória", "model_verdict": result.get("model_verdict", verdict)},
+                      *(f"Valor divergente: a tese informa {item['thesis']} e a fonte {', '.join(item['source'])}."
+                        for item in checks["conflicts"]))
+        verdict = "contraditória"
+    elif checks["conflicts"] and verdict == "sustentada":
         result = note({**result, "verdict": "parcial", "model_verdict": result.get("model_verdict", "sustentada")},
                       *(f"Valor divergente: a tese informa {item['thesis']} e a fonte {', '.join(item['source'])}."
                         for item in checks["conflicts"]))

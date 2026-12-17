@@ -11,7 +11,8 @@ Todos os números deste documento foram medidos nesta análise ou recalculados a
 3. **A Análise profunda, que é o fluxo medido, não usa o NLI nem a checagem numérica.** Os dois recursos existem só no fluxo de auditoria (`judgment.audit_claim`). As contradições que viram «indeterminada» são o maior bloco de erros do julgamento.
 4. **O benchmark interno não tem validação independente.** O corte por índice par e ímpar põe os 40 artigos e as mesmas paráfrases nos dois lados. Os 74,3% de «validação» da `r4` não medem generalização. O intervalo de 95% do acerto geral vai de 68% a 86%.
 5. **O custo está 27 vezes acima da meta.** O julgamento com `sabia-4-thinking` custa cerca de US$ 0,068 por afirmação. Uma tese com 200 afirmações sairia por cerca de US$ 13,70, e a meta RNF-02 é US$ 0,50.
-6. **Os requisitos da nota 10 estão certos na direção e subdimensionados no tamanho.** Para que o limite inferior do intervalo atinja as metas, são precisos cerca de 1.000 casos «sustentada» previstos e 2.400 citações, e não 1.000 casos no total. Também falta uma trilha de treino, que é o que permite usar artigos e teses da internet para melhorar o sistema, além de medi-lo.
+6. **Atualização de 17/12, medida na biblioteca da Tese (seção 4.2.2).** Num conjunto de 997 casos gerado dos 188 artigos, com as citações escritas como a pesquisadora as escreve, o acerto passou de **57,7% para 74,9%** (203 corrigidos e 21 quebrados, p < 0,0001). O ganho vem da resolução de citações: o formato ABNT com «;», o rótulo do nome do arquivo e o DOI como mesma obra, que juntos levam a localização de 55,5% para 96,5%. Também ajuda a regra numérica nas contradições. Melhorar a recuperação (fusão e embeddings) não mudou o acerto final. O maior erro que resta é o julgamento das contradições.
+7. **Os requisitos da nota 10 estão certos na direção e subdimensionados no tamanho.** Para que o limite inferior do intervalo atinja as metas, são precisos cerca de 1.000 casos «sustentada» previstos e 2.400 citações, e não 1.000 casos no total. Também falta uma trilha de treino, que é o que permite usar artigos e teses da internet para melhorar o sistema, além de medi-lo.
 
 ## 2. Arquitetura atual
 
@@ -134,7 +135,159 @@ O julgamento responde por menos de um terço dos erros. Corrigir só o prompt ou
 
 ### 4.2 Recuperação sem LLM
 
-RECUPERACAO_PENDENTE
+Medido em 17/12 com `eval/analise/rag_bench.py` sobre uma cópia do banco, com o código do `develop` em `dcfd37a` e as configurações do `compose.wsl.yaml` (`RAG_ARTICLE_SHORTLIST=1`, `ARTICLE_SHORTLIST=12`, `RERANK_TOP=30`). Nenhuma chamada ao LLM foi feita: as traduções vieram do cache. O trecho-fonte de cada caso é a frase do artigo de onde o caso foi gerado, reencontrada pelos números (achada em 25 de 40 casos no interno e 31 de 43 no externo). Os vetores de consulta são int8 na CPU e foram comparados com a coleção fp16, o que dá uma pequena desvantagem ao canal vetorial. O reranqueador não entrou nesta medição.
+
+**Afirmação sem citação, biblioteca inteira.** Posição do artigo certo, consulta em português (pt) e traduzida (en):
+
+| Canal | Interno (tese, 188 artigos) @1 / @12 | Externo (PMC, 69 artigos) @1 / @12 |
+|---|---|---|
+| BM25 nos trechos, pt | 0,05 / 0,20 | 0,16 / 0,77 |
+| BM25 nos trechos, en | **0,75 / 0,95** | **0,91 / 0,98** |
+| Vetor bge-m3, pt | 0,38 / 0,88 | 0,72 / 0,98 |
+| Vetor bge-m3, en | 0,50 / 0,80 | 0,79 / 0,98 |
+| Lista prévia de 12 artigos (resumos + vetor), pt / en | 0,18 / 0,78 · 0,38 / 0,83 | 0,33 / 0,95 · 0,51 / 0,95 |
+
+| O que chega ao reranqueador (união pt + en, como na produção) | Interno | Externo |
+|---|---|---|
+| Artigo certo entre os 30 candidatos | 35/40 (87,5%) | 43/43 |
+| Artigo certo na lista prévia de alguma das consultas | 36/40 (90%) | 43/43 |
+| Trecho-fonte entre os 30 candidatos | 19/25 (76%) | 29/31 |
+| Trecho-fonte entre os 30 candidatos, sem a lista prévia | 22/25 (88%) | 30/31 |
+
+**Afirmação citada, dentro do artigo citado** (`deep_analysis.evidence_rows`, consulta só em português):
+
+| | Interno | Externo |
+|---|---|---|
+| Contraditória: trecho-fonte nos candidatos / nos 8 primeiros da fusão | 15/17 / 13/17 | 26/26 / 25/26 |
+| Sustentada: trecho-fonte nos candidatos / nos 8 primeiros da fusão | 22/25 / 19/25 | 31/31 / 31/31 |
+
+Leitura:
+
+- Na biblioteca real, **o canal vetorial é o mais fraco**. O BM25 com a consulta traduzida acerta o artigo em primeiro em 75% das vezes, contra 38% a 50% do bge-m3. Mesmo assim, a fusão dá peso 1,6 ao vetor e 1 ao BM25 ([retrieval.py:551](../backend/thesys/retrieval.py#L551)).
+- **A lista prévia por resumos tira o artigo certo de 10% das afirmações sem citação** antes de qualquer modelo olhar. O BM25 dos resumos é o canal mais fraco de todos (0,25 a 0,60 @12).
+- **O caminho citado não usa a tradução.** Em 12% a 24% dos casos do interno, o trecho que contradiz ou sustenta a afirmação não está entre os 8 primeiros. Isso combina com a maior classe de erro de julgamento do `r4` («contraditória» lida como «indeterminada»).
+- A diversificação põe no máximo 2 trechos por artigo na cabeça do reranqueador. Quando o artigo certo chega, o trecho-fonte às vezes fica de fora (76% contra 87,5%).
+- **O externo não mede o problema da tese.** Os PDFs foram gerados do texto e a biblioteca é menor, e lá quase tudo passa. As duas bibliotecas de benchmark só têm negativos fora do tema (frases de geografia e história), que não testam atribuição indevida.
+- **Só a recuperação já limita o acerto no interno a cerca de 88%** nas afirmações sem citação, e as citadas também perdem evidência. Para que 99% seja possível, o trecho-fonte precisa chegar ao juiz em pelo menos 99,5% dos casos.
+
+### 4.2.1 Correções na combinação de canais (17/12)
+
+Variantes medidas com o mesmo `rag_bench.py`, agora com o reranqueador fora e a divisão ajuste/validação por documento de origem. Os números são ajuste / validação.
+
+| Variante | Artigo certo nos candidatos (sem citação) | Trecho-fonte nos candidatos | Trecho-fonte nos 12 primeiros |
+|---|---|---|---|
+| V0 atual (lista prévia por resumos, vetor 1,6) | 14/18 · 21/22 | 10/13 · 9/12 | 10/13 · 9/12 |
+| V1 lista prévia pelo melhor trecho BM25 de cada artigo | 18/18 · 21/22 | 13/13 · 10/12 | 12/13 · 9/12 |
+| **V4 = V1 + pesos iguais (1 e 1)** | **18/18 · 21/22** | **13/13 · 11/12** | **13/13 · 11/12** |
+| V3 sem lista prévia; V5 BM25 1,6; V6 a V8 até 4 trechos por artigo, lista de 20 | sem ganho sobre V4 | | |
+
+Na afirmação citada, passar também a consulta traduzida levou o trecho-fonte aos 8 primeiros em 15/17 contraditórias (antes 13/17) e em 24/25 sustentadas (antes 19/25).
+
+O que mudou no código:
+
+- `retrieval.shortlist` ordena os artigos pelo melhor trecho BM25 (`passage_ranking`), e não mais pelo resumo. O índice de resumos continua disponível com `RAG_SHORTLIST_SOURCE=resumos`. O teto de `ARTICLE_SHORTLIST` subiu para 40.
+- `retrieval.fusion_weights` passou a usar pesos iguais por padrão. Os pesos podem ser ajustados com `RAG_LEXICAL_WEIGHT` e `RAG_SEMANTIC_WEIGHT`, e o limite de trechos por artigo com `RAG_PER_DOCUMENT`.
+- `deep_analysis.evidence_rows` busca com a consulta original e com a traduzida (`judgment.queries`) e funde os resultados pelo maior escore do reranqueador, como a atribuição sem citação já fazia.
+
+**Classificação de ponta a ponta, 140 casos da Tese** (`eval/bench/cases.json`, mesmo LLM e mesma configuração; base = `949a00a`):
+
+| | Base | Correções |
+|---|---|---|
+| Acerto | 80,7% [72,5–88,7] | 83,6% [74,6–91,7] |
+| Acerto contando cópias da mesma obra como um artigo | 82,9% | 85,7% |
+| Contraditória · sem referência · sustentada · sem fonte | 70,0 · 80,0 · 82,5 · 100 | 72,5 · 85,0 · 85,0 · 100 |
+| Artigo errado | 9,5% | 7,6% |
+
+Foram 9 casos corrigidos e 5 piorados. O teste de sinais dá p = 0,42, então 140 casos não bastam para separar os dois. A medição com 848 casos está na seção 4.2.2.
+
+**A biblioteca da Tese também produz erros.** Dos 8 casos de «artigo errado» com as correções, só 1 é erro de recuperação:
+
+- 4 vêm de cópias da mesma obra. Há 7 grupos de duplicatas, achados por DOI igual ou por texto igual. Seis são o mesmo PDF importado duas vezes e um é o original em inglês ao lado da tradução em português. A lista fica em `eval/tese/equivalencias.json`, fora do git.
+- 3 vêm de documentos que não são fonte primária, mas estão cadastrados como artigo: uma tese de doutorado inteira (193 páginas) e o rascunho do próprio texto da tese. Uma tese parafraseia dezenas de artigos e ganha a atribuição deles. Se o texto auditado também estiver na biblioteca, ele confirma a si mesmo.
+
+**Embeddings.** Referência do bge-m3 de produção (vetores fp16 do Qdrant), nas 740 consultas geradas dos artigos da Tese, contando cópias da mesma obra como um artigo:
+
+| Modelo | Artigo de origem @1 / @5 / @12 / @20 (309 sem citação) | Trecho-fonte no artigo @1 / @3 / @8 (431 citadas) |
+|---|---|---|
+| bge-m3 (produção) | 0,583 / 0,812 / 0,887 / 0,922 | 0,573 / 0,812 / 0,942 |
+| Snowflake Arctic-L v2 (int8, CPU) | 0,628 / 0,838 / 0,903 / 0,929 | 0,536 / 0,800 / 0,951 |
+
+O Arctic acha o artigo um pouco melhor e o trecho um pouco pior. As diferenças cabem na margem de cerca de ±2,7 pontos. O Qwen3-Embedding-0.6B não foi medido, porque a exportação ONNX dele pede as entradas de cache de decodificação. Como a seção 4.2.2 mostra que recuperar melhor não muda o acerto final, **trocar o modelo de embeddings não compensa uma reindexação**.
+
+Essa medição isola o canal vetorial. Na produção, o BM25 sobre a consulta traduzida cobre a maior parte do que o vetor perde.
+
+### 4.2.2 Conjunto gerado dos 188 artigos da Tese
+
+`eval/tese/gen.py` (fora do git) gera até 2 frases de resultado por artigo, sempre pelo mesmo procedimento:
+
+- **Sustentada citada:** a frase reescrita pelo `sabiazinho-4`, aceita só se mantém os números e se o NLI dá implicação ≥ 0,85.
+- **Sem referência:** a mesma frase, sem a citação.
+- **Contraditória citada:** a frase com um número trocado, ou com o sentido invertido pelo LLM e NLI de contradição ≥ 0,5.
+- **Sem fonte e fonte não disponível:** frases de artigos do PMC sobre o mesmo tema, que não estão na biblioteca.
+- **Fora do tema:** frases fora do tema da biblioteca.
+
+O conjunto é marcado `circular`, porque o NLI do gerador é o mesmo da verificação.
+
+**v1 (848 casos, citações montadas pelos metadados do PDF):**
+
+| | Base `949a00a` | Correções da busca (4.2.1) |
+|---|---|---|
+| Acerto | 75,1% [71,5–78,9] | 74,4% [70,6–78,3] |
+| Contando cópias da mesma obra como um artigo | 78,1% | 77,4% |
+| Corrigidos · quebrados (pareado) | | 23 · 29 (p = 0,49) |
+
+**As correções da busca não mudam o acerto final.** O trecho-fonte chega mais vezes ao juiz, mas o juiz não decide melhor com ele. Os 2,9 pontos do conjunto de 140 casos eram ruído.
+
+Na base, a contraditória acerta 37% (215 casos). O erro dominante é o artigo certo julgado «parcial» (51), «indeterminada» (32), «sustentada» (22) ou «fora do escopo» (14). Nas contradições por número trocado:
+
+| Sinal independente | Casos | Acerto |
+|---|---|---|
+| Conflito numérico e NLI de contradição ≥ 0,5 | 37 | 70% |
+| Conflito numérico, NLI < 0,5 | 10 | 50% |
+| A checagem nem rodou (citação não ligada, ambígua ou sem evidência) | 47 | 0% |
+| Sem conflito detectado | 96 | 20 a 31% |
+
+Uma parte das contradições do v1 é defeito do gerador. O número trocado às vezes era acessório (chamada de nota colada à palavra, número de tabela, «décadas de 70», denominador de taxa), e aí a frase não contradiz a fonte. O v2 deixa esses números de fora.
+
+**Regra numérica** (`verification.apply_checks`). Se o valor diverge da fonte e o NLI também lê contradição (≥ 0,5), «sustentada», «parcial» ou «fora do escopo» passam a «contraditória». Antes, a divergência só rebaixava «sustentada» a «parcial». Simulada sobre as respostas gravadas (`eval/tese/simulate.py`):
+
+| Rodada | Contraditórias corrigidas | Sustentadas quebradas |
+|---|---|---|
+| Base | 10 | 0 de 216 |
+| Correções da busca | 7 | 0 |
+
+A regra só com NLI (≥ 0,9, sem conflito numérico) corrigiria 32, mas quebraria 8 sustentadas, e ficou de fora. O alarme falso da regra numérica é medido em paráfrases que conservam os números por construção. Em teses reais, arredondamentos e subgrupos podem gerar conflitos falsos, e isso precisa ser medido no corpus R-01.
+
+**Citações.** Os metadados dos PDFs da Tese estão ruins: 43 dos 188 artigos não têm autores, 22 não têm ano, e nenhum passou pelo registro aberto. Às vezes os autores extraídos são só os últimos do artigo. Mas 170 dos 188 arquivos trazem no nome a citação que a pesquisadora usa, como «(Silva et al., 2018) Título do artigo.pdf», e em 62 deles ela difere dos metadados. O v2 cita os artigos por esse rótulo. Resolução de citações sozinha, sem LLM, nos 578 casos citados do v2 (`eval/tese/citations_check.py`):
+
+| | Base | Correções |
+|---|---|---|
+| Ligada ao artigo certo | 321 (55,5%) | 558 (96,5%) |
+| Não localizada | 197 | 2 |
+| Ambígua | 14 | 12 (três pares de obras com o mesmo autor e ano, que sem a bibliografia da tese não dá para separar) |
+| Outro artigo | 46 | 6 |
+
+O que mudou em `citations.py`:
+
+- **`matches_author`** passou a separar os autores da citação por «;». Antes, uma citação ABNT de dois autores, como «(SILVA; COSTA, 2020)», nunca casava, nem com metadados corretos. Com «&» ela casava.
+- **`file_label` e `labeled`** leem o rótulo autor-data do nome do arquivo. `author_lists` e `article_years` passam a considerar esse rótulo junto dos metadados do PDF e do registro aberto.
+- **`same_work`** trata como uma só obra os arquivos com o mesmo DOI, como a tradução ao lado do original, e não só os de mesmo título e ano.
+
+**v2 (997 casos, citações pelo rótulo do arquivo, sem trocar números acessórios), de ponta a ponta:**
+
+| | Base `949a00a` | Todas as correções (busca, citações, regra numérica) |
+|---|---|---|
+| **Acerto** | 57,7% [53,4–62,1] | **74,9% [71,4–78,4]** |
+| Contando cópias da mesma obra como um artigo | 59,5% | 77,7% |
+| Ajuste · validação | 59,5% · 59,4% | 78,3% · 76,6% |
+| Sustentada · contraditória | 51,5% · 19,2% | 90,0% · 44,3% |
+| Sem referência · sem fonte · fonte não disponível | 93,9 · 89,1 · 88,6 | 93,9 · 85,9 · 88,6 |
+| Artigo errado | 13,5% | 6,8% |
+| Corrigidos · quebrados (pareado) | | **203 · 21 (p < 0,0001)** |
+
+Na base, 211 das 578 afirmações citadas não eram ligadas a nenhum artigo, e todas erravam. As ligadas acertavam 79,3% (sustentadas) e 29,5% (contraditórias). As 203 correções são quase todas citações que agora são localizadas: 90 sustentadas e 53 contraditórias que antes davam «fonte não disponível». Ajuste e validação sobem por igual.
+
+O erro que resta é o julgamento das contradições com o artigo certo, que o juiz lê como «parcial» (62), «indeterminada» (32), «sustentada» (31) ou «fora do escopo» (25). É o item 4 da seção 6.5.1.
 
 ### 4.3 Resolução de citações
 
@@ -173,7 +326,7 @@ Tempo por afirmação nas auditorias gravadas no banco (`timings` de cada result
 
 No perfil de CPU, que é o padrão do `compose.yaml`, o reranqueador responde por 85% a 92% do tempo de cada afirmação. O tempo medido inclui a espera na fila única do modelo, disputada por até 16 afirmações simultâneas. Na GPU o problema desaparece, e o tempo passa a ser o do LLM (cerca de 14 s por chamada no `sabia-4-thinking`, menos quando há cache).
 
-NLI_PENDENTE
+O teste do NLI na Análise profunda, previsto aqui, não foi rodado. O commit `7cca6f6` passou a usar o NLI e a checagem numérica nesse fluxo (`thesys.verification`), então o efeito deve ser medido pelo benchmark de casos.
 
 ## 5. Propostas de otimização
 
@@ -298,6 +451,23 @@ Os pontos fortes atuais continuam: evidência literal obrigatória, checkpoints,
 6. **Fase 5 — custo e latência.** Cascata (O-06, T-03); reranqueamento na CPU (O-09). Meta: RNF-01 a RNF-03 no mesmo comando de liberação.
 7. **Fase 6 — escopo do orientador.** Coerência interna (R-50) e aderência ao referencial (R-51), com contradições e definições removidas por construção.
 
+### 6.5.1 Próximos passos depois da medição na Tese (17/12)
+
+As medições das seções 4.2.1 e 4.2.2 mudam a ordem acima. **A recuperação deixou de ser o gargalo.** O que derruba o acerto na biblioteca real é a ligação entre citação e artigo, e depois o julgamento das contradições.
+
+1. **Feito: resolução de citações.** ABNT com «;», rótulo do nome do arquivo, DOI como mesma obra. A localização das citações passou de 55,5% para 96,5%, medida sem LLM.
+2. **Feito: regra numérica.** Corrige de 7 a 10 contraditórias em 848 casos, sem quebrar nenhuma sustentada. O alarme falso precisa ser medido em teses reais (R-01).
+3. **Higiene da biblioteca, no produto:**
+   - avisar, na importação, sobre duplicatas por DOI ou por texto igual (7 grupos na Tese);
+   - marcar teses, dissertações e o próprio texto auditado como fontes secundárias, e preferir a fonte primária na atribuição (8 a 9 casos em 848);
+   - rodar `python -m thesys.open_metadata refresh` na Tese. Isso envia DOIs e títulos ao OpenAlex e ao Crossref e precisa do aval da pesquisadora.
+4. **Julgamento das contradições, o maior erro que resta.** Mesmo com o artigo certo, só 29,5% das contraditórias acertam no v2 da base. O juiz lê um número trocado como «parcial», e a checagem numérica não pega limites de IC nem limiares de p. Caminhos:
+   - pedir ao juiz a comparação explícita de cada número com a fonte;
+   - ampliar `numbers.compare`;
+   - treinar o verificador local (T-02) com contradições geradas de artigos do PMC, e nunca da Tese.
+5. **Memória.** Na rodada de benchmark, o código novo chega a 18,6 GB na partida e estabiliza em 16 GB. O worker de produção tem teto de 17 GB e já fica em cerca de 14 GB ocioso. Medir o pico do worker com o código novo antes de subir para produção.
+6. **Não fazer agora:** trocar o modelo de embeddings ou ajustar mais a fusão (seção 4.2.1).
+
 ### 6.6 Portões
 
 | Portão | Quando | Bloqueia se |
@@ -347,7 +517,8 @@ python eval/analise/retrieval_bench.py eval/bench/cases.json saida.json
 |---|---|---|
 | O-01 Fluxo único: NLI e checagem numérica nos dois fluxos; resgate de indeterminadas quando números e NLI concordam com uma leitura e há evidência literal da fonte citada | Feito | `thesys/verification.py`, `deep_analysis.py`, `judgment.py` |
 | O-02 / T-04 Decisor calibrado (regressão logística sobre os sinais), troca só a confiança | Feito, aguarda treino no ajuste | `thesys/decisor.py`, `DECISOR_MODEL` |
-| O-03 Atribuição em dois estágios: índice de resumos fundido com a agregação vetorial por artigo | Feito, ligado no perfil WSL | `retrieval.shortlist`, `RAG_ARTICLE_SHORTLIST=1` |
+| O-03 Atribuição em dois estágios: lista prévia pelo melhor trecho BM25 de cada artigo (antes, pelo resumo) fundida com a agregação vetorial por artigo | Feito, ligado no perfil WSL | `retrieval.shortlist`, `RAG_ARTICLE_SHORTLIST=1` |
+| Fusão BM25 + vetor com pesos iguais; tradução também na evidência das afirmações citadas | Feito (seção 4.2.1) | `retrieval.fusion_weights`, `deep_analysis.evidence_rows` |
 | O-04 / R-10 Metadados abertos (OpenAlex, Crossref) com cache local e carga offline; nunca sobrescreve campo editado; origem por campo | Feito, ligado no perfil WSL | `thesys/open_metadata.py`, `OPEN_METADATA=1` |
 | R-20 Ano divergente em um, só com candidato único | Feito | `citations.metadata_match` |
 | O-05 Reescrita barata só nas afirmações com retomada | Feito | `extraction.py`, `LLM_REWRITE_CLAIMS=anaphora` |

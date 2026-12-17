@@ -225,25 +225,47 @@ def index_summary(conn, project, document, metadata, pages):
         conn.execute("INSERT INTO article_summaries VALUES (?,?,?)", (document, project, summary))
 
 
+def summary_ranking(conn, project, query, documents, size):
+    count = conn.execute("""SELECT count(*) FROM article_summaries s JOIN documents d ON d.id=s.document
+                            WHERE s.project=? AND d.project=? AND d.status='ready'
+                            AND s.document IN (SELECT value FROM json_each(?))""",
+                         (project, project, dump(documents))).fetchone()[0]
+    if count < len(documents):
+        return None
+    rows = conn.execute("""SELECT s.document FROM article_summaries s JOIN documents d ON d.id=s.document
+                           WHERE article_summaries MATCH ? AND s.project=? AND d.project=? AND d.status='ready'
+                           AND s.document IN (SELECT value FROM json_each(?))
+                           ORDER BY bm25(article_summaries),s.document LIMIT ?""",
+                        (lexical_expression(query), project, project, dump(documents), size)).fetchall()
+    return [row[0] for row in rows]
+
+
+def passage_ranking(conn, project, query, documents, size):
+    """Articles ordered by their best BM25 passage, so the body of the article counts and not only the abstract."""
+    rows = conn.execute("""
+        WITH matches AS MATERIALIZED (
+            SELECT c.document AS document, bm25(lexical) AS relevance FROM lexical JOIN chunks c ON c.id=lexical.id
+            WHERE lexical MATCH ? AND lexical.project=? AND c.document IN (SELECT value FROM json_each(?)))
+        SELECT document FROM matches GROUP BY document ORDER BY min(relevance), document LIMIT ?
+    """, (lexical_expression(query), project, dump(documents), size)).fetchall()
+    return [row[0] for row in rows]
+
+
 def shortlist(project, query, documents):
-    size = env_int("ARTICLE_SHORTLIST", 8, low=5, high=20)
+    size = env_int("ARTICLE_SHORTLIST", 8, low=5, high=40)
     if len(documents) <= size:
         return documents
     with db() as conn:
-        count = conn.execute("""SELECT count(*) FROM article_summaries s JOIN documents d ON d.id=s.document
-                                WHERE s.project=? AND d.project=? AND d.status='ready'
-                                AND s.document IN (SELECT value FROM json_each(?))""",
-                             (project, project, dump(documents))).fetchone()[0]
-        if count < len(documents):
-            return documents
-        rows = conn.execute("""SELECT s.document FROM article_summaries s JOIN documents d ON d.id=s.document
-                               WHERE article_summaries MATCH ? AND s.project=? AND d.project=? AND d.status='ready'
-                               AND s.document IN (SELECT value FROM json_each(?))
-                               ORDER BY bm25(article_summaries),s.document LIMIT ?""",
-                            (lexical_expression(query), project, project, dump(documents), size)).fetchall()
-    lexical = [row[0] for row in rows]
-    # O-03, stage 1 by article: the summary index (lexical) fused by reciprocal rank with the articles that hold the
-    # best vector hits (aggregated per article), so a claim worded differently from the abstract still finds it.
+        if os.environ.get("RAG_SHORTLIST_SOURCE", "trechos") == "resumos":
+            lexical = summary_ranking(conn, project, query, documents, size)
+            if lexical is None:
+                return documents
+        else:
+            # The summary index missed the source article of 40% to 75% of the claims (docs 4.2); the best passage of
+            # each article finds 95% to 100% of them among the first 12 with the translated query.
+            lexical = passage_ranking(conn, project, query, documents, size)
+    # O-03, stage 1 by article: the lexical ranking fused by reciprocal rank with the articles that hold the best
+    # vector hits (aggregated per article), so a claim worded differently from the article still finds it.
     try:
         hits = semantic_hits(project, query, documents, size * 6)
         with db() as conn:
@@ -484,7 +506,23 @@ def rerank_depth():
         return 12
 
 
-def diversify(rows, max_per_document=2):
+def fusion_weights(unrestricted):
+    """Weights of the BM25 and vector rankings in the reciprocal-rank fusion.
+
+    Equal by default: with the translated query BM25 is the strongest channel on the thesis library (source article
+    first in 75% of the claims, against 38% to 50% for bge-m3), and the 1.6 vector weight left the source passage
+    out of the reranker input in 1 of 5 uncited claims (docs 4.2, variant V4)."""
+    def weight(name, default):
+        try:
+            return max(0., float(os.environ.get(name, default)))
+        except ValueError:
+            return default
+    return weight("RAG_LEXICAL_WEIGHT", 1.), weight("RAG_SEMANTIC_WEIGHT", 1.)
+
+
+def diversify(rows, max_per_document=None):
+    if max_per_document is None:
+        max_per_document = env_int("RAG_PER_DOCUMENT", 2, low=1, high=12)
     selected, overflow, seen = [], [], {}
     for row in rows:
         document = row["document"]
@@ -548,7 +586,8 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
             lexical = conn.execute(lexical_query,
                                    (expression, project, int(passage_size is not None), dump(documents), candidate_limit)).fetchall()
         ranked = {}
-        for ids, weight in (([row[0] for row in lexical], 1), (semantic, 1.6 if unrestricted else 1)):
+        lexical_weight, semantic_weight = fusion_weights(unrestricted)
+        for ids, weight in (([row[0] for row in lexical], lexical_weight), (semantic, semantic_weight)):
             for index, item in enumerate(ids):
                 ranked[item] = ranked.get(item, 0) + weight / (60 + index)
         ids = sorted(ranked, key=ranked.get, reverse=True)

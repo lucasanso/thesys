@@ -426,15 +426,44 @@ def entry_documents(text, corpus):
     return sorted(consistent(exact) or consistent(titled) or by_author)
 
 
+FILE_LABEL = re.compile(r"\(([A-ZÀ-Ý][^()]{0,80}?),?\s*((?:19|20)\d\d)[a-z]?\)")
+
+
+def file_label(name):
+    """The researcher's own author-date label in the file name, as in "(Silva et al., 2018) Calf circumference.pdf".
+
+    Returns {"authors", "year"} or None. 170 of the 188 articles of the Tese library are named this way, and in 62 of
+    them the PDF metadata has no authors or other ones (docs/analise-arquitetura-nota-10.md, 4.2.2)."""
+    match = FILE_LABEL.search(name or "")
+    if not match:
+        return None
+    names = re.split(r"\s*(?:,|;|&|\be\b|\band\b)\s*", re.sub(r"(?i)\bet\s*al\b\.?", "", match.group(1)))
+    authors = "; ".join(part.strip(" .") for part in names if len(part.strip(" .")) > 1)
+    return {"authors": authors, "year": match.group(2)} if authors else None
+
+
+def labeled(corpus):
+    """The corpus with each file-name label in its metadata, where article_years and author_lists read it."""
+    items = []
+    for item in corpus:
+        label = file_label(item.get("name"))
+        meta = item.get("metadata") or {}
+        items.append({**item, "metadata": {**meta, "file_label": label}} if label and "file_label" not in meta else item)
+    return items
+
+
 def article_years(meta):
-    """Every year an article can be cited by: the issue year, the online year and the open registry's year."""
-    registry = meta.get("registry") or {}
-    return {str(year) for year in [meta.get("year"), *(meta.get("years") or ()), registry.get("year")] if year}
+    """Every year an article can be cited by: the issue year, the online year, the open registry's year and the
+    year in the file name."""
+    registry, label = meta.get("registry") or {}, meta.get("file_label") or {}
+    return {str(year) for year in [meta.get("year"), *(meta.get("years") or ()), registry.get("year"), label.get("year")]
+            if year}
 
 
 def author_lists(meta):
-    """The extracted author list and, when known, the open registry's (open_metadata)."""
-    lists = [meta.get("authors") or "", (meta.get("registry") or {}).get("authors") or ""]
+    """The extracted author list and, when known, the open registry's (open_metadata) and the file name's."""
+    lists = [meta.get("authors") or "", (meta.get("registry") or {}).get("authors") or "",
+             (meta.get("file_label") or {}).get("authors") or ""]
     return [item for index, item in enumerate(lists) if item and item not in lists[:index]]
 
 
@@ -485,7 +514,8 @@ def author_tokens(text, *, institutional_aliases=True):
 
 def matches_author(citation, authors):
     author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
-    groups = [author_tokens(group) for group in re.split(r"(?i)\s*(?:&|\band\b|\be\b)\s*", author)]
+    # ABNT lists the authors with ";" ("SILVA; COSTA, 2020"): each one is a person, as in strictly_cites.
+    groups = [author_tokens(group) for group in re.split(r"(?i)\s*(?:&|;|\band\b|\be\b)\s*", author)]
     metadata = [author_tokens(group, institutional_aliases=aliases)
                 for group in re.split(r";|\band\b|&", authors) for aliases in (True, False)]
     for group in groups:
@@ -588,7 +618,11 @@ def first_author(citation, ids, corpus):
 
 
 def same_work(ids, corpus):
-    """Two copies of one article (same title and year) are one source: keep either."""
+    """Copies of one article (the same DOI, or the same title and year) are one source: keep either."""
+    dois = {((item["metadata"].get("doi") or "").strip().casefold()) for item in corpus if item["id"] in ids}
+    if len(dois) == 1 and next(iter(dois)):
+        # The same work in two files, as a translation next to the original.
+        return [min(ids)]
     keys = {(normalized_words(item["metadata"].get("title") or "")[:120], str(item["metadata"].get("year")))
             for item in corpus if item["id"] in ids}
     title = next(iter(keys))[0] if len(keys) == 1 else ""
@@ -601,6 +635,7 @@ def resolve_sources(citation, bibliography, corpus, *, choices=None):
 
     Returns the located ids and, for each marker left unresolved, (marker, state, candidate ids)."""
     located, pending = set(), []
+    corpus = labeled(corpus)
     if isinstance(bibliography, str):
         bibliography = bibliography_catalog(bibliography, corpus)
     indices = citation_indices(citation)

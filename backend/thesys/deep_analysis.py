@@ -1,4 +1,5 @@
 """Verify extracted claims against the project's article library."""
+import math
 import os
 
 from .audit import fit, indeterminate, normalize
@@ -6,7 +7,7 @@ from .execution import CLAIM, claim_profile, step
 from .comparison import CAUSAL_CLAIM, compare_batch, find_documented_limit
 from .confidence import estimate_confidence
 from .evidence import NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
-from .judgment import citation_sources, official_reference, unresolved_citation, verify_uncited
+from .judgment import citation_sources, official_reference, queries, unresolved_citation, verify_uncited
 from .llm import Paused, ProviderError, TechnicalFailure, inference_identity
 from .retrieval import query_embedding_scope, retrieve
 from . import decisor, verification
@@ -100,15 +101,27 @@ def analyze_claim(run, claim):
         return indeterminate(claim, "A biblioteca do projeto não tem artigos disponíveis para verificar a afirmação.")
     causal = bool(CAUSAL_CLAIM.search(normalize(claim["quote"])))
 
+    # Most cited articles are in English: the translated query is what BM25 and the reranker match, and without it
+    # the passage that settles the claim was missing from the first 8 in 12% to 24% of the claims (docs 4.2).
+    searches = queries(run, claim, search_query, ids)
+    if causal and len(cited) == 1:
+        searches = [search + " causalidade desenho observacional causal inference observational design" for search in searches]
+
     def evidence_rows(candidate_limit, limit):
-        search = search_query
-        if causal and len(cited) == 1:
-            search += " causalidade desenho observacional causal inference observational design"
-        rows = step("evidencias_recuperadas", [run.get("index_identity"), search, ids, candidate_limit, limit],
-                    lambda: retrieve(run["project"], search, ids, candidate_limit, limit,
-                                     allow_lexical_fallback=True, passage_size=1400))
-        usable = [row for row in rows if not row["review"]]
-        return fit(prioritize_sources(usable) if len(ids) > 1 else usable, budget=6800, query=search)
+        found = {}
+        for search in searches:
+            rows = step("evidencias_recuperadas", [run.get("index_identity"), search, ids, candidate_limit, limit],
+                        lambda: retrieve(run["project"], search, ids, candidate_limit, limit,
+                                         allow_lexical_fallback=True, passage_size=1400))
+            for row in rows:
+                previous = found.get(row["id"])
+                if previous is None or row.get("rerank_score", -math.inf) > previous.get("rerank_score", -math.inf):
+                    found[row["id"]] = row
+        rows = list(found.values())
+        if any("rerank_score" in row for row in rows):
+            rows.sort(key=lambda row: -row.get("rerank_score", -math.inf))
+        usable = [row for row in rows if not row["review"]][:limit]
+        return fit(prioritize_sources(usable) if len(ids) > 1 else usable, budget=6800, query=searches[0])
 
     def settle(evidence, verdicts):
         """Indeterminate after the readings: let the numbers and the NLI model decide, if they agree with a reading."""
