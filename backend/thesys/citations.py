@@ -258,8 +258,12 @@ def secondary(citation):
     return re.split(r"\bapud\b", citation, flags=re.I)[-1].strip()
 
 
+# Letters that Unicode does not decompose: "Baskıcı" is cited as "Baskici", and "Sørensen" as "Sorensen".
+PLAIN_LETTERS = str.maketrans({"ı": "i", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "æ": "ae", "œ": "oe", "þ": "th"})
+
+
 def normalized_words(text):
-    return " ".join(re.findall(r"\w+", normalize(text)))
+    return " ".join(re.findall(r"\w+", normalize(text).translate(PLAIN_LETTERS)))
 
 
 def author_words(text):
@@ -555,8 +559,14 @@ def split_citation(citation):
 
 def author_tokens(text, *, institutional_aliases=True):
     words = author_words(text) if institutional_aliases else normalized_words(text)
-    return [word for word in words.split()
-            if not word.isdecimal() and word not in LINKING_NAMES | NAME_PARTICLES | {"e"}]
+    words = [word for word in words.split() if not word.isdecimal() and word not in LINKING_NAMES | {"e"}]
+    tokens = [word for word in words if word not in NAME_PARTICLES]
+    # "Das" is also a surname: at the end of the name, or before initials alone, it is not a particle.
+    if words and words[-1] in NAME_PARTICLES:
+        tokens.append(words[-1])
+    elif words and words[0] in NAME_PARTICLES and all(len(word) == 1 for word in words[1:]):
+        tokens.append(words[0])
+    return tokens
 
 
 def matches_author(citation, authors):
@@ -580,7 +590,7 @@ PARTICLES = {"et", "al", "de", "da", "do", "dos", "das", "e", "and", "van", "von
 
 def strict_words(text):
     """Whole name words with hyphenated compounds kept intact ("pu-lin", "perez-belmonte")."""
-    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().casefold()
+    plain = unicodedata.normalize("NFKD", (text or "").casefold().translate(PLAIN_LETTERS)).encode("ascii", "ignore").decode()
     return re.findall(r"[a-z]+(?:-[a-z]+)*", plain)
 
 
@@ -630,11 +640,13 @@ def near_works(citation, corpus):
     """Works the citation may mean although its name or year differs a little: the first author shares the surname, or
     part of a compound one, and the year is at most two away. Only the content can tell whether one of them is cited."""
     years = [int(year[:4]) for year in YEAR.findall(secondary(citation))]
-    words = [word for word in strict_words(YEAR.split(secondary(citation), maxsplit=1)[0])
-             if len(word) > 2 and word not in PARTICLES]
+    first = re.split(r"(?i)\s*(?:;|&|\band\b|\be\b|\bet al\b)\s*",
+                     YEAR.split(secondary(citation), maxsplit=1)[0].strip(" ,("))[0]
+    words = [word for word in strict_words(first) if len(word) > 2 and word not in PARTICLES]
     if not years or not words:
         return []
-    cited = {words[0], *(part for part in words[0].split("-") if len(part) > 2)}
+    # The registry may keep one half of a compound surname: "Prabu Kumar" is there as "Archana Kumar".
+    cited = {part for word in words for part in (word, *word.split("-")) if len(part) > 2}
     found = []
     for item in corpus:
         known = [int(year) for year in article_years(item["metadata"])]

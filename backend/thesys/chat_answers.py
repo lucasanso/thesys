@@ -35,6 +35,8 @@ FORM_NOTICE = "Revisão de forma. O conteúdo não foi conferido com a Bibliotec
 MAX_CLAIMS = 8
 GENERAL_ONLY = "Não encontrei esse assunto nos documentos consultados. A explicação a seguir usa conhecimento geral."
 NO_VERIFIED_ANSWER = "Encontrei trechos relacionados, mas não consegui confirmar uma resposta para essa pergunta."
+THIS_ARTICLE = re.compile(r"\b(?:(?:n?est[ea]|d?est[ea]|n?ess[ea]|d?ess[ea]|o|do|no) (?:artigo|estudo|trabalho|texto|documento|pdf)|"
+                          r"(?:this|the) (?:article|paper|study|document|pdf))\b")
 VAGUE = ("Sobre qual assunto você quer saber? Escreva o tema ou cole o trecho da sua tese. Posso responder, sugerir artigos "
          "e mostrar trechos da sua Biblioteca.")
 VAGUE_EN = "Which subject do you want to know about? Write the topic or paste the excerpt of your thesis."
@@ -316,6 +318,10 @@ def answer(project, session, question, language, documents, consent, run_id, mat
         return final_response(f"The consulted Library has {total} documents." if language_code == "en"
                               else f"A Biblioteca consultada tem {total} {'documento' if total == 1 else 'documentos'}.",
                               status="ausente", kept=0, rejected=0)
+    if not ids and not query_terms(query) and len(catalogue) == 1 and THIS_ARTICLE.search(normalize(question)):
+        # With one article in the Library, "this article" names it: its title is the subject of the search.
+        only = next(iter(catalogue.values()))
+        query = f"{only['metadata'].get('title') or only['name']}\nresults conclusion findings"
     if not ids and not query_terms(query) and not author_mention(question, list(catalogue.values())):
         return final_response(VAGUE_EN if language_code == "en" else VAGUE, status="ausente", kept=0, rejected=0)
     intent = intent_for(question, bool(ids))

@@ -93,7 +93,7 @@ TAKES_NUMBER = re.compile(
     r"month|year|grade|type|phase|stage|version|table|figure|group|level|score|covid|idade|de|entre|e|ou|por|com|cerca|"
     r"foi|foram|eram|são|dia|semana|mês|ano|grau|tipo|fase|tabela|figura|grupo|nível|das|dos|os|as|the|these|those|n))$")
 # An article or «into» after the number: nothing is being counted.
-NOT_COUNTED = re.compile(r"(?i)^(?:the|into|an?)\b")
+NOT_COUNTED = re.compile(r"(?i)^(?:the|into|through|as|an?)\b")
 COUNTED = re.compile(r"(?i)^(?:\S+\s+){0,2}?(?:\S{3,}s|men|women|people|children|mice|per|kg|mg|ml|cm|mm|km|min|h|de)\b")
 
 

@@ -162,3 +162,18 @@ def test_http_library_is_loaded_before_the_first_request():
     import sys
     code = "import sys, thesys.llm; assert hasattr(sys.modules['httpx'], 'Timeout')"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_this_article_names_the_only_one_in_the_library(monkeypatch):
+    from thesys import chat_answers
+    works = {"a": {"id": "a", "name": "a.pdf", "metadata": {"title": "Adherence to medication in older adults"}}}
+    searched = []
+    monkeypatch.setattr(chat_answers, "documents_for", lambda project, documents: works)
+    monkeypatch.setattr(chat_answers, "recent_turns", lambda *args: [])
+    monkeypatch.setattr(chat_answers, "material_id_list", lambda *args: [])
+    monkeypatch.setattr(chat_answers, "material_parts", lambda *args: [])
+    monkeypatch.setattr(chat_answers, "preflight", lambda project, query, *args: searched.append(query) or [])
+    ask = lambda: chat_answers.answer("p", "s", "O que este artigo encontrou?", "pt", ["a"], False, "r", [], None)["text"]
+    assert "Sobre qual assunto" not in ask() and "Adherence to medication" in searched[0]
+    works["b"] = {"id": "b", "name": "b.pdf", "metadata": {}}
+    assert "Sobre qual assunto" in ask()
