@@ -47,7 +47,7 @@ export type Finding = {
   citation_diagnostics?: {citation: string; reason: string}[];
   alternative_support?: {verdict: Verdict; evidence: Source[]; citation_reason: string};
   needs_review: boolean; severity: string; assessment: string; numbers_to_review?: string[]; citation_status?: string
-  citation_origin?: CitationOrigin; citation_reason?: string; citation_mention?: string
+  citation_origin?: CitationOrigin; citation_reason?: string; library_match?: 'relacionada' | 'fora da base'; citation_mention?: string
   citation_location?: {page: number; start: number; end: number}
   hallucination_risk?: 'alta' | 'moderada' | null; hallucination_signals?: {code: string; label: string}[]
   extraction_status?: 'localizacao_nao_confirmada' | 'sem_afirmacao' | 'sem_citacao' | 'trecho_original'

@@ -151,7 +151,7 @@ def test_page_layout_survives_a_failed_table_detection(monkeypatch):
 
 def test_shared_models_are_built_once():
     from thesys import retrieval
-    assert hasattr(retrieval.embedding, "cache_info") and hasattr(retrieval.reranker, "cache_info")
+    assert hasattr(retrieval.embedding, "cache_clear") and hasattr(retrieval.reranker, "cache_clear")
 
 
 def test_queries_are_translated_into_each_other_language_of_the_library(monkeypatch):

@@ -26,7 +26,7 @@ NAME = re.compile(r"^[A-ZÀ-ÖØ-Þ][\w.'’\-]+(?:\s+(?:(?:de|da|do|dos|das|van
 CAPTION = re.compile(r"(?im)^\s*(?:(?:tabela|table|quadro)\s+\d+|(?:figura|figure|fig\.)\s*\d+)\b")
 
 
-JUNK_TITLE = re.compile(r"(?i)^(?:microsoft (?:word|powerpoint)|untitled|sem t[ií]tulo|apresenta[cç][aã]o do powerpoint|doi\b)"
+JUNK_TITLE = re.compile(r"(?i)^(?:microsoft (?:word|powerpoint)|untitled|sem t[ií]tulo|contents lists available|apresenta[cç][aã]o do powerpoint|doi\b)"
                         r"|\.(?:indd|docx?|pdf|tex|qxd)\b|\+\+|\d\.\.\d|^\S*_\S*$")
 ROLE = re.compile(r"(?i)^\W*(?:edited by|reviewed by|correspond\w*|citation|academic editor|handling editor|editor)\b")
 NOT_PERSON = re.compile(r"(?i)\b(?:universi\w*|department|departamento|institut\w*|laborat\w+|hospital|school|faculdade|faculty"
@@ -41,7 +41,8 @@ HEADER_WORDS = frozenset("""artigo artículo original article articles review re
     public pública access acesso manuscript author authors autores autor type research pesquisa report relato case
     caso letter carta brief communication comunicação position statement systematic sistemática edição suplementar
     supplement foundation trust international internacional national nacional proceedings conference congress
-    congresso abstract resumo chapter capítulo thesis tese dissertação volume issue número""".split())
+    congresso abstract resumo chapter capítulo thesis tese dissertação volume issue número
+    creative commons license licence attribution recommended citation""".split())
 PARTICLE = frozenset("de da do dos das del la le van der von e y".split())
 SUFFIX = re.compile(r"(?<=[a-zà-ÿ])(?:I{1,3}|IV|VI{0,3}|ID)\b|,?\s+\b(?:PhD|MD|MSc|MS|MPH|BSc|BA|RN|Jr)\b\.?"
                     r"|(?:^|(?<=[\s;,]))[A-G]{2,7}(?=\s)")
@@ -81,7 +82,7 @@ def byline(line):
 
 
 COVER_PAGE = re.compile(r"(?i)see discussions, stats,? and author profiles|researchgate\.net/publication|"
-                        r"\bCITATIONS\s+\d+\s+READS\b|\bREADS\s+\d+\b[^\n]*\bauthors?\b")
+                        r"\bCITATIONS\s+\d+\s+READS\b|\bREADS\s+\d+\b[^\n]*\bauthors?\b|has created a COVID-19 resource cent")
 
 
 def article_metadata(raw, first):
@@ -144,6 +145,8 @@ def article_metadata(raw, first):
     cited_years = sorted({year for group in candidates[:2] for year in group})
     header_doi = DOI.search("\n".join(front))
     embedded = (raw.get("author") or "").strip()
+    # The file's author is often a computer or an editor's login ("Compaq", "petere"): it must be printed on the page.
+    embedded = embedded if any(len(squeeze(word)) >= 3 and squeeze(word) in squeeze(first) for word in embedded.split()) else ""
     embedded = embedded if embedded and not re.search(r"(?i)^(?:unknown|autor|author|admin|microsoft word|desconhecido)$", embedded) else ""
     return {"title": title[:350], "authors": ("; ".join(names) or embedded)[:350],
             "doi": header_doi[0].rstrip(".,;)") if header_doi else None,
@@ -229,7 +232,7 @@ def typeset_byline(page, title):
                 continue
             if not byline(piece):
                 break
-            found.append(piece)
+            found.extend(byline(piece))
         else:
             names.extend(found)
             expected = expected or (size if found else None)
@@ -281,7 +284,7 @@ def embedded_metadata(pdf, first, result):
     if creators and 2 <= len(creators[0].split()) <= 8:
         first_name = re.findall(r"[^\W\d_]+", creators[0])
         if first_name and all(squeeze(w) in page for w in first_name if len(w) >= 3) and any(len(w)>=3 for w in first_name):
-            result["authors"] = "; ".join(filter(None,creators))[:350]
+            result["authors"] = html.unescape("; ".join(filter(None, creators)))[:350]
     return result
 
 

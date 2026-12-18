@@ -899,6 +899,8 @@ function Audits({documents, runs, report, runId, token, choose, back, refreshRep
         <div className="finding-head"><VerdictBadge verdict={row.verdict}/><small>{row.assessment} · gravidade {row.severity}</small>{row.hallucination_risk && <span className={`risk-badge risk-${row.hallucination_risk}`}>Possível alucinação · risco {row.hallucination_risk}</span>}</div>
         {Boolean(row.hallucination_signals?.length) && <ul className="risk-signals" aria-label="Sinais de possível alucinação">{row.hallucination_signals!.map((item) => <li key={item.code}>{item.label}</li>)}</ul>}
         <h3>{row.extraction_status === 'trecho_original' ? 'Análise direta do trecho original' : row.claim}</h3>
+        {row.library_match && <p><strong>Relação com a Biblioteca</strong> {row.library_match === 'relacionada'
+          ? 'A base trata deste assunto' : 'O assunto não aparece na base'}</p>}
         <p><strong>Justificativa</strong> {row.rationale}</p>
         {row.extraction_detail && <p><strong>Extração</strong> {row.extraction_detail}</p>}
         {hasTechnical(row) && hasUnlocated && !row.review && <button className="secondary" disabled={retryingLocations}

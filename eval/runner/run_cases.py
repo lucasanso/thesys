@@ -74,7 +74,7 @@ def main():
                     "error_detail": traceback.format_exc(limit=-3)[-800:]}
         confidence = (result.get("confidence") or {}).get("score")
         return {**case, "doc": expected, "verdict": result.get("verdict"), "status": result.get("citation_status"),
-                "docs": result.get("citation_documents") or [], "origin": result.get("citation_origin"),
+                "docs": result.get("citation_documents") or [], "origin": result.get("citation_origin"), "library_match": result.get("library_match"),
                 "confidence": confidence / 100 if isinstance(confidence, (int, float)) else None,
                 "evidence_pages": [[e.get("document"), e.get("page")] for e in result.get("evidence") or []],
                 # Signals kept for the calibrated decisor (thesys.decisor train).

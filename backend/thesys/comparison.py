@@ -222,10 +222,10 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
     if deep:
         if original_excerpt:
             payload["original_excerpt"] = True
-            revision = f"{run['prompt']}:original-excerpt-5"
+            revision = f"{run['prompt']}:original-excerpt-6"
         else:
             payload["target_excerpt"] = target_excerpt
-            revision = f"{run['prompt']}:evidence-scope-10"
+            revision = f"{run['prompt']}:evidence-scope-11"
     key, cached = cached_response(run["project"], purpose, revision, [payload, rows, second_reading, tiebreak])
     if cached is not None:
         return cached
@@ -262,7 +262,9 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
             "a frase literal com chunk_id em evidence, preservando o idioma. Em scope_checks, julgue separadamente population "
             "(quem foi estudado), measure (o que foi medido e em qual unidade) e conditions (o ensaio e suas condições). "
             "Nesses três campos, use direto se forem comparáveis, parcial se só uma parte for comparável, incompatível se "
-            "forem diferentes, incerto se faltarem detalhes. Nenhum desses campos depende dos valores de resultado. "
+            "forem diferentes, incerto se faltarem detalhes. Muitas afirmações não têm população nem condições: definições, "
+            "conceitos, normas, argumentos, fatos históricos e mecanismos. Se o material não delimita um desses campos, ele "
+            "não restringe a comparação: use direto quando a fonte trata do mesmo objeto. Nenhum desses campos depende dos valores de resultado. "
             "Use percentuais pontuais em result_form somente se ambos os textos informarem um único resultado percentual "
             "exato para a mesma medida e unidade. Use outro para limites, intervalos, metas ou medidas diferentes. "
             "Só depois compare os valores e escolha o verdict. "

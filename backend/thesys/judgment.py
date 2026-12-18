@@ -462,6 +462,18 @@ def score_candidates(query, rows):
             "floor": floor, "candidates": candidates}
 
 
+def library_match(ranking):
+    """Whether the library covers the subject of a claim, apart from whether it confirms it.
+
+    "relacionada": the best passage clears RAG_TOPIC_MIN, so the articles deal with the subject. "fora da base": they
+    do not. Any field: only the relevance of the passages found counts, never a list of subjects."""
+    score = (ranking or {}).get("score")
+    if score is None:
+        return "fora da base"
+    minimum = inference_threshold("RAG_TOPIC_MIN", 0.0) if ranking.get("method") == "reranker" else ranking["minimum"]
+    return "relacionada" if score >= minimum else "fora da base"
+
+
 def no_reference(claim, reason, rows=(), ranking=None):
     related = {}
     for row in rows:
@@ -474,6 +486,7 @@ def no_reference(claim, reason, rows=(), ranking=None):
             "severity": "revisão", "assessment": "pendente", "citation_documents": [],
             "hallucination_risk": None, "hallucination_signals": [],
             "complementary": list(related.values())[:6], "confidence": estimate_confidence(NO_REFERENCE, []),
+            "library_match": library_match(ranking),
             **({"attribution_score": ranking} if ranking else {})}
 
 
@@ -563,7 +576,8 @@ def verify_uncited(run, claim):
               if len(documents) == 1 else
               "Vários artigos tinham relevância próxima; a leitura conjunta encontrou passagem verificável em "
               + ("um deles." if len(attributed) == 1 else f"{len(attributed)} deles."))
-    return {**claim, **result, "citation_status": "sem citação", "citation_origin": "mencao_autoral" if matching else "inferida_rag",
+    return {**claim, **result, "library_match": "relacionada",
+            "citation_status": "sem citação", "citation_origin": "mencao_autoral" if matching else "inferida_rag",
             "citation_reason": reason, "citation_documents": attributed, "attribution_score": ranking,
             "evidence": verified, "recommendation": f"Considere citar {title}, após conferir a passagem.",
             "needs_review": True, "assessment": "fonte sugerida", "severity": "revisão", "complementary": [],
@@ -628,6 +642,7 @@ def unresolved_citation(run, claim, unresolved):
             finding["alternative_support"] = {key: inferred[key] for key in
                                               ("verdict", "citation_origin", "citation_reason", "evidence", "recommendation")}
         finding["complementary"] = inferred.get("complementary", [])
+        finding["library_match"] = inferred.get("library_match", "relacionada")
     return finding
 
 
@@ -663,16 +678,26 @@ def citation_sources(run, citation):
 
 @time_stage("desambiguacao")
 def disambiguate(run, claim, query, candidates):
-    """Judge an ambiguous reference against each candidate and keep the only one that addresses the claim."""
+    """Judge an ambiguous reference against each candidate and keep the only one that addresses the claim.
+
+    Authors with two works in a year are common. The work that supports the sentence wins over one that only touches
+    it, and a candidate without any passage on the subject does not keep the other from being chosen."""
     outcomes = []
     for document in candidates[:3]:
         result, first, _ = evaluate(run, claim, query, [document])
         if result:
             outcomes.append((document, result, first))
+    if len(candidates) > 3:
+        return None
+    found = [item for item in outcomes if item[1]["verdict"] in {"sustentada", "contraditória", "parcial"}]
+    # One work for and another against the sentence is for the author to decide.
+    if len(found) > 1 and any(item[1]["verdict"] == "contraditória" for item in found):
+        return None
+    found = [item for item in found if item[1]["verdict"] == "sustentada"] or found
+    if found:
+        return found[0] if len(found) == 1 else None
     conclusive = [item for item in outcomes if item[1]["verdict"] in CONCLUSIVE]
-    if len(conclusive) == 1 and len(outcomes) == len(candidates):
-        return conclusive[0]
-    return None
+    return conclusive[0] if len(conclusive) == 1 and len(outcomes) == len(candidates) else None
 
 
 LOG = logging.getLogger(__name__)

@@ -90,6 +90,39 @@ def knowledge_support(claim, sources, scores=None):
     return valid
 
 
+# The sentence stays, but says what was checked: the values, not the reading of them.
+NUMBER_ONLY = " (número conferido no trecho)"
+SPELLED = {"1": "one|um|uma|uno", "2": "two|dois|duas|dos", "3": "three|tres", "4": "four|quatro|cuatro", "5": "five|cinco",
+           "6": "six|seis", "7": "seven|sete|siete", "8": "eight|oito|ocho", "9": "nine|nove|nueve", "10": "ten|dez|diez"}
+INTERVAL = re.compile(r"\b(?:ic|ci|intervalo de confianca|confidence interval)\b")
+
+
+def number_support(claim, sources, scores):
+    """Sources where every value of the claim appears together, for a claim the NLI model neither confirms nor denies.
+
+    The local model misses many correct translations of dense sentences (odds ratios, sample sizes), and the right answer
+    was thrown away. A value that is not in the passage, or a passage that denies the claim, still refuses it."""
+    if scores is None or not any(not re.fullmatch(r"(?:19|20)\d\d", number) for number in re.findall(r"\d+(?:[.,]\d+)*", claim)):
+        return []
+    valid = []
+    for alias, row in sources.items():
+        score = scores.get((claim, alias))
+        if not score or score[2] >= .3:
+            continue
+        sentences = list(sentence_parts(readable(row["text"])))
+        for i in range(len(sentences)):
+            window = " ".join(sentences[max(0, i - 1):i + 2])
+            missing, conflicts = compare(claim, window)
+            if INTERVAL.search(normalize(claim)):
+                missing = [value for value in missing if value.replace(" ", "") != "95%"]
+            missing = [value for value in missing if not (
+                value in SPELLED and re.search(rf"\b(?:{SPELLED[value]})\b", normalize(window)))]
+            if not missing and not conflicts and not different_scope(claim, window):
+                valid.append(alias)
+                break
+    return valid
+
+
 def support_scores(pairs, knowledge):
     """Check the whole passage, then shorter premises if irrelevant context obscured the match."""
     passages = {alias: readable(row["text"]) for alias, row in knowledge.items()}
@@ -146,6 +179,9 @@ def verify_answer(text, knowledge, material):
             endings = re.search(r"[.!?]+$", bare)
             kept.append((bare[:endings.start()].rstrip() if endings else bare,
                          valid, endings[0] if endings else "."))
+            continue
+        if references and (valid := number_support(claim, references, scores)):
+            kept.append((re.sub(r" +([.!?])$", r"\1", MARKER.sub("", sentence)).strip().rstrip(".!?"), valid, NUMBER_ONLY + "."))
             continue
         materials = {alias: material[alias] for alias in ids if alias in material}
         attributed = ATTRIBUTION.match(normalize(claim))

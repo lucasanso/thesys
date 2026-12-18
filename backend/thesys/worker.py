@@ -45,8 +45,10 @@ class RocmPdfFailure(Exception):
 def take(table):
     with db() as conn:
         error_code = ",error_code=NULL" if table == "audits" else ""
+        # Each answer reads the turns before it, so a conversation never has two questions running.
+        free = (" AND session NOT IN (SELECT session FROM chat_jobs WHERE status='running')" if table == "chat_jobs" else "")
         record = conn.execute(f"""UPDATE {table} SET status='running',error=NULL{error_code} WHERE id=(
-                               SELECT id FROM {table} WHERE status='queued' ORDER BY created,id LIMIT 1)
+                               SELECT id FROM {table} WHERE status='queued'{free} ORDER BY created,id LIMIT 1)
                                RETURNING *""").fetchone()
         if record and table == "audits":
             transition(conn, record["id"], "running", "segmentacao")
@@ -184,7 +186,7 @@ def ingest(doc):
         metadata, bibliography = enrich(source, doc_id)
         extracted["metadata"].update(metadata)
         if doc["kind"] == "article":
-            first_pages = "\n".join(page["text"][:3000] for page in extracted["pages"][:2])
+            first_pages = "\n".join(page["text"][:12000] for page in extracted["pages"][:2])
             extracted["metadata"] = open_metadata.complete(extracted["metadata"], first_pages)
     else:
         sections = (docx_sections(source) if doc["format"] == "docx"
@@ -687,10 +689,10 @@ def env_release_hours():
 
 
 def chat_loop(stop):
-    """One FIFO consumer shares the audit worker's model queues and provider limits.
+    """A FIFO consumer that shares the audit worker's model queues and provider limits.
 
-    A long audit can occupy the main loop for hours. Never take a second audit here
-    or run a second chat concurrently against the same conversation history.
+    A long audit can occupy the main loop for hours. Never take a second audit here.
+    CHAT_WORKERS consumers answer different conversations at once; take() keeps each conversation in order.
     """
     while not stop.is_set():
         try:
@@ -722,10 +724,12 @@ def work_loop(lane, lock_name, warm=None):
             # Loading the GPU models peaks at several GB per process; two lanes loading at once exceed the container limit.
             warm.wait(300)
         stop = Event()
-        chat = None
+        chats = []
         if lane == "audit":
-            chat = Thread(target=chat_loop, args=(stop,), name="chat", daemon=True)
-            chat.start()
+            chats = [Thread(target=chat_loop, args=(stop,), name=f"chat-{number}", daemon=True)
+                     for number in range(env_int("CHAT_WORKERS", 3, high=8))]
+            for chat in chats:
+                chat.start()
         try:
             last = 0
             while True:
@@ -736,7 +740,7 @@ def work_loop(lane, lock_name, warm=None):
                     time.sleep(1)
         finally:
             stop.set()
-            if chat:
+            for chat in chats:
                 chat.join()
 
 

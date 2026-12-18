@@ -16,7 +16,12 @@ QUANTITY = re.compile(
     r"(%|‰|mg/kg|mg/dl|kg/m²|kg/m2|mg|kg|g|µg|mcg|ml|mL|l|mm|cm|m|km|°c|ºc|h|min|anos|years|dias|days|meses|months|semanas|weeks|"
     r"pacientes|patients|inpatients|participantes|participants|indivíduos|individuals|idosos|elderly|"
     r"estudos|studies|artigos|articles|grupos?|groups?|modelos?(?:\s+estatísticos?)?|(?:statistical\s+)?models?|vezes|times|pontos?|points?|"
-    r"ano|year|day|dia|month|mês|week|semana|nm|kg/m\^2|m/s|cm²|cm2|mmhg|kcal|hz)?(?![\w])", re.I)
+    r"ano|year|day|dia|month|mês|week|semana|nm|kg/m\^2|m/s|cm²|cm2|mmhg|kcal|hz|"
+    # Other fields: money, land, energy, mechanics and the people or bodies counted by education, law and economics.
+    r"reais|dólares|dollars|euros?|hectares?|ha|kg/ha|t/ha|toneladas?|tonnes?|mpa|gpa|kpa|kwh|mwh|kw|mw|kn|m³|m3|km²|km2|"
+    r"habitantes|inhabitants|alunos|estudantes|students|pupils|professores|teachers|escolas|schools|"
+    r"empresas|companies|firms|municípios|municipalities|famílias|families|domicílios|households|"
+    r"processos\s+judiciais|lawsuits|amostras|samples|entrevistas|interviews)?(?![\w])", re.I)
 # A number without a unit takes the statistic written just before it as its unit: "OR 0,58 (IC95% 0,45−0,75)",
 # "hazard ratios de 0,64", "[IC] de 95% 0,41–3,92", "p menores que 0,03". Without it, odds ratios, intervals and p
 # values were never compared (docs 4.2.2).
@@ -39,7 +44,15 @@ UNITS = {"kg/m2": "kg/m²", "ºc": "°c", "mcg": "µg", "ml": "ml", "years": "an
          "year": "anos", "ano": "anos", "day": "dias", "dia": "dias", "month": "meses", "mês": "meses",
          "week": "semanas", "semana": "semanas", "groups": "grupos", "group": "grupos", "grupo": "grupos",
          "models": "modelos", "model": "modelos", "modelo": "modelos", "times": "vezes", "point": "pontos",
-         "points": "pontos", "ponto": "pontos", "kg/m^2": "kg/m²", "cm2": "cm²"}
+         "points": "pontos", "ponto": "pontos", "kg/m^2": "kg/m²", "cm2": "cm²",
+         "dollars": "dólares", "euro": "euros", "hectare": "ha", "hectares": "ha", "tonelada": "toneladas",
+         "tonne": "toneladas", "tonnes": "toneladas", "m3": "m³", "km2": "km²", "inhabitants": "habitantes",
+         "estudantes": "alunos", "students": "alunos", "pupils": "alunos", "teachers": "professores",
+         "schools": "escolas", "companies": "empresas", "firms": "empresas", "municipalities": "municípios",
+         "families": "famílias", "households": "domicílios", "lawsuits": "processos judiciais",
+         "samples": "amostras", "interviews": "entrevistas"}
+# Different words for the people of one sample ("120 alunos" against "120 participants"): the same count matches.
+PEOPLE = {"pacientes", "participantes", "indivíduos", "idosos", "alunos", "professores"}
 PERIOD = re.compile(r"^[-‑–](year|month|day|week)s?\b", re.I)
 AGE = re.compile(r"\b(?:age[d]?|idade de|idades entre)\s*$", re.I)
 AGE_RANGE = re.compile(r"\s*(?:a|e|to|and|[-–])\s*\d+\s*(?:anos|years)\b", re.I)
@@ -107,7 +120,7 @@ def equivalent(left, right):
     other, other_unit, other_written = right
     if unit == other_unit == "%":
         return same(readings(written.rstrip(" %")), readings(other_written.rstrip(" %")))
-    if unit and other_unit and unit != other_unit:
+    if unit and other_unit and unit != other_unit and not {unit, other_unit} <= PEOPLE:
         return False
     if "%" in {unit, other_unit}:
         fraction = other if unit == "%" else values

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import time
 import unicodedata
 
 import httpx
@@ -40,6 +41,52 @@ def same_title(found, extracted):
     if a == b or (min(len(a), len(b)) >= 40 and (a.startswith(b) or b.startswith(a))):
         return True
     return min(len(a), len(b)) >= 30 and difflib.SequenceMatcher(None, a, b).ratio() >= .92
+
+
+def printed_in(title, text):
+    """The registry's title is printed in the document itself, so the record is of this work and not of one it cites."""
+    squeezed = normalized_title(title).replace(" ", "")
+    return len(squeezed) >= 20 and squeezed in normalized_title(text).replace(" ", "")
+
+
+def names_author(record, text):
+    """The record's first author is printed on the first pages. A journal's name read as the title finds other works."""
+    first = normalized_title((record.get("authors") or "").split(";")[0]).split()
+    return bool(first) and max(first, key=len) in normalized_title(text).replace(" ", "")
+
+
+GROUP = re.compile(r"(?i)\b(?:on behalf of|for the|group|panel|consortium|collaborat\w+|investigators|network)\b")
+
+
+def people_first(authors):
+    """A study group listed before the people is not who a citation names."""
+    names = [name.strip() for name in (authors or "").split(";") if name.strip()]
+    return "; ".join(sorted(names, key=lambda name: bool(GROUP.search(name))))
+
+
+def other_work(record, metadata):
+    """Neither the title nor any author agrees with the PDF: a letter's first DOI may be of the article it discusses."""
+    if not metadata.get("authors") or not metadata.get("title") or same_title(record.get("title"), metadata["title"]):
+        return False
+    # Surnames only: two long bylines easily share a given name.
+    registered, extracted = ({name.split()[-1] for name in map(normalized_title, (value or "").split(";")) if name}
+                             for value in (record.get("authors"), metadata["authors"]))
+    return not registered & extracted
+
+
+def printed_doi(text):
+    """The first DOI, also when the line breaks after its slash ("https://doi.org/10.4102/\\ncurationis.v45i1.2261")."""
+    found = DOI.search(re.sub(r"(10\.\d{4,9}/)\s*\n\s*", r"\1", text))
+    return re.split(r"\)?https?:", found[0])[0] if found else None
+
+
+def _get(url, **options):
+    """One polite retry when the registry asks to slow down; a refused search left 1 in 6 articles without a record."""
+    response = httpx.get(url, timeout=8, headers={"User-Agent": "Thesys/0.1 (open metadata)"}, **options)
+    if response.status_code == 429:
+        time.sleep(2)
+        response = httpx.get(url, timeout=8, headers={"User-Agent": "Thesys/0.1 (open metadata)"}, **options)
+    return response
 
 
 def _cached(key):
@@ -89,25 +136,29 @@ def fetch(doi=None, title=None):
     if saved:
         return saved[1], saved[0]
     record, source = None, None
-    headers = {"User-Agent": "Thesys/0.1 (open metadata)"}
     try:
         if doi:
-            response = httpx.get("https://api.openalex.org/works/doi:" + doi, timeout=8, headers=headers)
+            response = _get("https://api.openalex.org/works/doi:" + doi)
             if response.status_code == 200:
                 record, source = from_openalex(response.json()), "openalex"
             else:
-                response = httpx.get("https://api.crossref.org/works/" + doi, timeout=8, headers=headers)
+                response = _get("https://api.crossref.org/works/" + doi)
                 if response.status_code == 200:
                     record, source = from_crossref(response.json()["message"]), "crossref"
         elif title and len(normalized_title(title)) >= 20:
-            response = httpx.get("https://api.openalex.org/works", timeout=8, headers=headers,
-                                 params={"search": title[:300], "per-page": 3})
+            response = _get("https://api.openalex.org/works", params={"search": title[:300], "per-page": 3})
             if response.status_code == 200:
                 for work in response.json().get("results", []):
                     candidate = from_openalex(work)
                     if same_title(candidate["title"], title):
                         record, source = candidate, "openalex"
                         break
+            if not record:
+                response = _get("https://api.crossref.org/works", params={"query.bibliographic": title[:300], "rows": 3})
+                if response.status_code == 200:
+                    record = next((item for item in map(from_crossref, response.json()["message"]["items"])
+                                   if same_title(item["title"], title)), None)
+                    source = "crossref" if record else None
     except (httpx.HTTPError, ValueError, KeyError):
         return None, None
     if record:
@@ -126,15 +177,35 @@ def complete(metadata, text=""):
             origin[field] = "manual" if field in edited else "pdf"
     if all(metadata.get(field) for field in FIELDS) and metadata.get("registry"):
         return {**metadata, "field_origin": origin}
-    doi = metadata.get("doi") or next(iter(DOI.findall(text[:6000])), None)
-    record, source = fetch(doi=doi.rstrip(".,;)") if doi else None, title=None if doi else metadata.get("title"))
+    doi = metadata.get("doi") or printed_doi(text)
+    doi = re.split(r"\)?https?:", doi)[0] if doi else None
+    record, source = fetch(doi=doi.rstrip(".,;)")) if doi else (None, None)
+    head = text[:2500]
+    # Title and first author at the top of the page settle it, even when the PDF reader took the journal's name for the
+    # title and the editor for the author; the work a letter discusses is named further down.
+    if record and other_work(record, metadata) and not (printed_in(record.get("title"), head) and names_author(record, head)):
+        record = None
+    if not record or not (printed_in(record.get("title"), text) or same_title(record.get("title"), metadata.get("title"))):
+        # No record, or the DOI of another work printed on the page: look the article up by its own title.
+        by_title, title_source = fetch(title=metadata.get("title"))
+        if by_title and (not text or names_author(by_title, text)):
+            record, source = by_title, title_source
+        elif record and text and not names_author(record, text):
+            record = None
     if not record:
         return {**metadata, "field_origin": origin}
+    record = {**record, "authors": people_first(record.get("authors"))}
     updated = dict(metadata)
     for field in FIELDS:
         if not updated.get(field) and field not in edited and record.get(field):
             updated[field] = record[field]
             origin[field] = source
+    if printed_in(record.get("title"), text) and names_author(record, text):
+        # The same work for certain: its registered title and byline replace what was guessed from the layout, which
+        # got the first author wrong in 18% of 443 articles. The year stays: print and online years differ.
+        for field in ("title", "authors"):
+            if record.get(field) and field not in edited:
+                updated[field], origin[field] = record[field], source
     updated["field_origin"] = origin
     # The registry's authors and year are kept beside the extracted ones: the PDF reader sometimes drops the first
     # author or reads the affiliations, and citation matching looks at both (citations.author_lists).
@@ -167,7 +238,7 @@ def refresh(project):
     for document, raw in rows:
         metadata = json.loads(raw or "{}")
         with db() as conn:
-            first = conn.execute("SELECT group_concat(substr(text,1,3000), char(10)) FROM pages WHERE document=? AND number<=2",
+            first = conn.execute("SELECT group_concat(substr(text,1,12000), char(10)) FROM pages WHERE document=? AND number<=2",
                                  (document,)).fetchone()[0] or ""
         updated = complete(metadata, first)
         if updated != metadata:

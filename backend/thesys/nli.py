@@ -12,10 +12,10 @@ import json
 import logging
 import os
 import time
-from functools import lru_cache
 
 from .segmentation import sentence_ends
 from .execution import CPU_COUNT, env_int, local_cache, onnx_threads
+from .loading import load_once
 from .model_batches import Batches, onnx_providers
 
 LOG = logging.getLogger(__name__)
@@ -30,7 +30,7 @@ def enabled():
     return bool(os.environ.get("NLI_MODEL"))
 
 
-@lru_cache
+@load_once
 def model():
     import onnxruntime as ort
     from huggingface_hub import hf_hub_download
@@ -87,7 +87,7 @@ def _classify(pairs):
     return output
 
 
-@lru_cache
+@load_once
 def inference_queue():
     return Batches(_classify)
 

@@ -72,6 +72,13 @@ def calibrate(result, confidence):
 def analyze_claim(run, claim):
     """Every exit gets the calibrated confidence (O-02), the uncited and unresolved ones included."""
     result = analyze(run, claim)
+    if (result.get("verdict") in {"indeterminada", OUTSIDE_SCOPE} and result.get("citation_documents")
+            and claim.get("citation_origin") != "herdada"):
+        changed = verification.changed_designator(claim, result, result["citation_documents"])
+        if changed:
+            result = {key: value for key, value in result.items() if key not in {"confidence", "reason_code", "readings"}}
+            result = {**result, **changed, "severity": "alta", "assessment": "análise assistida",
+                      "confidence": estimate_confidence("contraditória", changed["evidence"], cited=True)}
     confidence = result.get("confidence") or {}
     if confidence.get("method") == "decisor-calibrado" or result.get("verdict") == "indeterminada":
         return result
@@ -152,8 +159,10 @@ def deep_cited(run, claim, search_query, cited, unresolved, *, chosen):
         uses_citation = any(item["document"] in cited for item in result["evidence"])
         return weigh_evidence(result, uses_citation)
 
-    verified_limit = {}
-    if not original_excerpt and causal and len(cited) == 1:
+    # A sentence the source has word for word needs no reading; an inherited citation may not be of this sentence.
+    verified_limit = (verification.copied_sentence(run["project"], claim["quote"], cited, citation) or {}
+                      if claim.get("citation_origin") != "herdada" else {})
+    if not verified_limit and not original_excerpt and causal and len(cited) == 1:
         for row in rows:
             limit = find_documented_limit(query, claim["quote"], row)
             if limit.get("explicit_limitation"):
@@ -229,6 +238,14 @@ def deep_cited(run, claim, search_query, cited, unresolved, *, chosen):
         concluded = [item.get("read_verdict") or item["verdict"] for item in (first, judgment)]
         settled = settle(judgment["evidence"], [verdict for verdict in concluded if verdict != "indeterminada"])
         if not settled:
+            if (cited and not unresolved and not judgment["evidence"]
+                    and first["scope_match"] == judgment["scope_match"] == "incompatível"):
+                # Every reading, the deep search included, found the cited source to be about something else. Nothing
+                # can be quoted to show an absence, and for lack of a quote the finding was reported as a doubt.
+                reason = ("As passagens encontradas na fonte citada tratam de outro assunto. Confira se a referência é desta "
+                          "frase e se a obra localizada é a citada. ")
+                return {**indeterminate(claim, reason + judgment["rationale"]), "verdict": OUTSIDE_SCOPE,
+                        "scope_match": "incompatível", "library_match": "relacionada"}
             return {**indeterminate(claim, judgment["rationale"]), "evidence": judgment["evidence"],
                     "scope_match": judgment["scope_match"]}
         judgment = settled

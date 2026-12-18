@@ -1,8 +1,10 @@
 """Answer from the project library, with session material as the object of the question."""
 import json
 import logging
+import os
 import re
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from collections import Counter
@@ -10,9 +12,10 @@ from collections import Counter
 from . import telemetry
 from .audit import draft_claims
 from .chat_grounding import BRACKET, MARKER, factual_text, form_edit_valid, sentence_parts, verify_answer
-from .chat_retrieval import (FOLLOW_UP, documents_for, evidence_budget, intent_for, material_excerpts, material_id_list,
-                             material_parts, prioritized, query_terms, query_text, relevant_rows)
-from .citations import institution_scope
+from .chat_retrieval import (COUNT, FOLLOW_UP, REPHRASE, documents_for, evidence_budget, intent_for, lead_documents,
+                             material_excerpts, material_id_list, material_parts, prioritized, query_terms, query_text,
+                             relevant_rows)
+from .citations import author_mention, institution_scope
 from .db import CHAT_RETENTION, db, dump
 from .evidence import normalize, quote_span
 from .judgment import citation_sources, evaluate, queries, verify_uncited
@@ -22,7 +25,7 @@ from .retrieval import query_embedding_scope, readable
 from .segmentation import excerpt_spans
 
 LOG = logging.getLogger(__name__)
-CHAT_REVISION = "chat-grounded-5"
+CHAT_REVISION = "chat-grounded-6"
 GREETING = re.compile(r"(?:oi|ola|bom dia|boa tarde|boa noite|hey|hello|hi)[,!.? ]*"
                       r"(?:(?:voce )?pode me ajudar|tudo bem|can you help me)?[!.? ]*")
 NO_LIBRARY = "Não encontrei esse assunto nos documentos da sua Biblioteca. Importe artigos sobre o tema ou reformule a pergunta."
@@ -32,6 +35,9 @@ FORM_NOTICE = "Revisão de forma. O conteúdo não foi conferido com a Bibliotec
 MAX_CLAIMS = 8
 GENERAL_ONLY = "Não encontrei esse assunto nos documentos consultados. A explicação a seguir usa conhecimento geral."
 NO_VERIFIED_ANSWER = "Encontrei trechos relacionados, mas não consegui confirmar uma resposta para essa pergunta."
+VAGUE = ("Sobre qual assunto você quer saber? Escreva o tema ou cole o trecho da sua tese. Posso responder, sugerir artigos "
+         "e mostrar trechos da sua Biblioteca.")
+VAGUE_EN = "Which subject do you want to know about? Write the topic or paste the excerpt of your thesis."
 TECHNICAL = "Não foi possível consultar a Biblioteca. Tente novamente em instantes."
 
 INSTRUCTION = (
@@ -151,6 +157,20 @@ def verified_result(kept, rejected, coverage, knowledge, material, catalogue, *,
                           removed_chars=removed, checked_chars=length)
 
 
+def byline(source):
+    authors = source.get("authors") or ""
+    authors = "; ".join(authors) if isinstance(authors, list) else authors
+    names = [name.strip() for name in authors.split(";") if name.strip()]
+    written = names[0] + " et al." if len(names) > 2 else "; ".join(names)
+    details = ", ".join(str(value) for value in (written, source.get("year")) if value)
+    return f" ({details})" if details else ""
+
+
+def shown(quote):
+    """The article's own reference numbers look like the markers of this answer, so they are shown in parentheses."""
+    return re.sub(r"\[([\d\s,;–-]+)\]", r"(\1)", " ".join(quote.split()))
+
+
 def local_answer(intent, rows, catalogue, query=""):
     markers, selected = [], []
     terms = query_terms(query)
@@ -168,9 +188,12 @@ def local_answer(intent, rows, catalogue, query=""):
         if len(markers) >= 5:
             break
     if intent == "listar_fontes":
-        text = "Localizei estas publicações na Biblioteca. " + " ".join(f'[{source["id"]}]' for source in markers)
+        # Each suggestion says what it supports, in the article's own words, so it can be accepted or refused.
+        text = "Artigos da sua Biblioteca relacionados ao pedido, do mais para o menos relevante.\n" + "\n".join(
+            f'{source["title"]}{byline(source)}. Trecho que justifica a sugestão: «{shown(source["quote"])}» '
+            f'[{source["id"]}].' for source in markers)
     else:
-        text = "\n".join(f'«{row["quote"]}» [{row["id"]}].' for row in markers)
+        text = "\n".join(f'«{shown(row["quote"])}» [{row["id"]}].' for row in markers)
     return final_response(text, status="completa" if intent in {"listar_fontes", "mostrar_trechos"} else "parcial",
                           sources=markers, kept=len(markers), rejected=0)
 
@@ -267,7 +290,9 @@ def answer_chat(project, session, question, language, documents, consent, run_id
         except Paused as reason:
             result = final_response(str(reason), status="indisponivel")
         except Exception as error:
-            LOG.error("Falha ao responder no chat id=%s type=%s", run_id, type(error).__name__)
+            # Where it failed, without the message: it can carry the question or the text of an article.
+            frames = [f"{os.path.basename(frame.filename)}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__)[-4:]]
+            LOG.error("Falha ao responder no chat id=%s type=%s em=%s", run_id, type(error).__name__, " > ".join(frames))
             result = final_response(TECHNICAL, status="indisponivel")
     LOG.info("Chat %s", dump({"run_id": run_id, "coverage": result["coverage"],
                              "seconds": round(time.perf_counter() - start, 3), **result["verification"],
@@ -286,6 +311,13 @@ def answer(project, session, question, language, documents, consent, run_id, mat
     history = recent_turns(project, session, history_before)
     query = query_text(question, history)
     ids = material_id_list(project, session, materials)
+    if COUNT.search(normalize(question)):
+        total = len(catalogue)
+        return final_response(f"The consulted Library has {total} documents." if language_code == "en"
+                              else f"A Biblioteca consultada tem {total} {'documento' if total == 1 else 'documentos'}.",
+                              status="ausente", kept=0, rejected=0)
+    if not ids and not query_terms(query) and not author_mention(question, list(catalogue.values())):
+        return final_response(VAGUE_EN if language_code == "en" else VAGUE, status="ausente", kept=0, rejected=0)
     intent = intent_for(question, bool(ids))
     parts = material_parts(project, session, ids)
     selected = material_excerpts(parts, query, preserve_order=intent == "revisar_forma")
@@ -341,17 +373,28 @@ def answer(project, session, question, language, documents, consent, run_id, mat
     if configured and intent == "revisar_material" and selected:
         findings, limited = review_material(run, parts, selected, catalogue, groups, preferred)
     limit = 12 if intent in {"comparar", "revisar_material", "listar_fontes"} else 8
-    knowledge = {str(number): row for number, row in enumerate(evidence_budget(groups, limit), 1)}
+    budget = {}
+    if intent == "explicar" and configured and not source_material and any(groups):
+        leads = lead_documents(groups)
+        groups.extend(relevant_rows(project, query, catalogue, preferred, focus=[document]) for document in leads)
+        limit, budget = 12, {"leads": leads, "bytes_limit": 12600}
+    knowledge = {str(number): row for number, row in enumerate(evidence_budget(groups, limit, **budget), 1)}
     if not knowledge and not configured:
         return final_response(uncovered(selected), status="ausente", kept=0, rejected=0)
-    if knowledge and intent in {"listar_fontes", "mostrar_trechos"}:
+    if intent in {"listar_fontes", "mostrar_trechos"}:
+        if not knowledge:
+            # A model would fill the gap with references from memory. Only articles of the library can be suggested.
+            topics = topics_for([{"text": query}])
+            missing = f" Para cobrir essa lacuna, importe estudos sobre: {topics}." if topics else ""
+            return final_response("Nenhum artigo da Biblioteca trata desse assunto com relevância suficiente." + missing,
+                                  status="ausente", kept=0, rejected=0)
         return local_answer(intent, knowledge, catalogue, query)
     if not configured:
         result = local_answer(intent, knowledge, catalogue, query)
         result["text"] = "Trechos da Biblioteca para conferência. A síntese requer um modelo configurado e seu consentimento.\n" + result["text"]
         return result
 
-    contextual = FOLLOW_UP.search(normalize(question)) or re.search(
+    contextual = FOLLOW_UP.search(normalize(question)) or REPHRASE.search(normalize(question)) or re.search(
         r"\b(?:continue|refaca|repita|reformule|explique melhor|mais detalhes|anterior|acima|citad[oa]s?|"
         r"voce (?:disse|falou|mencionou)|resuma|simplifique|ele|ela|eles|elas|deles|delas|nele|nela|"
         r"them|previous|above|elaborate|simplify)\b", normalize(question))
@@ -442,20 +485,27 @@ def needs_retry(raw, kept, rejected):
     return not kept or first in failed or len(failed) >= 2 * len(kept)
 
 
+BACKWARD = re.compile(r"(?:ess[ea]s?|est[ea]s?|isso|isto|portanto|assim|logo|this|these|that|therefore|thus)\b")
+
+
 def in_order(text, kept, rejected):
     """Keep uncited explanations in order and remove claims whose evidence failed verification."""
-    kept, rejected, ordered = list(kept), list(rejected), []
+    kept, rejected, ordered, removed = list(kept), list(rejected), [], False
     for sentence in sentence_parts(text):
         if sentence in rejected:
             rejected.remove(sentence)
             if miscited([sentence]):
+                removed = True
                 continue
+            if removed and BACKWARD.match(normalize(sentence)):
+                continue  # it explains the sentence that was removed
             bare = re.sub(r"\s+([.!?,;:])", r"\1", MARKER.sub("", sentence)).strip()
             endings = re.search(r"[.!?]+$", bare)
             if bare.strip(" .!?"):
                 ordered.append((bare[:endings.start()].rstrip() if endings else bare, [], endings[0] if endings else "."))
         elif kept:
             ordered.append(kept.pop(0))
+            removed = False
     return ordered + kept
 
 

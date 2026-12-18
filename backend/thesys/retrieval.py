@@ -6,13 +6,14 @@ import time
 from collections import OrderedDict
 import unicodedata
 from hashlib import sha256
-from functools import lru_cache, wraps
+from functools import wraps
 from contextvars import ContextVar
 
 from .db import db, dump
 from .llm import Paused
 from . import telemetry
 from .execution import CLAIM, CPU_COUNT, claim_profile, env_int, local_cache, save_terminal
+from .loading import load_once
 from .model_batches import Batches, fixed_shapes, onnx_providers
 
 LOG = logging.getLogger(__name__)
@@ -253,7 +254,7 @@ def chunks(pages):
             in_references = True
 
 
-@lru_cache
+@load_once
 def vector_client():
     from qdrant_client import QdrantClient
     return QdrantClient(os.environ["QDRANT_URL"], timeout=10, trust_env=False)
@@ -265,7 +266,7 @@ def shared_threads():
     return env_int("MODEL_THREADS", CPU_COUNT, high=CPU_COUNT)
 
 
-@lru_cache
+@load_once
 def embedding():
     from fastembed import TextEmbedding
     from fastembed.common.model_description import ModelSource, PoolingType
@@ -460,7 +461,7 @@ def query_embedding_scope(func):
     return scoped
 
 
-@lru_cache
+@load_once
 def embed_queue():
     def embed(queries):
         encoder = embedding()
@@ -503,7 +504,7 @@ def semantic_hits(project, query, documents, limit):
     return [(str(hit.id), float(hit.score)) for hit in hits]
 
 
-@lru_cache
+@load_once
 def reranker():
     from fastembed.rerank.cross_encoder import TextCrossEncoder
     from fastembed.common.model_description import ModelSource
@@ -539,7 +540,7 @@ _SCORES_LOCK = threading.Lock()
 SCORE_CACHE_SIZE = 20000
 
 
-@lru_cache
+@load_once
 def rerank_queue():
     def score(items):
         groups = {}
