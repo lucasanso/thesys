@@ -199,7 +199,7 @@ def check(url, chromium, artifacts=None, axe=None, firefox=False):
                     menu.click()
                 expect(page.get_by_label('Texto para análise')).to_be_visible()
                 verify('chat-fontes')
-                switch('Fechar fontes')
+                switch('Fechar material para análise')
                 expect(page.get_by_role('button', name='Material para análise', exact=True)).to_be_focused()
                 expect(page.get_by_label('Texto para análise')).to_have_count(0)
                 switch('Conversas anteriores')

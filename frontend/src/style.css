@@ -337,7 +337,8 @@ dialog blockquote, .text-preview { padding: 12px 16px; white-space: pre-wrap; ov
 }
 @media (max-width: 625px) {
   .workspace { grid-template-columns: minmax(0, 1fr); }
-  .workspace-chat { grid-template-rows: auto minmax(0, 1fr); }
+  /* The stacked menu leaves no room for the conversation on short phones: the page scrolls instead. */
+  .workspace-chat { height: max(100dvh, 680px); grid-template-rows: auto minmax(0, 1fr); }
   .sidebar { position: static; height: auto; padding: 12px; display: grid; grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "brand session" "project project" "navigation navigation" "legend legend"; gap: 10px; }
   .brand { grid-area: brand; margin: 0; gap: 8px; }
@@ -353,6 +354,7 @@ dialog blockquote, .text-preview { padding: 12px 16px; white-space: pre-wrap; ov
   nav button svg { width: 15px; }
   .analysis-legend { grid-area: legend; margin: 0; padding: 7px 6px 0; }
   .analysis-legend dl { max-height: min(28dvh, 190px); overflow: auto; }
+  .workspace-chat .analysis-legend { display: none; }
   .sidebar-bottom { grid-area: session; display: flex; align-items: center; gap: 3px; margin: 0;
     padding: 0; border: 0; font-size: 12px; }
   .sidebar-bottom button { padding: 6px; }
