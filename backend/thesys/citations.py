@@ -626,6 +626,28 @@ def metadata_match(citation, corpus):
     return undated if len(undated) == 1 and not close else []
 
 
+def near_works(citation, corpus):
+    """Works the citation may mean although its name or year differs a little: the first author shares the surname, or
+    part of a compound one, and the year is at most two away. Only the content can tell whether one of them is cited."""
+    years = [int(year[:4]) for year in YEAR.findall(secondary(citation))]
+    words = [word for word in strict_words(YEAR.split(secondary(citation), maxsplit=1)[0])
+             if len(word) > 2 and word not in PARTICLES]
+    if not years or not words:
+        return []
+    cited = {words[0], *(part for part in words[0].split("-") if len(part) > 2)}
+    found = []
+    for item in corpus:
+        known = [int(year) for year in article_years(item["metadata"])]
+        if known and min(abs(year - other) for year in known for other in years) > 2:
+            continue
+        for authors in author_lists(item["metadata"]):
+            lead = strict_words(re.split(r";|\band\b|&", authors)[0])
+            if cited & {part for word in lead for part in (word, *word.split("-"))}:
+                found.append(item["id"])
+                break
+    return found
+
+
 def narrow(citation, ids, corpus):
     """Choose among same-surname, same-year candidates using co-authors and the cited initial."""
     raw = YEAR.sub("", secondary(citation))

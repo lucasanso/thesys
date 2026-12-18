@@ -106,7 +106,9 @@ def deep_cited(run, claim, search_query, cited, unresolved, *, chosen):
                 "claim": quote if claim["claim"] == claim["quote"] else extension.without_line_numbers(claim["claim"], cited)}
     rows = []
     result = read_source(run, read, search_query, cited, unresolved, chosen=chosen, collected=rows)
-    if (result["verdict"] in {"indeterminada", OUTSIDE_SCOPE} and len(cited) == 1 and not chosen
+    # A text that says it goes beyond the cases studied is read again even when the readings found it supported.
+    overreach = result["verdict"] == "sustentada" and extension.WIDENING.search(quote)
+    if ((result["verdict"] in {"indeterminada", OUTSIDE_SCOPE} or overreach) and len(cited) == 1 and not chosen
             and claim.get("citation_origin") != "herdada"):
         widened = extension.extended_finding(run, read, rows)
         if widened:
@@ -119,6 +121,11 @@ def deep_cited(run, claim, search_query, cited, unresolved, *, chosen):
             if names:
                 result = {**result, "verdict": OUTSIDE_SCOPE, "scope_match": "incompatível",
                           "rationale": f"A fonte citada nunca menciona {', '.join(names)}. Confira se a referência é desta frase."}
+            elif not result.get("evidence") and not unresolved:
+                # The deep search reread the source and no reading could quote a passage about the claim.
+                result = {**result, "verdict": OUTSIDE_SCOPE, "library_match": "relacionada",
+                          "rationale": "A busca não encontrou na fonte citada nenhuma passagem que trate desta afirmação. "
+                                       f"Confira se a referência é desta frase. {result.get('rationale') or ''}".strip()}
     return {**result, "quote": claim["quote"], "claim": claim["claim"]}
 
 
@@ -284,6 +291,8 @@ def read_source(run, claim, search_query, cited, unresolved, *, chosen, collecte
     missing_information = [*judgment["missing_information"], *(f"{marker}: referência {state}" for marker, state, _ in unresolved)]
     if chosen:
         missing_information.append("Referência ambígua. Confira a fonte selecionada pelo conteúdo.")
+    if claim.get("source_note"):
+        missing_information.append(claim["source_note"])
     requires_review = bool(judgment["needs_review"] or missing_information or (used and not used_citation))
     complementary = {row["document"]: {key: row[key] for key in ("document", "name", "page", "format")}
                      for row in rows if row["document"] not in used}

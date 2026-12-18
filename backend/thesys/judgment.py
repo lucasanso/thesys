@@ -9,7 +9,7 @@ from functools import wraps
 from pydantic import ValidationError
 
 from .citations import (article_years, bibliography_author, bibliography_catalog, citation_diagnostic, institutions_in,
-                        mentioned_sources, matches_author, printed_byline, references, resolve_sources, YEAR)
+                        mentioned_sources, matches_author, near_works, printed_byline, references, resolve_sources, YEAR)
 from .comparison import compare_batch
 from .confidence import estimate_confidence
 from .findings import indeterminate
@@ -676,6 +676,53 @@ def citation_sources(run, citation):
     return step("fonte_resolvida", marker, resolve)
 
 
+NEAR_CANDIDATES = 12
+CLEAR_LEAD = 1.0
+# A work found under another year or spelling needs the content itself: in three sets of cases the works that were not
+# the cited one stayed below 0, and the cited ones scored 4 or more.
+NEAR_SCORE, NEAR_LEAD = 2.0, 2.0
+
+
+@time_stage("desambiguacao")
+def content_ranking(run, claim, query, candidates):
+    """Candidate works by the best passage each has on the claim: [(score, document)], empty without the reranker."""
+    ranking = []
+    for document in candidates:
+        rows = cited_passages(run, queries(run, claim, query, [document]), [document], 20, 8, search=retrieve,
+                              passage_size=1400)
+        scores = [row["rerank_score"] for row in rows if row.get("rerank_score") is not None]
+        if rows and not scores:
+            return []
+        if scores:
+            ranking.append((max(scores), document))
+    return sorted(ranking, reverse=True)
+
+
+def route_by_content(run, claim, query, unresolved):
+    """The works to read when author and year do not settle the citation: (ids, note, confirmed only by the reading)."""
+    if len(unresolved) != 1:
+        return [], "", False
+    marker, state, candidates = unresolved[0]
+    if state == "ambígua":
+        ranking = content_ranking(run, claim, query, candidates[:NEAR_CANDIDATES]) if len(candidates) <= NEAR_CANDIDATES else []
+        if not ranking:
+            return [], "", False
+        best = ranking[0][0]
+        close = [document for score, document in ranking if best - score < CLEAR_LEAD]
+        if len(close) > 1 and (best <= 0 or len(close) > 2):
+            return [], "", False
+        return close, "Referência ambígua. Confira a fonte selecionada pelo conteúdo.", False
+    catalog = run.get("bibliography_entries")
+    if catalog is None:
+        catalog = bibliography_catalog(run.get("bibliography", ""), run["corpus"])
+    if references(marker, catalog):
+        return [], "", False  # the thesis says which work it is, and the library does not have it
+    ranking = content_ranking(run, claim, query, near_works(marker, run["corpus"])[:NEAR_CANDIDATES])
+    if ranking and ranking[0][0] >= NEAR_SCORE and (len(ranking) == 1 or ranking[0][0] - ranking[1][0] >= NEAR_LEAD):
+        return [ranking[0][1]], "Autor ou ano da citação difere do cadastro. Confira a fonte selecionada pelo conteúdo.", True
+    return [], "", False
+
+
 @time_stage("desambiguacao")
 def disambiguate(run, claim, query, candidates):
     """Judge an ambiguous reference against each candidate and keep the only one that addresses the claim.
@@ -735,6 +782,14 @@ def verify_claim(run, claim, *, read_cited):
     query = claim["claim"] if claim["claim"] == claim["quote"] else claim["claim"] + "\n" + claim["quote"]
     chosen = None
     if not ids:
+        routed, reason, tentative = route_by_content(run, claim, query, unresolved)
+        if routed:
+            found = {**claim, "citation_status": "desambiguada", "citation_documents": routed, "source_note": reason}
+            result = read_cited(run, found, query, routed, [], chosen=None)
+            result.pop("source_note", None)
+            if not tentative or result["verdict"] not in {"indeterminada", OUTSIDE_SCOPE}:
+                return result
+            return unresolved_citation(run, claim, unresolved)
         candidates = list(dict.fromkeys(item for _, state, found in unresolved if state == "ambígua" for item in found))
         if len(unresolved) == 1 and 1 <= len(candidates) <= 3:
             chosen = disambiguate(run, claim, query, candidates)
@@ -754,6 +809,8 @@ def audit_cited(run, claim, query, ids, unresolved, *, chosen):
         result, first, failure = evaluate(run, claim, query, ids)
         if result is None:
             return indeterminate(claim, *failure)
+    if claim.get("source_note"):
+        result = note(result, claim["source_note"])
     if unresolved:
         result = note(result, *(f"{marker}: referência {state}" for marker, state, _ in unresolved))
     if claim.get("citation_link") == "fim do parágrafo" and result["verdict"] in CRITICAL | {OUTSIDE_SCOPE}:

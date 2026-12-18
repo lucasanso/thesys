@@ -17,23 +17,33 @@ from .evidence import Quote, literal_evidence
 from .llm import STRING, InvalidJSON, Refused, Truncated, cached_response, call, object_schema, save_response
 from .retrieval import readable
 
-REVISION = "extension-2"
+REVISION = "extension-3"
 CONFIRMED = .5
-STARTS = ("sim", "não")
+# Wording that takes a finding beyond the cases studied.
+WIDENING = re.compile(
+    r"(?i)\b(?:n[ãa]o (?:apenas|somente|(?:se|deve\w*|pode\w*|est\w+|\w+ se)(?: \w+){0,2} (?:restring|restrit|limit)\w*|"
+    r"(?:se )?(?:restring|limit)\w+)|extrapol\w+|estend\w+|generaliz\w+|independentemente d\w+|(?:em|a) qua(?:lquer|isquer)|"
+    r"mais ampl\w+|(?:can|could|may|might) be (?:extended|generali[sz]ed|extrapolated)|regardless of|"
+    r"not (?:limited|restricted) to)\b")
+WIDENS = "estende"
+RELATIONS = (WIDENS, "repete", "contraria", "afirma causa", "outro assunto")
 INSTRUCTION = (
     "Uma frase de tese pode partir de um resultado da fonte e estendê-lo a mais pessoas, lugares, condições, métodos ou "
     "objetos do que a fonte estudou. Decida se material faz isso, nesta ordem. "
-    "1. Em finding, escreva em uma frase completa e em português o resultado de sources mais próximo do que material "
-    "afirma, só com a população, o objeto e as condições que sources estudou. Em quote, copie a frase literal de sources "
-    "que afirma esse resultado, com seu chunk_id, sem traduzir. "
-    "2. Em extension, escreva para o que material estende esse resultado além do que sources estudou. Deixe vazio se "
-    "material não estende nada ou se apenas repete, resume ou detalha o resultado. "
-    "3. Em starts_from_finding, responda sim se material toma esse resultado como ponto de partida: trata do mesmo fenômeno, "
-    "relação, método ou medida e o aplica a outros casos. Expressões como «esse padrão», «tal estratégia» ou «essa relação» "
-    "retomam a frase anterior da tese, que pode ser esse resultado. Os casos novos da extensão não aparecem em sources: isso "
-    "é o esperado e não é motivo para responder não. Responda não se o fenômeno, a relação ou o método de material for "
-    "outro, se só houver semelhança de tema ou se sources afirmar o contrário. "
-    "Se sources não tiver resultado próximo, deixe finding, quote e extension vazios e responda não."
+    "1. Em quote, copie de sources, sem traduzir, a frase literal com o resultado, o método ou a ideia mais próxima do que "
+    "material toma como ponto de partida, com seu chunk_id. Prefira a frase que se entende sozinha. "
+    "2. Em finding, diga em português, em uma frase curta, só o que a frase de quote afirma. Não acrescente população, "
+    "local, números nem condições que estejam em outras partes de sources e não em quote. "
+    "3. Em extension, escreva para o que material estende esse resultado além do que sources estudou. Deixe vazio se "
+    "material não estende nada. "
+    "4. Em relation, classifique o que material faz com esse resultado. estende: trata do mesmo fenômeno, relação, método, "
+    "medida ou recomendação e o aplica a outros casos, ou diz que ele vale ou pode valer para mais casos. repete: apenas "
+    "repete, resume ou detalha o resultado, ou relata um dado que não é extensão. contraria: nega ou inverte o resultado. "
+    "afirma causa: transforma associação em causa. outro assunto: o fenômeno, a relação ou o método é outro, ou só há "
+    "semelhança de tema. Expressões como «esse padrão», «tal estratégia» ou «essa relação» retomam a frase anterior da "
+    "tese, que pode ser esse resultado. Os casos novos da extensão não aparecem em sources: isso é o esperado e não é motivo "
+    "para responder outro assunto. "
+    "Se sources não tiver resultado próximo, deixe finding, quote e extension vazios e responda outro assunto."
 )
 
 
@@ -46,15 +56,15 @@ def extended_finding(run, claim, rows):
                "sources": [{"chunk_id": alias, "text": readable(row["text"])} for alias, row in aliases.items()]}
     key, answer = cached_response(run["project"], "deep_analysis", REVISION, [payload, rows])
     if answer is None:
-        schema = object_schema(finding=STRING, chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING,
-                               extension=STRING, starts_from_finding={"type": "string", "enum": list(STARTS)})
+        schema = object_schema(chunk_id={"type": "string", "enum": list(aliases)}, quote=STRING, finding=STRING,
+                               extension=STRING, relation={"type": "string", "enum": list(RELATIONS)})
         try:
             answer = call(run["project"], run["id"], "deep_analysis", INSTRUCTION, payload, schema)
         except (InvalidJSON, Refused, Truncated):
             return None
         save_response(run["project"], key, answer)
     finding, extension = (answer.get("finding") or "").strip(), (answer.get("extension") or "").strip()
-    if answer.get("starts_from_finding") != "sim" or not finding or not extension or answer.get("chunk_id") not in aliases:
+    if answer.get("relation") != WIDENS or not finding or not extension or answer.get("chunk_id") not in aliases:
         return None
     try:
         quote = cited_quote(Quote(chunk_id=answer["chunk_id"], quote=answer.get("quote") or ""), aliases)
@@ -76,12 +86,14 @@ def extended_finding(run, claim, rows):
 
 
 BROKEN = re.compile(r"(?<=[^\W\d_])[-\u00ad]\s*\n\s*(?=[^\W\d_])|[\ufb00-\ufb04]")
-LINE_NUMBER = re.compile(r"(?<=[^\W\d_]|[,;)]) (\d{1,3}) (?=[^\W\d_])")
+LINE_NUMBER = re.compile(r"(?<=[^\W\d_]|[,;)]) (\d{1,3}) (?=[^\W\d_]|\d+(?:[.,]\d+)? )")
 # Words that take a number after them, or a unit or counted thing before the next words: the number is of the text.
 TAKES_NUMBER = re.compile(
     r"(?i)(?:\b(?:aged?|was|were|is|are|than|by|from|between|and|or|of|at|about|around|approximately|over|under|only|nearly|day|week|"
     r"month|year|grade|type|phase|stage|version|table|figure|group|level|score|covid|idade|de|entre|e|ou|por|com|cerca|"
     r"foi|foram|eram|são|dia|semana|mês|ano|grau|tipo|fase|tabela|figura|grupo|nível|das|dos|os|as|the|these|those|n))$")
+# An article or «into» after the number: nothing is being counted.
+NOT_COUNTED = re.compile(r"(?i)^(?:the|into|an?)\b")
 COUNTED = re.compile(r"(?i)^(?:\S+\s+){0,2}?(?:\S{3,}s|men|women|people|children|mice|per|kg|mg|ml|cm|mm|km|min|h|de)\b")
 
 
@@ -92,7 +104,7 @@ def without_line_numbers(text, documents):
     joined = readable(text)
     for match in list(LINE_NUMBER.finditer(joined))[::-1]:
         before, after = joined[:match.start()].split(), joined[match.end():]
-        if not before or TAKES_NUMBER.search(before[-1]) or COUNTED.match(after) or in_source(match[1], documents):
+        if not before or TAKES_NUMBER.search(before[-1]) or (COUNTED.match(after) and not NOT_COUNTED.match(after)) or in_source(match[1], documents):
             continue
         joined = joined[:match.start()] + " " + after
     return joined
