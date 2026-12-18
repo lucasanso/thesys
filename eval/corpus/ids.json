@@ -2,6 +2,7 @@
  "version": 1,
  "source": "PMC Open Access subset (E-utilities)",
  "min_coverage": 0.4,
+ "unavailable": ["PMC1240068", "PMC1914069", "PMC1925126", "PMC4336207", "PMC7410833"],
  "documents": [
   {
    "pmcid": "PMC12727073",
