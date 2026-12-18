@@ -17,7 +17,7 @@ from .evidence import JUDGE_CLASSES, NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAIL
 from .llm import (BOOLEAN, STRING, ContextFailure, InvalidJSON, Refused, TechnicalFailure, Truncated, array, cached_response,
                   call, inference_identity, object_schema, save_response)
 from .execution import CLAIM, claim_profile, step
-from . import nli
+from . import nli, verification
 from .risk import flag as flag_risk
 from .db import db, dump
 from .language import identify_language
@@ -381,14 +381,7 @@ def evaluate(run, claim, query, ids):
 
 
 def chunk_text_pairs(ids):
-    if not ids:
-        return []
-    try:
-        with db() as conn:
-            return [tuple(row) for row in conn.execute(
-                "SELECT id, text FROM chunks WHERE id IN (SELECT value FROM json_each(?))", (dump(list(dict.fromkeys(ids))),))]
-    except Exception:
-        return []
+    return verification.chunk_text_pairs(ids)
 
 
 def chunk_texts(ids):
@@ -668,33 +661,12 @@ def audit_claim(run, claim):
         related = [] if deferred else retrieve(run["project"], query, other_ids, 20, 6, rerank=False)
     for row in related:
         complementary[row["document"]] = {"document": row["document"], "name": row["name"], "page": row["page"]}
-    missing_numbers, conflicts = [], []
+    # O-01: the same independent checks (numbers and NLI) as the deep analysis, from thesys.verification.
+    checks = {"missing_numbers": [], "conflicts": [], "inference": None}
     if result["verdict"] not in {OUTSIDE_SCOPE, "indeterminada"} and result["evidence"]:
-        quotes = " ".join(e["quote"] for e in result["evidence"])
-        context = quotes + " " + " ".join(chunk_texts([e["chunk_id"] for e in result["evidence"] if e.get("chunk_id")]))
-        missing_numbers, _ = compare_numbers(claim["quote"], context, citation=citation)
-        _, conflicts = compare_numbers(claim["quote"], quotes, citation=citation)
-        conflicts = [item for item in conflicts if item["thesis"] in missing_numbers]
-    if conflicts and result["verdict"] == "sustentada":
-        # A different value for the same unit cannot fully support the claim.
-        result = note({**result, "verdict": "parcial", "model_verdict": result.get("model_verdict", "sustentada")},
-                      *(f"Valor divergente: a tese informa {item['thesis']} e a fonte {', '.join(item['source'])}."
-                        for item in conflicts))
-    agreement = None
-    if result["evidence"] and nli.enabled():
-        texts = dict(chunk_text_pairs([e["chunk_id"] for e in result["evidence"] if e.get("chunk_id")]))
-        agreement = nli.evidence_agreement(claim["claim"], [
-            nli.premise_for(e["quote"], texts.get(e.get("chunk_id"), "")) for e in result["evidence"]])
-    independent = False
-    if agreement:
-        entails, contradicts = agreement
-        result = {**result, "inference": {"entailment": round(entails, 3), "contradiction": round(contradicts, 3)}}
-        if result["verdict"] == "sustentada" and contradicts >= nli.STRONG:
-            result = note(result, "O modelo de inferência local lê a evidência como contradição; confira a classificação.")
-        elif result["verdict"] in CRITICAL and entails >= nli.STRONG:
-            result = note(result, "O modelo de inferência local lê a evidência como confirmação; confira a classificação.")
-        independent = (result["verdict"] == "sustentada" and entails >= nli.STRONG) or (
-            result["verdict"] == "contraditória" and contradicts >= nli.STRONG)
+        checks = verification.independent_checks(claim["claim"], claim["quote"], result["evidence"], citation)
+    result, independent = verification.apply_checks(result, checks)
+    missing_numbers, conflicts = checks["missing_numbers"], checks["conflicts"]
     # Without a citation, "não sustentada" only means that the library does not cover the claim.
     high = result["verdict"] in CRITICAL and not (claim.get("citation_status") == "sem citação"
                                                   and result["verdict"] == "não sustentada")

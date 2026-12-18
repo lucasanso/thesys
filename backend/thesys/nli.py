@@ -15,7 +15,7 @@ import time
 from functools import lru_cache
 
 from .segmentation import sentence_ends
-from .execution import local_cache, onnx_threads
+from .execution import CPU_COUNT, env_int, local_cache, onnx_threads
 from .model_batches import Batches, onnx_providers
 
 LOG = logging.getLogger(__name__)
@@ -45,11 +45,20 @@ def model():
     labels = json.loads(open(hf_hub_download(repository, "config.json", cache_dir=cache)).read())["id2label"]
     order = {name.casefold()[:3]: int(index) for index, name in labels.items()}
     options = ort.SessionOptions()
-    options.intra_op_num_threads = onnx_threads()
+    # Pairs go through one shared queue, so a single session may use every core (onnx_threads() divides the
+    # cores by the audit concurrency and fell to 1 thread, which made the chat wait ~25 s).
+    options.intra_op_num_threads = env_int("NLI_THREADS", max(onnx_threads(), CPU_COUNT), high=64)
     options.inter_op_num_threads = 1
     # Without the arena, memory returns to the system between batches instead of staying at its peak.
     options.enable_cpu_mem_arena = False
-    session = ort.InferenceSession(path, options, providers=onnx_providers())
+    # Pairs have every length: on MIGraphX each new shape would trigger a compile, so NLI stays on the CPU
+    # unless NLI_PROVIDER asks otherwise.
+    providers = onnx_providers() if os.environ.get("NLI_PROVIDER") == "auto" else ["CPUExecutionProvider"]
+    session = ort.InferenceSession(path, options, providers=providers)
+    if session.get_providers()[0] == "MIGraphXExecutionProvider":
+        from .model_batches import FixedShapeSession
+        # One compiled shape (BATCH x MAX_TOKENS); padding rows and tokens are masked out.
+        session = FixedShapeSession(session, batch=BATCH, lengths=(MAX_TOKENS,))
     inputs = {item.name for item in session.get_inputs()}
     return session, tokenizer, inputs, (order["ent"], order["neu"], order["con"])
 
@@ -85,7 +94,7 @@ def classify(pairs):
 
     started = time.perf_counter()
     identity = ["nli-v1", os.environ.get("NLI_MODEL"), os.environ.get("NLI_FILE", DEFAULT_FILE),
-                os.environ.get("NLI_MODEL_REVISION"), onnx_providers(), MAX_TOKENS]
+                os.environ.get("NLI_MODEL_REVISION"), os.environ.get("NLI_PROVIDER", "cpu"), MAX_TOKENS]
     try:
         return local_cache(identity, pairs, inference_queue())
     finally:

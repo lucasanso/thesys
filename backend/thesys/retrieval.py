@@ -13,7 +13,7 @@ from .db import db, dump
 from .llm import Paused
 from . import telemetry
 from .execution import CLAIM, CPU_COUNT, claim_profile, env_int, local_cache, save_terminal
-from .model_batches import Batches, onnx_providers
+from .model_batches import Batches, fixed_shapes, onnx_providers
 
 LOG = logging.getLogger(__name__)
 QUERY_VECTORS = ContextVar("audit_query_vectors", default=None)
@@ -36,7 +36,11 @@ COMMON_TERMS = set("""
     should than that the their them there these they this those was were what when where which while will with would your
 """.split())
 EMBEDDING = os.environ.get("EMBEDDING_MODEL", "BAAI/bge-m3")
-COLLECTION = "thesys_chunks_v1_" + sha256(EMBEDDING.encode()).hexdigest()[:10]
+# ONNX file of the converted embedding model. The quantized default suits the CPU; fp16 suits a GPU.
+# Another file gives other vectors, so it gets its own collection and the current index stays untouched.
+EMBEDDING_FILE = os.environ.get("EMBEDDING_ONNX_FILE", "").strip() or "onnx/model_quantized.onnx"
+EMBEDDING_KEY = EMBEDDING if EMBEDDING_FILE == "onnx/model_quantized.onnx" else EMBEDDING + "|" + EMBEDDING_FILE
+COLLECTION = "thesys_chunks_v1_" + sha256(EMBEDDING_KEY.encode()).hexdigest()[:10]
 
 
 def tokenize(text):
@@ -50,10 +54,32 @@ def search_terms(text):
     return [term for term in terms if term not in COMMON_TERMS] or terms
 
 
+def informative_terms(terms):
+    """O-08: the LEXICAL_TERMS (15) rarest terms of the query in the index (highest IDF), instead of the first 24.
+
+    Frequent words dominate an OR query and bury the passage with the rare, specific terms. Terms absent from the
+    index match nothing and are dropped (their stems are still tried). Falls back to the original order on error.
+    """
+    keep = env_int("LEXICAL_TERMS", 15, low=4, high=40)
+    unique = list(dict.fromkeys(terms))
+    if len(unique) <= keep:
+        return unique
+    try:
+        with db() as conn:
+            frequency = dict(conn.execute("SELECT term, doc FROM lexical_vocab WHERE term IN (SELECT value FROM json_each(?))",
+                                          (dump(unique),)).fetchall())
+    except Exception:
+        return unique[:24]
+    present = [term for term in unique if frequency.get(term)]
+    return sorted(present, key=lambda term: (frequency[term], unique.index(term)))[:keep] or unique[:keep]
+
+
 def lexical_expression(query):
-    terms = search_terms(query)[:24]
+    terms = search_terms(query)
+    stems_from = terms[:24]
+    terms = informative_terms(terms)
     alternatives = [f'"{term}"' for term in terms]
-    stems = {PORTUGUESE_SUFFIX.sub("", term) for term in terms}
+    stems = {PORTUGUESE_SUFFIX.sub("", term) for term in stems_from}
     alternatives.extend(f'"{stem}"*' for stem in sorted(stems - set(terms)) if len(stem) >= 5)
     return " OR ".join(alternatives)
 
@@ -178,11 +204,15 @@ def embedding():
     }
     if EMBEDDING in conversions:
         repository, pooling, dimensions = conversions[EMBEDDING]
-        TextEmbedding.add_custom_model(
-            model=EMBEDDING, pooling=pooling, normalization=True, sources=ModelSource(hf=repository),
-            dim=dimensions, model_file="onnx/model_quantized.onnx", output_name="last_hidden_state",
-        )
-    return TextEmbedding(EMBEDDING, threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
+        try:
+            TextEmbedding.add_custom_model(
+                model=EMBEDDING, pooling=pooling, normalization=True, sources=ModelSource(hf=repository),
+                dim=dimensions, model_file=EMBEDDING_FILE, output_name="last_hidden_state",
+            )
+        except ValueError:
+            # Two threads may load the model at once; the second registration is harmless.
+            pass
+    return fixed_shapes(TextEmbedding(EMBEDDING, threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers()))
 
 
 def index_summary(conn, project, document, metadata, pages):
@@ -195,23 +225,61 @@ def index_summary(conn, project, document, metadata, pages):
         conn.execute("INSERT INTO article_summaries VALUES (?,?,?)", (document, project, summary))
 
 
+def summary_ranking(conn, project, query, documents, size):
+    count = conn.execute("""SELECT count(*) FROM article_summaries s JOIN documents d ON d.id=s.document
+                            WHERE s.project=? AND d.project=? AND d.status='ready'
+                            AND s.document IN (SELECT value FROM json_each(?))""",
+                         (project, project, dump(documents))).fetchone()[0]
+    if count < len(documents):
+        return None
+    rows = conn.execute("""SELECT s.document FROM article_summaries s JOIN documents d ON d.id=s.document
+                           WHERE article_summaries MATCH ? AND s.project=? AND d.project=? AND d.status='ready'
+                           AND s.document IN (SELECT value FROM json_each(?))
+                           ORDER BY bm25(article_summaries),s.document LIMIT ?""",
+                        (lexical_expression(query), project, project, dump(documents), size)).fetchall()
+    return [row[0] for row in rows]
+
+
+def passage_ranking(conn, project, query, documents, size):
+    """Articles ordered by their best BM25 passage, so the body of the article counts and not only the abstract."""
+    rows = conn.execute("""
+        WITH matches AS MATERIALIZED (
+            SELECT c.document AS document, bm25(lexical) AS relevance FROM lexical JOIN chunks c ON c.id=lexical.id
+            WHERE lexical MATCH ? AND lexical.project=? AND c.document IN (SELECT value FROM json_each(?)))
+        SELECT document FROM matches GROUP BY document ORDER BY min(relevance), document LIMIT ?
+    """, (lexical_expression(query), project, dump(documents), size)).fetchall()
+    return [row[0] for row in rows]
+
+
 def shortlist(project, query, documents):
-    size = env_int("ARTICLE_SHORTLIST", 8, low=5, high=10)
+    size = env_int("ARTICLE_SHORTLIST", 8, low=5, high=40)
     if len(documents) <= size:
         return documents
     with db() as conn:
-        count = conn.execute("""SELECT count(*) FROM article_summaries s JOIN documents d ON d.id=s.document
-                                WHERE s.project=? AND d.project=? AND d.status='ready'
-                                AND s.document IN (SELECT value FROM json_each(?))""",
-                             (project, project, dump(documents))).fetchone()[0]
-        if count < len(documents):
-            return documents
-        rows = conn.execute("""SELECT s.document FROM article_summaries s JOIN documents d ON d.id=s.document
-                               WHERE article_summaries MATCH ? AND s.project=? AND d.project=? AND d.status='ready'
-                               AND s.document IN (SELECT value FROM json_each(?))
-                               ORDER BY bm25(article_summaries),s.document LIMIT ?""",
-                            (lexical_expression(query), project, project, dump(documents), size)).fetchall()
-    return [row[0] for row in rows] if len(rows) >= 5 else documents
+        if os.environ.get("RAG_SHORTLIST_SOURCE", "trechos") == "resumos":
+            lexical = summary_ranking(conn, project, query, documents, size)
+            if lexical is None:
+                return documents
+        else:
+            # The summary index missed the source article of 40% to 75% of the claims (docs 4.2); the best passage of
+            # each article finds 95% to 100% of them among the first 12 with the translated query.
+            lexical = passage_ranking(conn, project, query, documents, size)
+    # O-03, stage 1 by article: the lexical ranking fused by reciprocal rank with the articles that hold the best
+    # vector hits (aggregated per article), so a claim worded differently from the article still finds it.
+    try:
+        hits = semantic_hits(project, query, documents, size * 6)
+        with db() as conn:
+            owners = dict(conn.execute("SELECT id, document FROM chunks WHERE id IN (SELECT value FROM json_each(?))",
+                                       (dump([key for key, _ in hits]),)).fetchall())
+        vector = list(dict.fromkeys(owners[key] for key, _ in hits if key in owners))
+    except Exception:
+        vector = []
+    scores = {}
+    for ranking in (lexical, vector):
+        for position, document in enumerate(ranking):
+            scores[document] = scores.get(document, 0.) + 1 / (60 + position)
+    fused = sorted(scores, key=lambda document: -scores[document])[:size]
+    return fused if len(fused) >= 5 else documents
 
 
 def index_texts(rows, metadata, pages):
@@ -233,6 +301,15 @@ def index_texts(rows, metadata, pages):
         yield re.sub(r"(?<=[^\W\d_])[-\u00ad][^\S\n]*\n[^\S\n]*(?=[^\W\d_])", "", "\n".join(filter(None, fields)))
 
 
+def index_batch():
+    """Passages per embedding call while indexing. On MIGraphX every call is padded to the compiled batch
+    (MIGRAPHX_BATCH), so smaller calls waste the GPU: 2 passages used a quarter of it. On CPU 2 keeps memory low."""
+    from .model_batches import onnx_providers
+    if onnx_providers()[0] == "MIGraphXExecutionProvider":
+        return env_int("MIGRAPHX_BATCH", 8, low=1, high=64)
+    return env_int("INDEX_EMBED_BATCH", 2, low=1, high=64)
+
+
 def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
     if not os.environ.get("QDRANT_URL") or not rows:
         return
@@ -249,9 +326,10 @@ def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
             checkpoint()
         batch = rows[start:start + 16]
         batch_texts = texts[start:start + 16]
+        batch_texts = fit_token_budget(encoder, batch, batch_texts)
         if EMBEDDING == "intfloat/multilingual-e5-small":
             batch_texts = ["passage: " + text for text in batch_texts]
-        vectors = encoder.embed(batch_texts, batch_size=2)
+        vectors = encoder.embed(batch_texts, batch_size=index_batch())
         points = [
             models.PointStruct(id=row[0], vector=vector.tolist(), payload={"project": project, "document": document})
             for row, vector in zip(batch, vectors)
@@ -261,12 +339,34 @@ def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
         client.upsert(COLLECTION, points, wait=True)
 
 
-def clear_vectors(project, document=None):
+def fit_token_budget(encoder, rows, texts):
+    """On the GPU the model sees at most a fixed number of tokens and cuts the rest. When the context added
+    around a passage pushes it over that budget, drop the context first so the passage itself stays whole."""
+    from .model_batches import token_budget
+    budget = token_budget()
+    if not budget:
+        return texts
+    tokenizer = encoder.model.tokenizer
+    fitted = []
+    for row, text in zip(rows, texts):
+        if len(tokenizer.encode(text).ids) > budget:
+            section, passage = row[3], row[-1]
+            shorter = "\n".join(filter(None, (section, passage)))
+            text = shorter if len(tokenizer.encode(shorter).ids) <= budget else passage
+        fitted.append(text)
+    return fitted
+
+
+def clear_vectors(project, document=None, *, current_only=False):
+    """Delete a project's or document's vectors. By default from every Thesys collection, so a deleted
+    document leaves nothing behind; reindexing passes current_only and leaves the other collections alone."""
     if not os.environ.get("QDRANT_URL"):
         return
     from qdrant_client import models
     client = vector_client()
     collections = [item.name for item in client.get_collections().collections if item.name.startswith("thesys_chunks_v1_")]
+    if current_only:
+        collections = [name for name in collections if name == COLLECTION]
     for collection in collections:
         fields = {"project": project}
         if document:
@@ -303,7 +403,7 @@ def query_vector(query):
     cache = QUERY_VECTORS.get()
     if cache is not None and query in cache:
         return cache[query]
-    identity = ["embedding-v1", EMBEDDING, os.environ.get("EMBEDDING_MODEL_REVISION"), onnx_providers()]
+    identity = ["embedding-v1", EMBEDDING_KEY, os.environ.get("EMBEDDING_MODEL_REVISION"), onnx_providers()]
     vector = local_cache(identity, [query], embed_queue())[0]
     if cache is not None:
         cache[query] = vector
@@ -334,7 +434,12 @@ def semantic_hits(project, query, documents, limit):
 @lru_cache
 def reranker():
     from fastembed.rerank.cross_encoder import TextCrossEncoder
-    return TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers())
+    from fastembed.common.model_description import ModelSource
+    if os.environ["RERANKER_MODEL"] == "BAAI/bge-reranker-v2-m3-fp16":
+        if not any(m.model == "BAAI/bge-reranker-v2-m3-fp16" for m in TextCrossEncoder._list_supported_models()):
+            TextCrossEncoder.add_custom_model("BAAI/bge-reranker-v2-m3-fp16",
+                                              ModelSource(hf="onnx-community/bge-reranker-v2-m3-ONNX"), model_file="onnx/model_fp16.onnx")
+    return fixed_shapes(TextCrossEncoder(os.environ["RERANKER_MODEL"], threads=shared_threads(), cache_dir=os.environ.get("MODEL_CACHE"), providers=onnx_providers()))
 
 
 # Cross-encoder scores are the most expensive step of an audit (about 0.3 s per passage on two CPU threads).
@@ -410,7 +515,23 @@ def rerank_depth():
         return 12
 
 
-def diversify(rows, max_per_document=2):
+def fusion_weights(unrestricted):
+    """Weights of the BM25 and vector rankings in the reciprocal-rank fusion.
+
+    Equal by default: with the translated query BM25 is the strongest channel on the thesis library (source article
+    first in 75% of the claims, against 38% to 50% for bge-m3), and the 1.6 vector weight left the source passage
+    out of the reranker input in 1 of 5 uncited claims (docs 4.2, variant V4)."""
+    def weight(name, default):
+        try:
+            return max(0., float(os.environ.get(name, default)))
+        except ValueError:
+            return default
+    return weight("RAG_LEXICAL_WEIGHT", 1.), weight("RAG_SEMANTIC_WEIGHT", 1.)
+
+
+def diversify(rows, max_per_document=None):
+    if max_per_document is None:
+        max_per_document = env_int("RAG_PER_DOCUMENT", 2, low=1, high=12)
     selected, overflow, seen = [], [], {}
     for row in rows:
         document = row["document"]
@@ -435,7 +556,7 @@ def check_local_search_failures():
 
 
 def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_lexical_fallback=False,
-             passage_size=None, unrestricted=False, rerank=True, use_shortlist=True):
+             passage_size=None, unrestricted=False, rerank=True, use_shortlist=True, rerank_top=None):
     terms = search_terms(query)[:24]
     if not terms or not documents:
         return []
@@ -474,7 +595,8 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
             lexical = conn.execute(lexical_query,
                                    (expression, project, int(passage_size is not None), dump(documents), candidate_limit)).fetchall()
         ranked = {}
-        for ids, weight in (([row[0] for row in lexical], 1), (semantic, 1.6 if unrestricted else 1)):
+        lexical_weight, semantic_weight = fusion_weights(unrestricted)
+        for ids, weight in (([row[0] for row in lexical], lexical_weight), (semantic, semantic_weight)):
             for index, item in enumerate(ids):
                 ranked[item] = ranked.get(item, 0) + weight / (60 + index)
         ids = sorted(ranked, key=ranked.get, reverse=True)
@@ -488,7 +610,8 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
     ordered = [by_id[item] for item in ids if item in by_id]
     if not ordered and len(documents) < len(original):
         return retrieve(project, query, original, candidate_limit, limit, allow_lexical_fallback=allow_lexical_fallback,
-                        passage_size=passage_size, unrestricted=True, rerank=rerank, use_shortlist=False)
+                        passage_size=passage_size, unrestricted=True, rerank=rerank, use_shortlist=False,
+                        rerank_top=rerank_top)
     ordered = (diversify(ordered) if unrestricted else ordered)[:candidate_limit]
     use_reranker = bool(os.environ.get("RERANKER_MODEL")) and rerank
     if passage_size is not None:
@@ -497,7 +620,8 @@ def retrieve(project, query, documents, candidate_limit=20, limit=7, *, allow_le
         try:
             # Hybrid fusion already puts the relevant passages near the top: rerank only the head of the list
             # and keep the rest in fusion order after it.
-            head, tail = ordered[:max(rerank_depth(), limit)], ordered[max(rerank_depth(), limit):]
+            depth = max(rerank_top or rerank_depth(), limit)
+            head, tail = ordered[:depth], ordered[depth:]
             scores = rerank_scores(query, head)
             ordered = [{**row, "rerank_score": round(float(score), 4)}
                        for score, row in sorted(zip(scores, head), key=lambda pair: pair[0], reverse=True)] + tail
@@ -533,3 +657,36 @@ def document_chunks(project, documents):
             ORDER BY c.document, c.page, c.start
         """, (project, dump(documents))).fetchall()
     return [dict(row) for row in rows]
+
+
+def prewarm():
+    """Load and run both models once so the first question does not pay the GPU load (10 to 40 s)."""
+    from .model_batches import token_budget
+    if os.environ.get("PREWARM_MODELS", "1" if token_budget() else "0") != "1":
+        return None
+
+    def warm():
+        started = time.perf_counter()
+        try:
+            # Go through the same queues the requests use: each queue runs its model in its own thread, and on
+            # MIGraphX the first run in a new thread reloads the compiled program (~20 s).
+            from . import nli
+            for round_ in range(5):
+                steps = {}
+                for label, run in (("embedding", lambda: embed_queue()([f"aquecimento dos modelos {round_}"])),
+                                   ("rerank", lambda: rerank_queue()([(f"aquecimento {round_}", f"texto {i}") for i in range(12)])),
+                                   ("nli", lambda: nli.enabled() and nli.inference_queue()([("O treino aumentou a força.",
+                                                                                            f"A força aumentou {round_}.")]))):
+                    began = time.perf_counter()
+                    run()
+                    steps[label] = round(time.perf_counter() - began, 1)
+                LOG.info("Aquecimento passada %d: %s", round_ + 1, steps)
+                if max(steps.values()) < 1.5:
+                    break
+            LOG.info("Modelos aquecidos em %.1f s", time.perf_counter() - started)
+        except Exception as error:
+            LOG.warning("Falha ao aquecer os modelos type=%s", type(error).__name__)
+
+    thread = threading.Thread(target=warm, name="prewarm", daemon=True)
+    thread.start()
+    return thread

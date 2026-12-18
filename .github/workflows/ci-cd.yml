@@ -46,6 +46,10 @@ jobs:
         run: |
           curl --fail --silent --show-error --retry 15 --retry-all-errors --max-time 3 "$THESYS_TEST_QDRANT_URL/readyz"
           python -m pytest -q backend/tests
+      - name: Benchmark de citações sem LLM (portão)
+        run: python -m thesys.citation_benchmark backend/tests/fixtures/citation_benchmark.json --min-resolution 1 --max-wrong-link 0
+      - name: Testes do corpus externo e do executor de casos
+        run: python -m pytest -q eval/corpus
 
   images:
     name: Validar e publicar imagens

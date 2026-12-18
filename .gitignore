@@ -6,4 +6,13 @@ node_modules/
 dist/
 data/
 backup/
-eval/
+eval/*
+# Corpus externo (R-01..R-04): só listas, hashes e geradores; dados baixados e casos ficam fora.
+!eval/corpus/
+!eval/runner/
+!eval/training/
+eval/training/data/
+eval/corpus/data/
+eval/corpus/*.log
+eval/corpus/__pycache__/
+backups/

@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 import pymupdf
 
+from . import layout_gpu
+
 from .ocr_contract import MAX_IMAGE_BYTES, MAX_OCR_TEXT, MIN_OCR_CONFIDENCE, ROCM_OCR_FAILED
 
 DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
@@ -292,9 +294,19 @@ def extract(path):
 
 
 if __name__ == "__main__":
-    memory = 1_600_000_000
+    # Address space, not resident memory. The ROCm build of ONNX Runtime reserves several GB of virtual addresses
+    # when the layout model loads; under a 1.6 GB cap its threads wait forever on a failed allocation.
+    memory = int(os.environ.get("PDF_ADDRESS_SPACE", "1600000000"))
+    # O-10: never more than half of the container limit, so one PDF cannot take the worker down with it.
+    try:
+        container = open("/sys/fs/cgroup/memory.max").read().strip()
+        if container.isdigit():
+            memory = min(memory, int(container) // 2)
+    except OSError:
+        pass
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     resource.setrlimit(resource.RLIMIT_CPU, (120, 125))
+    layout_gpu.enable()
     pymupdf.set_messages(fd=2)  # library warnings go to stderr, so stdout carries only the JSON result
     try:
         print(json.dumps(extract(sys.argv[1]), ensure_ascii=False))

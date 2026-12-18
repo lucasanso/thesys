@@ -1,0 +1,130 @@
+# Local override: perfil AMD (compose.amd.yaml) adaptado para Docker Desktop no Windows/WSL2.
+# No WSL a GPU chega por /dev/dxg (sem /dev/kfd); o ROCm precisa do librocdxg da AMD.
+# Uso: docker compose -p thesys-amd -f compose.yaml -f compose.wsl.yaml up -d --build --wait
+x-wsl-gpu: &wsl-gpu
+  devices:
+    - /dev/dxg:/dev/dxg
+  volumes:
+    - /usr/lib/wsl:/usr/lib/wsl:ro
+  environment: &wsl-env
+    HSA_ENABLE_DXG_DETECTION: "1"
+    LD_LIBRARY_PATH: /usr/lib/wsl/lib
+    # fp16 na GPU: grava numa coleção própria do Qdrant; a coleção int8 anterior fica intacta.
+    EMBEDDING_ONNX_FILE: onnx/model_fp16.onnx
+    RERANKER_MODEL: BAAI/bge-reranker-v2-m3-fp16
+    MIGRAPHX_LENGTHS: "1024"
+    ORT_MIGRAPHX_MODEL_CACHE_PATH: /srv/models/migraphx
+    ORT_MIGRAPHX_CACHE_PATH: /srv/models/migraphx
+    # Maritaca no tier de 1.000 req/min: começa em 8 chamadas simultâneas e sobe até 32 sem 429 (AIMD).
+    LLM_RPM: "900"
+    LLM_CONCURRENCY: "8"
+    LLM_CONCURRENCY_MAX: "32"
+    LLM_AIMD_RECOVER: "10"
+    AUDIT_CONCURRENCY: "16"
+    # Na GPU o rerank de 40 pares custa ~0,5 s: reranquear mais candidatos e artigos melhora a recuperação.
+    RERANK_TOP: "30"
+    ARTICLE_SHORTLIST: "12"
+    RAG_ARTICLE_SHORTLIST: "1"
+    OPEN_METADATA: "1"
+    # Decisor calibrado v2 (O-02): todos os veredictos, inclusive sem citação. Treinado na Tese e no benchmark
+    # externo; na metade de validação da Tese o ECE foi de 0,245 para 0,045 (docs 4.2.3).
+    DECISOR_MODEL: /srv/thesys/decisor-v2.json
+    # Cascata de custo (O-06): primeira leitura barata, modelo forte só quando nada independente confirma.
+    LLM_FIRST_READING_MODEL: sabiazinho-4
+    LLM_FIRST_READING_IS_REASONING: "0"
+    # NLI local na GPU (formato fixo 8x320, ~0,1 s) como segunda leitura; validado por backend/tests/check_nli_model.py.
+    NLI_PROVIDER: auto
+    NLI_MODEL: Xenova/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7
+    # Chat em até ~10 s: modelo sem raciocínio no chat; o julgamento da análise profunda segue no LLM_MODEL.
+    LLM_CHAT_MODEL: sabiazinho-4
+    LLM_CHAT_IS_REASONING: "0"
+
+services:
+  api:
+    # Same GPU image as the worker: the API embeds queries too and must match the worker's vectors.
+    image: thesys-worker-rocm-wsl
+    build: !reset null
+    devices:
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - data:/srv/thesys
+      - models:/srv/models
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+    mem_limit: 8g
+    environment:
+      <<: *wsl-env
+      LLM_REWRITE_CLAIMS: anaphora
+      # A API só gera o vetor da consulta; carregar o reranker aqui estoura o limite de memória (OOM).
+      PREWARM_MODELS: "0"
+  worker:
+    build:
+      context: backend
+      dockerfile_inline: |
+        FROM thesys-worker-rocm
+        USER root
+        RUN curl -fsSLo /tmp/r.deb https://github.com/ROCm/librocdxg/releases/download/v1.2.2/rocdxg-roct_1.2.2_amd64.deb \
+         && dpkg -i /tmp/r.deb && rm /tmp/r.deb \
+         && mkdir -p /srv/models/migraphx && chown -R 10001:10001 /srv/models
+        USER 10001
+    image: thesys-worker-rocm-wsl
+    devices: !override
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - data:/srv/thesys
+      - models:/srv/models
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+    # As duas filas carregam modelos na GPU uma de cada vez (worker.py), mas depois de carregadas somam ~15-17 GB:
+    # com 14g o worker reiniciava por OOM em ciclo. Com 17g ele chegava a 16,99 GB no aquecimento (compilação do
+    # MIGraphX), e as rodadas de benchmark com o código atual precisaram de 18,6 GB no pico: 20g cabe na VM de 24 GB
+    # porque os outros serviços ficam abaixo de 1 GB em uso.
+    mem_limit: 20g
+    memswap_limit: 24g
+    environment:
+      <<: *wsl-env
+      LLM_REWRITE_CLAIMS: anaphora
+      OCR_ENABLED: "0"
+      # Extração de PDF: o ONNX Runtime da imagem ROCm reserva vários GB de endereço virtual (não é RAM).
+      PDF_ADDRESS_SPACE: "8000000000"
+      # Modelos de layout do PDF na GPU (MIGraphX): pronto, mas medido sem ganho e com recompilação por formato.
+      PDF_LAYOUT_PROVIDER: cpu
+      # Extrai na CPU os próximos PDFs da fila enquanto a GPU gera os embeddings do atual (58 MB por extração).
+      INGEST_PREFETCH: "4"
+      OCR_ROCM_URL: http://ocr-rocm:8091
+      ONNX_PROVIDER: auto
+      ORT_MIGRAPHX_MODEL_CACHE_PATH: /srv/models/migraphx
+      ORT_MIGRAPHX_CACHE_PATH: /srv/models/migraphx
+    depends_on:
+      ocr-rocm:
+        condition: service_healthy
+    networks: [default, ocr-local]
+  ocr-rocm:
+    platform: linux/amd64
+    build:
+      context: backend
+      dockerfile_inline: |
+        FROM thesys-ocr-rocm
+        USER root
+        RUN curl -fsSLo /tmp/r.deb https://github.com/ROCm/librocdxg/releases/download/v1.2.2/rocdxg-roct_1.2.2_amd64.deb \
+         && dpkg -i /tmp/r.deb && rm /tmp/r.deb
+        USER 10001:10001
+    image: thesys-ocr-rocm-wsl
+    <<: *wsl-gpu
+    environment:
+      <<: *wsl-env
+      USER: thesys
+    user: "10001:10001"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    networks: [ocr-local]
+    mem_limit: 8g
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8091/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      start_period: 30s
+      retries: 12
+
+networks:
+  ocr-local:
+    internal: true

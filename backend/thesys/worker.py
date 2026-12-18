@@ -1,4 +1,3 @@
-import fcntl
 import json
 import logging
 import os
@@ -6,7 +5,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from pathlib import Path
 
 from .audit import audit_claim, draft_claims, split_thesis
@@ -19,6 +18,7 @@ from .deep_analysis import VERSION as DEEP_VERSION, analyze_claim
 from .language import identify_language
 from .llm import (PROMPT_VERSION, Paused, ProviderWaiting, RetryLater, TechnicalFailure, check_provider,
                   digest, inference_identity, model, provider_check_fingerprint, stage_identity)
+from . import filelock, open_metadata
 from . import provider_recovery
 from .library import INDEXED_KINDS, html_text
 from .execution import claim_context, concurrency, env_int, save_terminal, step, transition
@@ -59,8 +59,13 @@ def ensure_document_running(conn, document):
 
 
 def extract_pdf(source, checkpoint):
-    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED", "OCR_ROCM_URL")
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "TESSDATA_PREFIX", "OCR_ENABLED", "OCR_ROCM_URL",
+                                            "PDF_ADDRESS_SPACE", "PDF_LAYOUT_PROVIDER", "PDF_LAYOUT_FP16",
+                                            # GPU access for the layout models (WSL: /dev/dxg through librocdxg)
+                                            "HSA_ENABLE_DXG_DETECTION", "LD_LIBRARY_PATH", "HOME",
+                                            "ORT_MIGRAPHX_CACHE_PATH", "ORT_MIGRAPHX_MODEL_CACHE_PATH")
            if key in os.environ}
+    # OCR_ROCM_URL sends scanned pages to the GPU OCR service (OCR_ENABLED only controls the CPU fallback).
     rocm = bool(env.get("OCR_ROCM_URL", "").strip())
     timeout = 3600 if rocm else 150
     command = [sys.executable, "-m", "thesys.pdf", str(source)]
@@ -91,6 +96,58 @@ def extract_pdf(source, checkpoint):
     return json.loads(stdout)
 
 
+class Prefetch:
+    """Extracts the next queued PDFs on the CPU while the current one is embedded on the GPU (INGEST_PREFETCH).
+
+    It only reads the queue (documents stay 'queued'); ingest() takes a finished extraction when the file's hash
+    still matches, otherwise it extracts again. A failed prefetch is dropped and the normal path reports the error."""
+
+    def __init__(self, workers):
+        from concurrent.futures import ThreadPoolExecutor
+        self.workers = workers
+        self.pool = ThreadPoolExecutor(workers, thread_name_prefix="prefetch")
+        self.jobs = {}
+        self.lock = Lock()
+
+    def refill(self):
+        with db() as conn:
+            queued = conn.execute("""SELECT id, project, format, sha FROM documents WHERE status='queued' AND format='pdf'
+                                     ORDER BY created,id LIMIT ?""", (self.workers * 2,)).fetchall()
+        with self.lock:
+            wanted = {row["id"] for row in queued}
+            for key in [key for key in self.jobs if key[0] not in wanted and self.jobs[key].done()]:
+                self.jobs.pop(key)
+            running = sum(not job.done() for job in self.jobs.values())
+            for row in queued:
+                key = (row["id"], row["sha"])
+                if key in self.jobs or running >= self.workers:
+                    continue
+                source = original(row["project"], row["id"], row["format"])
+                self.jobs[key] = self.pool.submit(extract_pdf, source, lambda: None)
+                running += 1
+
+    def take(self, document, sha):
+        with self.lock:
+            job = self.jobs.pop((document, sha), None)
+        if job is None:
+            return None
+        try:
+            return job.result()
+        except Exception:
+            return None
+
+
+PREFETCH = None
+
+
+def prefetch():
+    global PREFETCH
+    workers = env_int("INGEST_PREFETCH", 0, low=0, high=8)
+    if workers and PREFETCH is None:
+        PREFETCH = Prefetch(workers)
+    return PREFETCH
+
+
 def finish_document_cancellation(document):
     with db() as conn:
         current = conn.execute("SELECT status FROM documents WHERE id=?", (document["id"],)).fetchone()
@@ -117,10 +174,18 @@ def ingest(doc):
 
     if doc["format"] == "pdf":
         checkpoint()
-        extracted = extract_pdf(source, checkpoint)
+        ahead = prefetch()
+        extracted = ahead.take(doc_id, doc.get("sha")) if ahead else None
+        if ahead:
+            ahead.refill()
+        if extracted is None:
+            extracted = extract_pdf(source, checkpoint)
         checkpoint()
         metadata, bibliography = enrich(source, doc_id)
         extracted["metadata"].update(metadata)
+        if doc["kind"] == "article":
+            first_pages = "\n".join(page["text"][:3000] for page in extracted["pages"][:2])
+            extracted["metadata"] = open_metadata.complete(extracted["metadata"], first_pages)
     else:
         sections = (docx_sections(source) if doc["format"] == "docx"
                     else [html_text(source)] if doc["format"] == "html" else [source.read_text()])
@@ -621,13 +686,23 @@ def env_release_hours():
     return env_int("LLM_UNKNOWN_RESERVATION_HOURS", 72, low=1, high=8760)
 
 
-def work_loop(lane, lock_name):
+def work_loop(lane, lock_name, warm=None):
     setup_logging()
     if lane == "ingest":
         os.nice(5)
     with (Path(DATA) / lock_name).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        filelock.lock(lock, blocking=False)
         recover(lane, restart=True)
+        if lane == "audit":
+            from .retrieval import prewarm
+            try:
+                prewarm()
+            finally:
+                if warm is not None:
+                    warm.set()
+        elif warm is not None:
+            # Loading the GPU models peaks at several GB per process; two lanes loading at once exceed the container limit.
+            warm.wait(300)
         last = 0
         while True:
             if time.monotonic() - last >= 30:
@@ -651,7 +726,8 @@ def main():
         return
     # Keep the original single-service entry point. Each lane owns its lock and its model instances.
     context = multiprocessing.get_context("spawn")
-    children = [context.Process(target=work_loop, args=(lane, lock), name=lane) for lane, lock in
+    warm = context.Event()
+    children = [context.Process(target=work_loop, args=(lane, lock, warm), name=lane) for lane, lock in
                 (("audit", "audit-worker.lock"), ("ingest", "worker.lock"))]
     def stop(_signal, _frame):
         raise SystemExit(0)

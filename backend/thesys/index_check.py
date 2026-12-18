@@ -38,7 +38,9 @@ def probe(project, document, rows):
     hits = 0
     for row in rows:
         try:
-            found = semantic_ids(project, row["text"][:300], [document], 5)
+            # Chunks overlap, so a neighbour may outrank the probed one; the whole passage and ten slots avoid
+            # flagging a healthy index.
+            found = semantic_ids(project, row["text"][:1500], [document], 10)
         except Exception:
             return None
         hits += row["id"] in found

@@ -202,7 +202,7 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
     order = [*rows[1::2], *rows[::2]] if tiebreak else list(reversed(rows)) if second_reading else rows
     aliases = {str(index): row for index, row in enumerate(order, 1)}
     payload = {"material": target, "sources": [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]}
-    deep = purpose == "deep_analysis"
+    deep = purpose in {"deep_analysis", "deep_analysis_first"}  # _first: cheap first reading (O-06)
     original_excerpt = deep and target_excerpt is None
     revision = VERSION
     if deep:

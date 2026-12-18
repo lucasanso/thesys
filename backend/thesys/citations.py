@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
@@ -425,9 +426,68 @@ def entry_documents(text, corpus):
     return sorted(consistent(exact) or consistent(titled) or by_author)
 
 
+FILE_LABEL = re.compile(r"\(([A-ZÀ-Ý][^()]{0,80}?),?\s*((?:19|20)\d\d)[a-z]?\)")
+
+
+def file_label(name):
+    """The researcher's own author-date label in the file name, as in "(Silva et al., 2018) Calf circumference.pdf".
+
+    Returns {"authors", "year"} or None. 170 of the 188 articles of the Tese library are named this way, and in 62 of
+    them the PDF metadata has no authors or other ones (docs/analise-arquitetura-nota-10.md, 4.2.2)."""
+    match = FILE_LABEL.search(name or "")
+    if not match:
+        return None
+    names = re.split(r"\s*(?:,|;|&|\be\b|\band\b)\s*", re.sub(r"(?i)\bet\s*al\b\.?", "", match.group(1)))
+    authors = "; ".join(part.strip(" .") for part in names if len(part.strip(" .")) > 1)
+    return {"authors": authors, "year": match.group(2)} if authors else None
+
+
+def labeled(corpus):
+    """The corpus with each file-name label in its metadata, where article_years and author_lists read it."""
+    items = []
+    for item in corpus:
+        label = file_label(item.get("name"))
+        meta = item.get("metadata") or {}
+        items.append({**item, "metadata": {**meta, "file_label": label}} if label and "file_label" not in meta else item)
+    return items
+
+
 def article_years(meta):
-    """Every year an article can be cited by: the issue year and the online publication year."""
-    return {str(year) for year in [meta.get("year"), *(meta.get("years") or ())] if year}
+    """Every year an article can be cited by: the issue year, the online year, the open registry's year and the
+    year in the file name."""
+    registry, label = meta.get("registry") or {}, meta.get("file_label") or {}
+    return {str(year) for year in [meta.get("year"), *(meta.get("years") or ()), registry.get("year"), label.get("year")]
+            if year}
+
+
+def author_lists(meta):
+    """The extracted author list and, when known, the open registry's (open_metadata) and the file name's."""
+    lists = [meta.get("authors") or "", (meta.get("registry") or {}).get("authors") or "",
+             (meta.get("file_label") or {}).get("authors") or ""]
+    return [item for index, item in enumerate(lists) if item and item not in lists[:index]]
+
+
+def cites_author(citation, meta):
+    return any(matches_author(citation, authors) for authors in author_lists(meta))
+
+
+def first_author_of(citation, meta):
+    """The cited surname is the work's first author in some author list."""
+    author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
+    names = [word for word in author_tokens(re.split(r"(?i)\s*(?:&|\band\b|\be\b|;)\s*", author)[0]) if len(word) > 1]
+    for authors in author_lists(meta):
+        first = re.split(r";|\band\b|&", authors)[0]
+        tokens = set(author_tokens(first, institutional_aliases=False))
+        if names and set(names) <= tokens:
+            return True
+    return False
+
+
+def prefer_first_author(citation, ids, corpus):
+    """Among candidates, keep those where the cited name is the first author, when there are any."""
+    by_id = {item["id"]: item for item in corpus}
+    first = [item for item in ids if first_author_of(citation, by_id[item]["metadata"])]
+    return first or ids
 
 
 def split_citation(citation):
@@ -454,7 +514,8 @@ def author_tokens(text, *, institutional_aliases=True):
 
 def matches_author(citation, authors):
     author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
-    groups = [author_tokens(group) for group in re.split(r"(?i)\s*(?:&|\band\b|\be\b)\s*", author)]
+    # ABNT lists the authors with ";" ("SILVA; COSTA, 2020"): each one is a person, as in strictly_cites.
+    groups = [author_tokens(group) for group in re.split(r"(?i)\s*(?:&|;|\band\b|\be\b)\s*", author)]
     metadata = [author_tokens(group, institutional_aliases=aliases)
                 for group in re.split(r";|\band\b|&", authors) for aliases in (True, False)]
     for group in groups:
@@ -467,10 +528,55 @@ def matches_author(citation, authors):
     return bool(groups)
 
 
+PARTICLES = {"et", "al", "de", "da", "do", "dos", "das", "e", "and", "van", "von", "der", "den", "la", "le", "di", "del"}
+
+
+def strict_words(text):
+    """Whole name words with hyphenated compounds kept intact ("pu-lin", "perez-belmonte")."""
+    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().casefold()
+    return re.findall(r"[a-z]+(?:-[a-z]+)*", plain)
+
+
+def strictly_cites(citation, meta):
+    """The cited surnames appear as whole words of one person: "Lin" does not match "Pu-lin Yu" and "Perez" does
+    not match "Pérez-Belmonte" (a compound surname is cited in full)."""
+    author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
+    groups = [[word for word in strict_words(group) if len(word) > 1 and word not in PARTICLES]
+              for group in re.split(r"(?i)\s*(?:&|\band\b|\be\b|;)\s*", author)]
+    groups = [group for group in groups if group]
+    if not groups:
+        return False
+    people = [set(strict_words(person)) for authors in author_lists(meta)
+              for person in re.split(r";|\band\b|&", authors)]
+    return all(any(set(group) <= person for person in people) for group in groups)
+
+
 def metadata_match(citation, corpus):
     years = {year[:4] for year in YEAR.findall(secondary(citation))}
-    return [item["id"] for item in corpus if article_years(item["metadata"]) & years
-            and matches_author(citation, item["metadata"].get("authors") or "")]
+    exact = [item["id"] for item in corpus if article_years(item["metadata"]) & years
+             and cites_author(citation, item["metadata"])]
+    by_id = {item["id"]: item for item in corpus}
+    strict = [item for item in exact if strictly_cites(citation, by_id[item]["metadata"])]
+    if strict or not years:
+        return prefer_first_author(citation, strict, corpus) if strict else exact
+    # R-20: online-first and print years often differ by one. Accept a year one off only when a single work by
+    # these authors fits, so the tolerance cannot pick between two candidates.
+    near = {str(int(year) + delta) for year in years for delta in (-1, 1)}
+    close = prefer_first_author(citation, [item["id"] for item in corpus if article_years(item["metadata"]) & near
+                                           and cites_author(citation, item["metadata"])], corpus)
+    # A same-year work that only shares a fragment of a name ("Pu-lin" for "Lin") loses to the single work one
+    # year off that cites the name in full.
+    if exact and len(close) == 1 and strictly_cites(citation, by_id[close[0]]["metadata"]):
+        return close
+    if exact:
+        return prefer_first_author(citation, exact, corpus)
+    if len(close) == 1:
+        return close
+    # R-20: a work whose year the extractor could not read is matched by its authors alone, again only when it is
+    # the single candidate (a dated work by the same authors always wins).
+    undated = prefer_first_author(citation, [item["id"] for item in corpus if not article_years(item["metadata"])
+                                             and cites_author(citation, item["metadata"])], corpus)
+    return undated if len(undated) == 1 and not close else []
 
 
 def narrow(citation, ids, corpus):
@@ -512,7 +618,11 @@ def first_author(citation, ids, corpus):
 
 
 def same_work(ids, corpus):
-    """Two copies of one article (same title and year) are one source: keep either."""
+    """Copies of one article (the same DOI, or the same title and year) are one source: keep either."""
+    dois = {((item["metadata"].get("doi") or "").strip().casefold()) for item in corpus if item["id"] in ids}
+    if len(dois) == 1 and next(iter(dois)):
+        # The same work in two files, as a translation next to the original.
+        return [min(ids)]
     keys = {(normalized_words(item["metadata"].get("title") or "")[:120], str(item["metadata"].get("year")))
             for item in corpus if item["id"] in ids}
     title = next(iter(keys))[0] if len(keys) == 1 else ""
@@ -525,6 +635,7 @@ def resolve_sources(citation, bibliography, corpus, *, choices=None):
 
     Returns the located ids and, for each marker left unresolved, (marker, state, candidate ids)."""
     located, pending = set(), []
+    corpus = labeled(corpus)
     if isinstance(bibliography, str):
         bibliography = bibliography_catalog(bibliography, corpus)
     indices = citation_indices(citation)

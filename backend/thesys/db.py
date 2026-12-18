@@ -1,10 +1,10 @@
-import fcntl
 import json
 import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import filelock
 from .language import identify_language
 from uuid import uuid4
 
@@ -58,7 +58,7 @@ def purge_expired_chats():
 @contextmanager
 def chat_source_lock(*, blocking=True):
     with (DATA / "chat-sources.lock").open("ab") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        filelock.lock(stream, blocking)
         yield
 
 
@@ -137,6 +137,7 @@ def initialize():
         CREATE VIRTUAL TABLE IF NOT EXISTS lexical USING fts5(
             id UNINDEXED, project UNINDEXED, text, tokenize='unicode61 remove_diacritics 2'
         );
+        CREATE VIRTUAL TABLE IF NOT EXISTS lexical_vocab USING fts5vocab(lexical, 'row');
         CREATE VIRTUAL TABLE IF NOT EXISTS article_summaries USING fts5(
             document UNINDEXED, project UNINDEXED, text, tokenize='unicode61 remove_diacritics 2'
         );
@@ -175,6 +176,7 @@ def initialize():
             status TEXT NOT NULL, since REAL NOT NULL, active REAL NOT NULL DEFAULT 0,
             paused REAL NOT NULL DEFAULT 0, stage TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS llm_throttle (singleton INTEGER PRIMARY KEY CHECK (singleton=1), pause_until REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS provider_breakers (
             fingerprint TEXT PRIMARY KEY, failures INTEGER NOT NULL, first_failure REAL NOT NULL,
             opened REAL, probe_at REAL, detail TEXT NOT NULL, permanent INTEGER NOT NULL DEFAULT 0

@@ -599,6 +599,11 @@
   },
   {
    "citation": "(SOUZA, 2016)",
+   "expected": "souza",
+   "kind": "ano divergente em um (R-20, candidato único)"
+  },
+  {
+   "citation": "(SOUZA, 2015)",
    "expected": "não localizada",
    "kind": "ano errado"
   }
