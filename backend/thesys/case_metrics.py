@@ -66,7 +66,9 @@ def macro_f1(cases):
     scores = []
     for name in labels:
         tp = sum(label(c) == name and correct(c) for c in cases)
-        fp = sum(predicted(c) == name and label(c) != name for c in cases)
+        # A right answer is no false positive: an uncited claim may correctly get its source ("sustentada") and a claim
+        # without any source is correctly "sem atribuição". Counting them kept even a perfect system below 1.
+        fp = sum(predicted(c) == name and label(c) != name and not correct(c) for c in cases)
         fn = sum(label(c) == name and not correct(c) for c in cases)
         scores.append(2 * tp / (2 * tp + fp + fn) if tp else 0.)
     return sum(scores) / len(scores) if scores else 0.

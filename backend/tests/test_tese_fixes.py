@@ -17,10 +17,14 @@ def test_numeric_conflict_read_as_contradiction_by_nli_is_contradiction():
         result, independent = verification.apply_checks({"verdict": verdict, "missing_information": []}, checks)
         assert result["verdict"] == "contraditória" and result["model_verdict"] == verdict and result["needs_review"]
         assert independent
-    # Without the NLI reading the other way, a different value stays «parcial» as before.
+    # Without the NLI reading the other way, a supported reading with a different value becomes «parcial»...
     weak = {**checks, "inference": {"entailment": .3, "contradiction": .2}}
     result, _ = verification.apply_checks({"verdict": "sustentada", "missing_information": []}, weak)
     assert result["verdict"] == "parcial"
+    # ...but a reading that was already partial or out of scope is a contradiction: one wrong value is enough.
+    for verdict in ("parcial", "fora do escopo da fonte"):
+        result, _ = verification.apply_checks({"verdict": verdict, "missing_information": []}, weak)
+        assert result["verdict"] == "contraditória" and result["model_verdict"] == verdict
 
 
 def test_file_label_reads_the_researchers_citation():
@@ -58,3 +62,62 @@ def test_abnt_two_author_citation_matches_the_metadata():
     assert not citations.matches_author("FERREIRA; SILVA, 2018", meta["authors"])
     corpus = [{"id": "g", "name": "Association.pdf", "metadata": meta}]
     assert citations.resolve_sources("(FERREIRA; NUNES, 2018)", "", corpus) == (["g"], [])
+
+
+def test_thesis_like_documents_are_secondary(monkeypatch):
+    from thesys import sources
+    article = "The prevalence of low muscle mass was 12% in men and 8% in women. " * 80
+    thesis = ("A sarcopenia é uma doença que afeta a força e a massa muscular dos idosos, com uma perda que "
+              "não é uniforme para os grupos (SILVA et al., 2020). ") * 40
+    assert not sources.is_secondary("(Silva et al., 2018) Muscle.pdf", article)
+    assert sources.is_secondary("Rascunho.pdf", thesis)
+    assert sources.is_secondary("Tese de doutorado.pdf", article)
+    sparse = ("A sarcopenia é uma doença que afeta a força e a massa muscular dos idosos, com uma perda que "
+              "não é uniforme para os grupos. ") * 200 + "(SILVA, 2020)"
+    assert not sources.is_secondary("Nota técnica.pdf", sparse)
+    monkeypatch.setattr(sources, "secondary_document", lambda document, name="": document == "t")
+    assert sources.primary_sources([{"id": "a"}, {"id": "t"}]) == ["a"]
+    assert sources.primary_sources([{"id": "t"}]) == ["t"]
+
+
+def test_numbers_without_unit_are_compared_by_their_statistic_and_alignment():
+    from thesys.numbers import compare
+    conflict = lambda claim, source: bool(compare(claim, source)[1])
+    assert conflict("presença de sarcopenia (OR 0,58, IC95% 0,45−1,50)", "sarcopenia (OR 0.58, 95%CI 0.45−0.75)")
+    assert conflict("razão de risco [HR] = 2,01, intervalo de confiança [IC] de 95% 0,41–3,92",
+                    "hazard ratio [HR] = 2.01, 95% confidence interval [CI] 1.03–3.92")
+    assert conflict("hazard ratios de 0,64 e 1,42, respectivamente", "with an HR of 1.61 and 1.42, respectively")
+    assert conflict("valores de p menores que 0,03", "values of p<0.05")
+    assert conflict("A partir dos dados de 34 estudos", "From the data in 68 studies")
+    assert conflict("o percentil 40 inferior da força", "the lower 20th percentile of handgrip strength")
+    assert conflict("associada em 55 dos 34 estudos e em oito das nove", "associated in 22 of 34 studies and in eight of nine")
+    # Same values, or a passage that shares nothing with the claim, are not divergences.
+    assert not conflict("OR 0,80 (IC95% 0,75−0,87)", "higher score (OR 0.80, 95%CI 0.75−0.87)")
+    assert not conflict("prevalência de 64,8% (p = 0,02)", "deterioration was associated with mortality (HR 3.53)")
+    assert not conflict("em 2019 foram 120 pacientes", "In 2019, 120 patients were enrolled")
+
+
+def test_r50_finds_a_result_reported_with_two_values():
+    from thesys import coherence
+    abstract = {"location": "resumo", "text": "A prevalência de sarcopenia entre os 132 idosos avaliados foi de 23,5%. "
+                                              "O estudo ocorreu em 2019."}
+    results = {"location": "resultados", "text": "A prevalência de sarcopenia entre os 132 idosos avaliados foi de 32,5%, "
+                                                 "maior que a esperada."}
+    found = coherence.find([abstract, results])
+    assert len(found) == 1 and found[0]["values"][0]["value"] == "23,5%"
+    same_value = {"location": "resultados", "text": "A prevalência de sarcopenia entre os 132 idosos avaliados foi de 23,5%."}
+    assert not coherence.find([abstract, same_value])
+    groups = [{"location": "resultados", "text": "A prevalência de sarcopenia entre os 132 homens avaliados foi de 20,1%."},
+              {"location": "discussão", "text": "A prevalência de sarcopenia entre as 132 mulheres avaliadas foi de 30,4%."}]
+    assert not coherence.find(groups)
+
+
+def test_r51_flags_an_abbreviation_never_defined_nor_in_the_library(monkeypatch):
+    from thesys import terminology
+    monkeypatch.setattr(terminology, "in_library", lambda project, abbreviation, documents: abbreviation == "SMI")
+    parts = [{"location": 1, "text": "A Força de Preensão Manual (FPM) foi medida. O índice SMI e o escore QXZ "
+                                     "foram calculados (SILVA et al., 2020). REVISÃO DE LITERATURA"},
+             {"location": 2, "text": "A FPM caiu com a idade; o QXZ também."}]
+    assert [item[0] for item in terminology.undefined(parts, "p")] == ["QXZ"]
+    assert terminology.defined("ABVD – atividades básicas da vida diária", "ABVD")
+    assert terminology.defined("O EWGSOP2 (European Working Group on Sarcopenia in Older People) revisou", "EWGSOP2")

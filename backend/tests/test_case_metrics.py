@@ -46,3 +46,11 @@ def test_calibration_error():
             [case("sustentada", "contraditória", confidence=.9)]
     assert abs(m.ece(cases)) < 1e-9
     assert m.ece([case("sustentada", "contraditória", confidence=.95)]) > .9
+
+
+def test_a_perfect_system_reaches_macro_f1_of_one():
+    """The right source for an uncited claim and "sem atribuição" for a claim without source are right answers."""
+    run = [case("sustentada", "sustentada"), case("sem referência", "sustentada"),
+           case("sem referência", "sem atribuição", docs=()), case("sem fonte", "sem atribuição", doc=None, docs=())]
+    assert m.macro_f1(run) == 1
+    assert m.macro_f1([*run, case("contraditória", "sustentada")]) < 1

@@ -1,3 +1,4 @@
+import os
 import re
 import unicodedata
 from contextlib import contextmanager
@@ -101,7 +102,8 @@ def marker_spans(text):
     markers.extend((match.start(), match.end(), match[0])
                    for match in NUMBERED_MARKER.finditer(text) if citation_indices(match[0]))
     for match in PARENTHESIS.finditer(text):
-        if all(AUTHOR_YEAR.fullmatch(secondary(entry)) for entry in match[1].split(";")):
+        entries = group_entries(match[1])
+        if entries and all(author_year(entry) for entry in entries):
             markers.append((match.start(), match.end(), match[0]))
     for match in DOI.finditer(text):
         if not any(first <= match.start() < last for first, last, _ in markers):
@@ -174,6 +176,14 @@ def contextual_markers(text, offset, page, markers, history):
     return found
 
 
+MARKER_SEPARATOR = " · "
+
+
+def joined_markers(markers):
+    """Preserve each physical group, including numeric ranges, DOI and ABNT author lists."""
+    return MARKER_SEPARATOR.join(dict.fromkeys(markers))
+
+
 def citation_attribution(part, first, last, proposed="", corpus=()):
     text = part["text"]
     offset = part["start"]
@@ -187,7 +197,7 @@ def citation_attribution(part, first, last, proposed="", corpus=()):
     local = [item for item in markers if item["end"] > offset + first
              and item["start"] < offset + sentence_end]
     if literal or local:
-        marker = local[0]["marker"] if local and (not literal or citation_key(local[0]["marker"]) == citation_key(literal)) else literal
+        marker = joined_markers(item["marker"] for item in local) if local else literal
         located = next((item for item in local if item["marker"] == marker or citation_key(item["marker"]) == citation_key(marker)), None)
         reason = "Marcador bibliográfico na mesma frase da afirmação."
         if located and located.get("kind") == "rodapé":
@@ -327,6 +337,9 @@ def citation_indices(citation):
 
 
 def references(citation, bibliography):
+    if MARKER_SEPARATOR in citation:
+        return list(dict.fromkeys(entry for group in citation.split(MARKER_SEPARATOR)
+                                  for entry in references(group, bibliography)))
     doi = DOI.search(citation)
     if doi:
         return [doi[0]]
@@ -463,12 +476,44 @@ def article_years(meta):
 def author_lists(meta):
     """The extracted author list and, when known, the open registry's (open_metadata) and the file name's."""
     lists = [meta.get("authors") or "", (meta.get("registry") or {}).get("authors") or "",
-             (meta.get("file_label") or {}).get("authors") or ""]
+             (meta.get("file_label") or {}).get("authors") or "", meta.get("printed_byline") or ""]
     return [item for index, item in enumerate(lists) if item and item not in lists[:index]]
 
 
 def cites_author(citation, meta):
-    return any(matches_author(citation, authors) for authors in author_lists(meta))
+    """An author-date citation names the work's first author: the cited name must lead one of the author lists.
+
+    With the open registry's complete bylines, a co-author match tied citations of works absent from the library to
+    another article of the same year (8 of 44 in the Tese set, docs 4.2.3). CITATION_COAUTHORS=1 restores it."""
+    coauthors = os.environ.get("CITATION_COAUTHORS") == "1"
+    return any(matches_author(citation, authors) and (coauthors or leads(citation, authors))
+               for authors in author_lists(meta))
+
+
+def printed_byline(text):
+    """A wrapped semicolon-delimited byline directly under the title, before affiliations."""
+    blocks = re.split(r"\n[ \t]*\n", text[:2200].strip(), maxsplit=2)
+    if len(blocks) < 2 or len(blocks[0]) < 12:
+        return ""
+    names = [" ".join(person.split()) for person in blocks[1].split(";")]
+    if len(names) < 3:
+        return ""
+    person = r"[A-ZÀ-Ý][\w.'’\-]+(?:\s+(?:(?:da|de|do|das|dos|van|von)\s+)*[A-ZÀ-Ý][\w.'’\-]+){1,5}"
+    if not all(re.fullmatch(person, name) for name in names[:2]):
+        return ""
+    return "; ".join(dict.fromkeys(name for name in names if re.fullmatch(person, name)))
+
+
+def leads(citation, authors):
+    """The first name of the citation is the first author of the list."""
+    author = (YEAR.split(secondary(citation), maxsplit=1)[0]).strip(" ,(")
+    cited = re.split(r"(?i)\s*(?:&|\band\b|\be\b|;|\bet al\b)\s*", author)[0]
+    first = re.split(r";|\band\b|&", authors)[0]
+    for aliases in (True, False):  # "MINISTÉRIO DA SAÚDE" and "Brasil. Ministério da Saúde" in the same form
+        names = [word for word in author_tokens(cited, institutional_aliases=aliases) if len(word) > 1]
+        if names and set(names) <= set(author_tokens(first, institutional_aliases=aliases)):
+            return True
+    return False
 
 
 def first_author_of(citation, meta):
@@ -493,6 +538,8 @@ def prefer_first_author(citation, ids, corpus):
 def split_citation(citation):
     """Split grouped citations such as "(Silva, 2020; Souza et al., 2019)" into individual markers."""
     text = citation.strip()
+    if MARKER_SEPARATOR in text:
+        return [piece for group in text.split(MARKER_SEPARATOR) for piece in split_citation(group)]
     if DOI.search(text) or citation_indices(text):
         return [text]
     inner = text[1:-1] if text.startswith("(") and text.endswith(")") else text
@@ -638,8 +685,13 @@ def resolve_sources(citation, bibliography, corpus, *, choices=None):
     corpus = labeled(corpus)
     if isinstance(bibliography, str):
         bibliography = bibliography_catalog(bibliography, corpus)
-    indices = citation_indices(citation)
-    pieces = [f"[{index}]" for index in sorted(indices, key=int)] if len(indices) > 1 else split_citation(citation)
+    pieces = []
+    for group in citation.split(MARKER_SEPARATOR):
+        indices = citation_indices(group)
+        if len(indices) > 1:
+            pieces.extend(f"[{index}]" for index in sorted(indices, key=int))
+        else:
+            pieces.extend(split_citation(group))
     for piece in pieces:
         ids = resolve(piece, bibliography, corpus, choices=choices)
         if len(ids) > 1:
@@ -683,6 +735,9 @@ def link_citation(text, first, last):
     closed = text[:last].rstrip()[-1:] in ".!?"
     sentence_end = last if closed else min([end for end in ends if end >= last] + [paragraph_end])
     sentence_start = max([end for end in ends if end <= first] + [paragraph_start])
+    groups = [marker for _, _, marker in marker_spans(text[sentence_start:sentence_end])]
+    if len(groups) > 1:
+        return joined_markers(groups), "mesma frase"
     inside = marker_positions(text, first, last)
     if inside:
         return inside[0][2], "mesma frase"

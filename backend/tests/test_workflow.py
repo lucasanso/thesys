@@ -168,7 +168,8 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         assert "[1]" in json_chat.json()["text"]
         assert json_chat.json()["documents"][0]["document"] == article
         assert client.get(path + "/chat", headers=ALICE).json()[-1]["response"] == json_chat.json()
-        assert len(calls) == 6
+        # A self-contained question with identical evidence reuses its answer in this session.
+        assert len(calls) == 4
         async_headers = {**ALICE, "Accept": "application/json", "Prefer": "respond-async", "Idempotency-Key": "analysis"}
         prompt = {"question": "O grupo treinado apresentou ganho de 33%.", "mode": "analysis"}
         blocked = client.post(path + "/chat", headers=async_headers, json=prompt)
@@ -176,7 +177,7 @@ def test_project_upload_audit_and_isolation(tmp_path, monkeypatch):
         assert client.patch(path, headers=ALICE, json={"consent": False}).status_code == 200
         answer = client.post(path + "/chat", headers=ALICE, json=question).text
         assert re.search(r'"type":"answer"', answer) and article in answer
-        assert len(calls) == 6
+        assert len(calls) == 4
         assert client.get(path + "/chat", headers=BOB).status_code == 404
         assert client.delete(path, headers={**ALICE, "X-Thesys-Confirm-Token": ALICE["Authorization"][7:]}).status_code == 204
         assert client.get(run, headers=ALICE).status_code == 404

@@ -12,7 +12,8 @@ Todos os números deste documento foram medidos nesta análise ou recalculados a
 4. **O benchmark interno não tem validação independente.** O corte por índice par e ímpar põe os 40 artigos e as mesmas paráfrases nos dois lados. Os 74,3% de «validação» da `r4` não medem generalização. O intervalo de 95% do acerto geral vai de 68% a 86%.
 5. **O custo está 27 vezes acima da meta.** O julgamento com `sabia-4-thinking` custa cerca de US$ 0,068 por afirmação. Uma tese com 200 afirmações sairia por cerca de US$ 13,70, e a meta RNF-02 é US$ 0,50.
 6. **Atualização de 17/12, medida na biblioteca da Tese (seção 4.2.2).** Num conjunto de 997 casos gerado dos 188 artigos, com as citações escritas como a pesquisadora as escreve, o acerto passou de **57,7% para 74,9%** (203 corrigidos e 21 quebrados, p < 0,0001). O ganho vem da resolução de citações: o formato ABNT com «;», o rótulo do nome do arquivo e o DOI como mesma obra, que juntos levam a localização de 55,5% para 96,5%. Também ajuda a regra numérica nas contradições. Melhorar a recuperação (fusão e embeddings) não mudou o acerto final. O maior erro que resta é o julgamento das contradições.
-7. **Os requisitos da nota 10 estão certos na direção e subdimensionados no tamanho.** Para que o limite inferior do intervalo atinja as metas, são precisos cerca de 1.000 casos «sustentada» previstos e 2.400 citações, e não 1.000 casos no total. Também falta uma trilha de treino, que é o que permite usar artigos e teses da internet para melhorar o sistema, além de medi-lo.
+7. **Atualização da tarde de 17/12 (seção 4.2.3).** Três mudanças levaram o acerto no mesmo conjunto para **82,7%**, contando cópias da mesma obra como um artigo (antes 77,7%; 79 corrigidos e 29 quebrados, p < 0,0001): o juiz passou a tratar um número divergente como contradição, a checagem numérica passou a ler estatísticas sem unidade e as fontes secundárias saíram da atribuição. As contradições subiram de 44% para 65,5%. O decisor v2 baixa o ECE de 0,245 para 0,035 e acerta 98% nos 69% de casos com confiança ≥ 0,90.
+8. **Os requisitos da nota 10 estão certos na direção e subdimensionados no tamanho.** Para que o limite inferior do intervalo atinja as metas, são precisos cerca de 1.000 casos «sustentada» previstos e 2.400 citações, e não 1.000 casos no total. Também falta uma trilha de treino, que é o que permite usar artigos e teses da internet para melhorar o sistema, além de medi-lo.
 
 ## 2. Arquitetura atual
 
@@ -289,6 +290,67 @@ Na base, 211 das 578 afirmações citadas não eram ligadas a nenhum artigo, e t
 
 O erro que resta é o julgamento das contradições com o artigo certo, que o juiz lê como «parcial» (62), «indeterminada» (32), «sustentada» (31) ou «fora do escopo» (25). É o item 4 da seção 6.5.1.
 
+### 4.2.3 Contradições, calibração e fontes secundárias (17/12, tarde)
+
+O que mudou:
+
+- **Juiz (`comparison.py`, revisões `evidence-scope-9` e `original-excerpt-4`).** O prompt pede a comparação de cada número com a fonte. Um único valor divergente na mesma medida, população e condições passa a ser «contraditória», e não «parcial». «Parcial» fica para a fonte que confirma uma parte e não trata do resto.
+- **Checagem numérica (`numbers.py`).** Um número sem unidade herda a estatística escrita antes dele: OR, HR, RR, IC, p, n, percentil, «hazard ratio», «intervalo de confiança [IC] de 95%», «p menor que», «nível de significância». Ela também lê ordinais («20th percentile») e grupos («idosos», «inpatients»). Quando a citação e a afirmação compartilham outro número, um valor que sobra de cada lado, do mesmo tipo, é divergência. Contra a frase de origem, a detecção das contradições numéricas foi de 84 para 155 em 248 (de 34% para 63%). As afirmações corretas tiveram os mesmos 2 conflitos falsos de antes, em 291 e em 311.
+- **Busca funda antes de «indeterminada» (`deep_analysis.py`).** Quando as leituras não citam nada da fonte citada, o reranker ordena 60 candidatos dela, e o juiz lê uma última vez os trechos ainda não lidos.
+- **Fontes secundárias (`sources.py`).** Uma tese, dissertação ou rascunho na biblioteca sai da atribuição sem citação. O critério é o nome do arquivo ou mais de 0,8 citações ABNT por mil palavras em português. Na Tese, ele marca exatamente os 2 documentos secundários, e o artigo mais denso fica em 0,37.
+- **Metadados abertos.** Com o aval da pesquisadora, `open_metadata refresh` completou a Tese: 142 de 188 artigos com registro do OpenAlex, autores de 145 para 169, ano de 166 para 176 e DOI de 100 para 143.
+- **Primeiro autor (`citations.cites_author`).** O registro aberto traz a lista completa de coautores. Com ela, citações de obras que não estão na biblioteca passaram a casar com outro artigo do mesmo ano em que o sobrenome era coautor: 8 de 44 casos. Agora o nome citado precisa ser o primeiro autor em uma das listas. Medido sem LLM, as obras ausentes certas foram de 36 para 43 de 44, sem perder nenhuma citação localizada.
+- **Decisor v2 (`decisor.py`).** Ele calibra todos os veredictos conclusivos, inclusive os sem citação. Os sinais novos são o estado da citação e a pontuação, a margem e o número de candidatos da atribuição. A confiança calibrada vale em todas as saídas de `analyze_claim`.
+
+**v2, de ponta a ponta (`tesev2-r2`, contando cópias da mesma obra como um artigo):**
+
+| | Manhã (`676929b`) | Tarde |
+|---|---|---|
+| **Acerto** | 77,7% [74,7–80,7] | **82,7% [79,8–85,5]** |
+| Sem juntar cópias | 74,9% | 79,4% [75,7–83,2] |
+| Ajuste · validação | 78,3% · 76,6% | 82,6% · 83,1% |
+| Com citação (622) | 68,8% | **76,2%** |
+| Sustentada · contraditória · fonte não disponível | 90,0 · 44,3 · 88,6 | 86,3 · **65,5** · 79,5 |
+| Sem citação (375) | 92,5% | 93,6% |
+| Sem referência · sem fonte (mesmo tema) | 93,9 · 79,5 | 94,2 · 86,4 |
+| Macro-F1 · precisão sustentada · precisão contraditória | 0,797 · 0,912 · 0,984 | 0,825 · 0,946 · 0,969 |
+| Indeterminadas | 7,0% | 7,8% |
+| Atribuições à tese ou ao rascunho da biblioteca | 8 | 0 |
+| Corrigidos · quebrados (pareado) | | **79 · 29 (p < 0,0001)** |
+
+As contradições viraram acerto quando o juiz deixou de chamar o número trocado de «parcial» (37 casos), de «sustentada» (13) e de «fora do escopo» (10). A queda em «fonte não disponível» é a ligação por coautor descrita acima, e a rodada foi feita antes da correção. A busca funda não reduziu as indeterminadas: 5 sustentadas e 5 contraditórias passaram a «indeterminada».
+
+**O que ainda erra nas contradições.** Das 99 contradições erradas com o artigo certo, 94 são números trocados. Os sentidos invertidos acertam 95%, e os números trocados, 61%.
+
+- Em 16 das 30 que terminam «indeterminada», nenhum trecho do artigo citado chega ao juiz.
+- Nas «parciais», o juiz escreve a divergência na justificativa («especifica 60 anos, e não 30») e mesmo assim não conclui contradição.
+
+Depois da rodada, `verification.apply_checks` passou a tratar como contradição uma leitura «parcial» ou «fora do escopo» com valor divergente, mesmo sem o NLI. Recalculado sobre as evidências gravadas da r2, isso corrige 7 casos e não muda nenhuma sustentada.
+
+**Calibração (decisor v2, treinado na metade de ajuste e medido na de validação):**
+
+| | Heurística | Decisor v2 |
+|---|---|---|
+| ECE (meta ≤ 0,05) | 0,245 | **0,035** (0,045 com o benchmark externo no treino) |
+| Confiança ≥ 0,90 | | 68,7% dos casos, **98,0% de acerto** |
+| Confiança ≥ 0,80 | | 80,3% dos casos, 97,9% de acerto |
+
+Antes, um caso com confiança 0,99 acertava 45%. Com a confiança calibrada, o sistema pode concluir sozinho cerca de 70% das afirmações com 98% de acerto e levar o resto à revisão.
+
+**Piso da atribuição sem citação (T-06).** Subir `RAG_RERANK_FLOOR` até 7 leva o acerto sem citação a 98–100%, mas a fonte achada cai de 80% para 18%. A métrica conta como certo apontar que falta citação, por isso o piso não é uma alavanca real. Ele fica em 0.
+
+**Custo sem cache:** US$ 47,86 em 1.487 chamadas, ou US$ 0,048 por afirmação. São cerca de US$ 9,60 por tese de 200 afirmações, 19 vezes a meta RNF-02.
+
+**R-50 e R-51, protótipos medidos (`coherence.py`, `terminology.py`).** Nenhum dos dois está no fluxo da auditoria.
+
+| | Detecção (meta) | Alarme no texto intacto (meta) |
+|---|---|---|
+| R-50, só a regra (257 documentos, 108 números alterados) | 67,6% (≥ 90%) | 10,9% dos documentos (≤ 2%) |
+| R-50, regra frouxa + confirmação do modelo barato com os valores ocultos | 56,5% | 5,8% |
+| R-51, siglas (as 2 teses da biblioteca) | 4 de 4 definições removidas | 6 de 160 e 0 de 64 siglas |
+
+Na R-50, o modelo barato rejeita um terço das repetições verdadeiras. Sem ocultar os valores, ele tomava a própria divergência como sinal de «outro resultado» (204 de 391 respostas). Faltam teses com capítulos para um teste justo.
+
 ### 4.3 Resolução de citações
 
 | Conjunto | Resultado |
@@ -465,7 +527,12 @@ As medições das seções 4.2.1 e 4.2.2 mudam a ordem acima. **A recuperação 
    - pedir ao juiz a comparação explícita de cada número com a fonte;
    - ampliar `numbers.compare`;
    - treinar o verificador local (T-02) com contradições geradas de artigos do PMC, e nunca da Tese.
-5. **Memória.** Na rodada de benchmark, o código novo chega a 18,6 GB na partida e estabiliza em 16 GB. O worker de produção tem teto de 17 GB e já fica em cerca de 14 GB ocioso. Medir o pico do worker com o código novo antes de subir para produção.
+5. **Memória.** Na rodada de benchmark, o código novo chega a 18,6 GB na partida e estabiliza em 16 GB. O teto do worker em `compose.wsl.yaml` subiu de 17 GB para 20 GB.
+7. **Feito na tarde de 17/12 (seção 4.2.3):** itens 3 (fontes secundárias e metadados abertos) e 4 (prompt e checagem numérica), decisor v2 e regra do primeiro autor. Abertos:
+   - as contradições ainda erram 34,5%, mais da metade como «indeterminada» ou «parcial» com o artigo certo;
+   - as indeterminadas estão em 7,8% contra a meta de 3%;
+   - medir no v3, o conjunto independente;
+   - medir a reprodutibilidade com `--repeat 3`. Antes, o executor relia o cache de inferência entre as repetições, e as concordâncias medidas assim não valiam.
 6. **Não fazer agora:** trocar o modelo de embeddings ou ajustar mais a fusão (seção 4.2.1).
 
 ### 6.6 Portões
@@ -516,7 +583,7 @@ python eval/analise/retrieval_bench.py eval/bench/cases.json saida.json
 | Item | Estado | Onde |
 |---|---|---|
 | O-01 Fluxo único: NLI e checagem numérica nos dois fluxos; resgate de indeterminadas quando números e NLI concordam com uma leitura e há evidência literal da fonte citada | Feito | `thesys/verification.py`, `deep_analysis.py`, `judgment.py` |
-| O-02 / T-04 Decisor calibrado (regressão logística sobre os sinais), troca só a confiança | Feito, aguarda treino no ajuste | `thesys/decisor.py`, `DECISOR_MODEL` |
+| O-02 / T-04 Decisor calibrado (regressão logística sobre os sinais), troca só a confiança | Feito: v2 com todos os veredictos, ECE 0,245 → 0,035 na validação da Tese (seção 4.2.3) | `thesys/decisor.py`, `DECISOR_MODEL=/srv/thesys/decisor-v2.json` |
 | O-03 Atribuição em dois estágios: lista prévia pelo melhor trecho BM25 de cada artigo (antes, pelo resumo) fundida com a agregação vetorial por artigo | Feito, ligado no perfil WSL | `retrieval.shortlist`, `RAG_ARTICLE_SHORTLIST=1` |
 | Fusão BM25 + vetor com pesos iguais; tradução também na evidência das afirmações citadas | Feito (seção 4.2.1) | `retrieval.fusion_weights`, `deep_analysis.evidence_rows` |
 | O-04 / R-10 Metadados abertos (OpenAlex, Crossref) com cache local e carga offline; nunca sobrescreve campo editado; origem por campo | Feito, ligado no perfil WSL | `thesys/open_metadata.py`, `OPEN_METADATA=1` |
@@ -526,7 +593,11 @@ python eval/analise/retrieval_bench.py eval/bench/cases.json saida.json
 | O-07 `temperature=0` e `seed` fixos, com recuo automático se o provedor recusar; `LLM_CACHE_BYPASS=1` para medir R-42 | Feito | `llm.sampling_options` |
 | O-08 BM25 com os 15 termos de maior IDF (`fts5vocab`) | Feito | `retrieval.informative_terms` |
 | O-09 `RERANK_TOP` 12 no perfil de CPU | Já era o padrão | `retrieval.py` |
-| O-10 Subprocesso de PDF limitado à metade do limite do contêiner; worker com 19 GiB | Feito | `pdf.py`, `compose.wsl.yaml` |
+| O-10 Subprocesso de PDF limitado à metade do limite do contêiner; worker com 20 GiB | Feito | `pdf.py`, `compose.wsl.yaml` |
+| Juiz compara cada número com a fonte; checagem numérica lê estatísticas sem unidade (OR, HR, IC, p, n, percentil) | Feito: contraditórias de 44% para 65,5% (seção 4.2.3) | `comparison.py`, `numbers.py` |
+| Fontes secundárias (teses, rascunhos) fora da atribuição sem citação | Feito | `thesys/sources.py`, `UNCITED_SECONDARY` |
+| Citação autor-data casa só com o primeiro autor de cada lista | Feito: obras ausentes certas de 36 para 43 em 44 | `citations.cites_author`, `CITATION_COAUTHORS` |
+| Busca funda (60 candidatos da fonte citada) antes de «indeterminada» | Feito; não reduziu as indeterminadas | `deep_analysis.analyze` |
 | O-11 Avaliação versionada sem IDs fixos; portões de citações e do corpus no CI | Feito | `eval/runner`, `eval/corpus`, `.github/workflows/ci-cd.yml` |
 | O-12 Teste de vazão escalado pela velocidade da máquina | Feito | `test_performance_recovery.py` |
 | A-09 Travas de arquivo também no Windows | Feito | `thesys/filelock.py` |
@@ -538,4 +609,4 @@ python eval/analise/retrieval_bench.py eval/bench/cases.json saida.json
 | T-05 Medição de metadados contra o JATS | Script feito | `eval/training/metadata_eval.py` |
 | T-06 Varredura de limiares no ajuste | Script feito | `eval/training/sweep.py` |
 | O-13 Divisão de `api.py` e `main.tsx` | Adiado: os dois arquivos estão sendo alterados em paralelo no trabalho do chat | — |
-| R-50, R-51 Coerência interna e referencial teórico | Pendente (fase 6) | — |
+| R-50, R-51 Coerência interna e referencial teórico | Protótipos medidos, fora do fluxo da auditoria: R-50 detecta 67,6% com 10,9% de alarme (seção 4.2.3) | `thesys/coherence.py`, `thesys/terminology.py` |

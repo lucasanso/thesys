@@ -13,7 +13,7 @@ import argparse, json, os, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from thesys import case_metrics, deep_analysis
+from thesys import case_metrics, deep_analysis, llm
 from thesys.db import db
 from thesys.worker import DEEP_VERSION
 
@@ -64,7 +64,10 @@ def main():
                  "location": {"page": 1}}
         expected = document(case.get("doc"))
         try:
-            result = deep_analysis.analyze_claim(run, claim)
+            # A repetition reads nothing from the inference cache and stores nothing in it: its cache session is not
+            # a chat session, so cached_response misses and save_response skips (R-42 measures fresh readings).
+            with llm.chat_cache_scope(run.get("cache_scope")):
+                result = deep_analysis.analyze_claim(run, claim)
         except Exception as failure:
             import traceback
             return {**case, "doc": expected, "error": type(failure).__name__,
@@ -78,13 +81,18 @@ def main():
                 "result": {key: result.get(key) for key in ("verdict", "scope_match", "inference", "numeric_conflicts",
                                                             "numbers_to_review", "readings", "citation_status",
                                                             "confidence", "settled_by")}
-                          | {"evidence": [{"document": e.get("document")} for e in result.get("evidence") or []]}}
+                          | {"evidence": [{"document": e.get("document"), "chunk_id": e.get("chunk_id"),
+                                          "quote": (e.get("quote") or "")[:600]} for e in result.get("evidence") or []],
+                             # For the attribution threshold sweep (T-06) and the analysis of judgment errors.
+                             "attribution_score": result.get("attribution_score"),
+                             "rationale": (result.get("rationale") or "")[:600]}}
 
     for repetition in range(args.repeat):
         tag = f"{args.out.stem}-{repetition}" if args.repeat > 1 else args.out.stem
         run = {"id": "benchmark-" + tag + (f"-{time.time_ns()}" if args.repeat > 1 else ""), "project": project,
                "corpus": corpus, "bibliography": "", "prompt": DEEP_VERSION,
-               "scope": {"language": "pt", "mode": "deep", "profile": "padrao"}}
+               "scope": {"language": "pt", "mode": "deep", "profile": "padrao"},
+               **({"cache_scope": f"repeticao-{tag}-{time.time_ns()}"} if args.repeat > 1 else {})}
         started = time.time()
         with ThreadPoolExecutor(args.threads) as pool:
             out = list(pool.map(lambda c: one(c, run), cases))

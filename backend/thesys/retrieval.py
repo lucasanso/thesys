@@ -139,14 +139,81 @@ def reference_like(text):
     return bool(lines) and sum(bool(re.search(r"\b(?:19|20)\d{2}\b", line)) for line in lines) / len(lines) >= 0.15
 
 
+# Text hygiene for passages. Chunks keep exact ranges of the extracted page (PDF highlighting needs them), so noise
+# is removed by choosing the range and the model-facing text is made readable without changing positions.
+COVER = re.compile(r"(?i)see discussions, stats,? and author profiles|researchgate\.net/publication|"
+                   r"\bCITATIONS\s+\d+\s+READS\b|\bREADS\s+\d+\b[^\n]*\bauthors?\b")
+BOILERPLATE = re.compile(
+    r"(?i)^(?:page\s+\d+(?:\s+of\s+\d+)?|p[áa]gina\s+\d+(?:\s+de\s+\d+)?|\d{1,4}|[ivxlc]{1,6}|"
+    r".{0,60}\bet al\.?(?:\s+page\s+\d+)?|(?:https?://|www\.)\S+|doi:?\s*10\.\S+|https?://doi\.org/\S+|"
+    r".*(?:©|copyright|all rights reserved|creative commons|licen[cs]ed under|downloaded from|"
+    r"contents lists available|journal homepage|author manuscript|published online|this article is protected).*|"
+    r".{0,80}\b(?:vol\.?|volume)\s*\d+.{0,40}|.{0,80}\b\d{4}\s*[;,]\s*\d+\s*\(\d+\).{0,30})$")
+
+
+def line_key(line):
+    return re.sub(r"\d+", "#", line.strip().casefold())
+
+
+def running_lines(pages):
+    """Lines repeated at the top or bottom of several pages: journal headers, author footers, page numbers."""
+    counts = {}
+    for page in pages:
+        lines = [line for line in page["text"].splitlines() if line.strip()]
+        for line in {line_key(line) for line in lines[:4] + lines[-4:]}:
+            counts[line] = counts.get(line, 0) + 1
+    least = max(3, len(pages) // 3)
+    # On sparse pages the first and last four lines also contain the body.
+    return {line for line, count in counts.items() if count >= least and len(line) <= 100
+            and len(line.split()) <= 12 and not re.search(r"[.!?]$", line)}
+
+
+def is_noise_line(line, running):
+    stripped = line.strip()
+    return not stripped or line_key(stripped) in running or bool(BOILERPLATE.match(stripped))
+
+
+def trimmed_range(text, start, end, running):
+    """Moves start past leading noise lines and end before trailing ones (positions stay in the original text)."""
+    while start < end:
+        stop = text.find("\n", start, end)
+        stop = end if stop < 0 else stop
+        if not is_noise_line(text[start:stop], running):
+            break
+        start = stop + 1
+    while end > start:
+        newline = text.rfind("\n", start, end)
+        if not is_noise_line(text[newline + 1 if newline >= 0 else start:end], running):
+            break
+        end = newline if newline >= 0 else start
+    return start, end
+
+
+def worth_indexing(text):
+    """Keep short prose, including OCR, snippets and continuations across pages."""
+    words = re.findall(r"[^\W\d_]{2,}", text)
+    letters = sum(map(len, words))
+    return letters >= 120 or (len(words) >= 3 and letters >= 10 and letters >= len(text) * .35)
+
+
+def readable(text):
+    """Joins words split at the end of a line and lines of the same paragraph; paragraph breaks stay."""
+    text = re.sub(r"(?<=[^\W\d_])[-\u00ad][^\S\n]*\n[^\S\n]*(?=[^\W\d_])", "", text)
+    text = re.sub(r"[^\S\n]*(?<!\n)\n(?!\n)[^\S\n]*", " ", text)
+    return re.sub(r"[^\S\n]{2,}", " ", text).strip()
+
+
 def chunks(pages):
     section = "Corpo do documento"
     pages = list(pages)
+    running = running_lines(pages)
     boundaries = [bibliography_boundary(page["text"]) for page in pages]
     ending = next((index for index in range(len(pages) - 1, -1, -1) if boundaries[index]), None)
     in_references = False
     for position, page in enumerate(pages):
         text = page["text"]
+        if position < 2 and COVER.search(text[:3000]):
+            continue  # repository cover page (ResearchGate): no content of the article
         if in_references:
             if reference_like(text):
                 continue
@@ -158,8 +225,11 @@ def chunks(pages):
         headings = {heading.start(): heading.group().strip() for pattern in (HEADINGS, NUMBERED_SECTION)
                     for heading in pattern.finditer(text[:end])}
         headings.update({heading["start"]: heading["title"] for heading in page.get("features", {}).get("headings", [])
-                         if heading["start"] < end})
-        breaks.extend(sorted(headings.items()))
+                         if heading["start"] < end and re.search(r"[^\W\d_]{3,}", heading["title"])
+                         and len(heading["title"]) <= 90})
+        # A short contents page can otherwise be split into one-word sections.
+        if len(text) >= 250 or not CONTENTS.search(text):
+            breaks.extend(sorted(headings.items()))
         for (start, section), (stop, _) in zip(breaks, breaks[1:] + [(end, "")]):
             matches = list(re.finditer(r"\w+|[^\w\s]", text[start:stop]))
             index = 0
@@ -173,7 +243,9 @@ def chunks(pages):
                             break
                 left = start + matches[index].start()
                 right = start + matches[last - 1].end()
-                yield page["number"], section, left, right, text[left:right]
+                left, right = trimmed_range(text, left, right, running)
+                if right > left and worth_indexing(text[left:right]):
+                    yield page["number"], section, left, right, text[left:right]
                 if last == len(matches):
                     break
                 index = last - 55
@@ -298,7 +370,7 @@ def index_texts(rows, metadata, pages):
         layout = [item["text"] for item in [*features.get("captions", []), *features.get("tables", [])]
                   if start - 300 < item["end"] and end + 300 > item["start"]]
         fields = (metadata.get("title"), metadata.get("authors"), section, before, text, after, *layout)
-        yield re.sub(r"(?<=[^\W\d_])[-\u00ad][^\S\n]*\n[^\S\n]*(?=[^\W\d_])", "", "\n".join(filter(None, fields)))
+        yield readable("\n\n".join(filter(None, fields)))
 
 
 def index_batch():
@@ -350,7 +422,7 @@ def fit_token_budget(encoder, rows, texts):
     fitted = []
     for row, text in zip(rows, texts):
         if len(tokenizer.encode(text).ids) > budget:
-            section, passage = row[3], row[-1]
+            section, passage = row[3], readable(row[-1])
             shorter = "\n".join(filter(None, (section, passage)))
             text = shorter if len(tokenizer.encode(shorter).ids) <= budget else passage
         fitted.append(text)
@@ -494,9 +566,9 @@ def rerank_scores(query, rows):
         model = os.environ.get("RERANKER_MODEL")
         if model:
             identity = ["rerank-v1", model, os.environ.get("RERANKER_MODEL_REVISION"), onnx_providers()]
-            scores = local_cache(identity, [(query, row["text"]) for row in missing.values()], rerank_queue())
+            scores = local_cache(identity, [(query, readable(row["text"])) for row in missing.values()], rerank_queue())
         else:
-            scores = reranker().rerank(query, [row["text"] for row in missing.values()], batch_size=4)
+            scores = reranker().rerank(query, [readable(row["text"]) for row in missing.values()], batch_size=4)
         with _SCORES_LOCK:
             for key, score in zip(missing, scores):
                 known[key] = _SCORES[key] = float(score)

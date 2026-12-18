@@ -181,3 +181,24 @@ def test_ingest_prefetch_hands_over_finished_extraction(monkeypatch):
     ahead.refill()
     assert ahead.take("d2", "s2") == {"pages": ["p/d2.pdf"]}
     assert ahead.take("d2", "s2") is None
+
+
+def test_passage_hygiene_keeps_original_positions():
+    from thesys import retrieval
+    header = "Clinical Nursing Studies 2019, Vol. 7, No. 1"
+    body = ("The prevalence of sarcopenia based on low muscle mass among the males and females was 66% and 73%, "
+            "respec-\ntively. The overwhelming majority had class I sarcopenia, specifically 59% of the males and "
+            "most of the females in the long term care sample.")
+    pages = [{"number": n, "text": f"{header}\n\n{body}\n\nHunt et al.\nPage {n}", "review": False} for n in range(1, 5)]
+    rows = list(retrieval.chunks(pages))
+    assert rows and all(header not in text and "Page" not in text for *_, text in rows)
+    for number, _, start, end, text in rows:
+        assert pages[number - 1]["text"][start:end] == text  # exact ranges for PDF highlighting
+    assert "respectively" in retrieval.readable(rows[0][-1]) and "\n" not in retrieval.readable(rows[0][-1])
+
+
+def test_cover_page_and_scraps_are_not_indexed():
+    from thesys import retrieval
+    cover = {"number": 1, "text": "See discussions, stats, and author profiles for this publication\nCITATIONS 12 READS 165\n5 authors, including:", "review": False}
+    scrap = {"number": 2, "text": "28.4 (67)\n2", "review": False}
+    assert list(retrieval.chunks([cover, scrap])) == []

@@ -6,12 +6,14 @@ from itertools import chain
 
 from pydantic import ValidationError
 
-from .evidence import CLASSES, MODEL_CLASSES, Judgment, Quote, literal_evidence, normalize
+from .evidence import CLASSES, MODEL_CLASSES, Judgment, Quote, literal_evidence, normalize, quote_span
+from .numbers import different_scope as incompatible_groups
 from .findings import indeterminate
 from .segmentation import excerpt_spans
 from .confidence import estimate_confidence
 from .db import dump
 from .llm import BOOLEAN, ContextFailure, STRING, InvalidJSON, Paused, Refused, Truncated, array, cached_response, call, digest, object_schema, save_response
+from .retrieval import readable
 
 VERSION = "comparison-1"
 LOG = logging.getLogger(__name__)
@@ -198,20 +200,32 @@ def source_batches(conn, corpus):
         yield batch
 
 
+def cited_quote(item, aliases):
+    """Repair a swapped passage number only for a unique literal match in the same article."""
+    source = aliases[item.chunk_id]
+    quote = item.quote.strip()
+    if 30 <= len(quote) <= 1800 and quote_span(source["text"], quote) is None:
+        matches = [row for row in aliases.values() if row["document"] == source["document"]
+                   and not row.get("review") and quote_span(row["text"], quote)]
+        if len(matches) == 1:
+            source = matches[0]
+    return Quote(chunk_id=source["id"], quote=item.quote)
+
+
 def compare_batch(run, target, rows, *, purpose="comparison", second_reading=False, target_excerpt=None, tiebreak=False):
     order = [*rows[1::2], *rows[::2]] if tiebreak else list(reversed(rows)) if second_reading else rows
     aliases = {str(index): row for index, row in enumerate(order, 1)}
-    payload = {"material": target, "sources": [{"chunk_id": alias, "text": row["text"]} for alias, row in aliases.items()]}
+    payload = {"material": target, "sources": [{"chunk_id": alias, "text": readable(row["text"])} for alias, row in aliases.items()]}
     deep = purpose in {"deep_analysis", "deep_analysis_first"}  # _first: cheap first reading (O-06)
     original_excerpt = deep and target_excerpt is None
     revision = VERSION
     if deep:
         if original_excerpt:
             payload["original_excerpt"] = True
-            revision = f"{run['prompt']}:original-excerpt-3"
+            revision = f"{run['prompt']}:original-excerpt-5"
         else:
             payload["target_excerpt"] = target_excerpt
-            revision = f"{run['prompt']}:evidence-scope-8"
+            revision = f"{run['prompt']}:evidence-scope-10"
     key, cached = cached_response(run["project"], purpose, revision, [payload, rows, second_reading, tiebreak])
     if cached is not None:
         return cached
@@ -241,6 +255,7 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
                 "factuais que estão explícitas. Se o trecho não contiver nenhuma, use indeterminada e diga isso. "
                 "Use sustentada se a evidência cobrir todas as afirmações factuais e parcial se cobrir apenas parte. "
                 "Para uma contradição, identifique em rationale a afirmação específica e o que a fonte diz sobre ela. "
+                "Um valor que diverge da fonte para a mesma medida é contradição, e não apoio parcial. "
             )
         instruction = (
             target_instruction + "Encontre a passagem mais pertinente em sources e copie "
@@ -254,6 +269,11 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
             "Exemplo: no mesmo ensaio de solo, 12 mg/kg de fósforo comparado com 5 mg/kg de fósforo tem escopo direto "
             "e veredito contraditória. Um resultado sobre fósforo no solo comparado com uma afirmação sobre fósforo "
             "na água tem escopo incompatível e veredito indeterminada. Valores iguais no mesmo escopo sustentam a afirmação. "
+            "Compare um a um os números do material com os da fonte: percentuais, médias, razões de chance e de risco, "
+            "intervalos de confiança, valores de p e seus limiares, idades, tamanhos de amostra e número de estudos. "
+            "Se um único valor divergir do que a fonte informa para a mesma medida, população e condições, o veredito é "
+            "contraditória, mesmo que todo o resto esteja correto; não use parcial nesse caso, e cite o valor da fonte "
+            "em rationale. Use parcial somente quando a fonte confirma uma parte do material e não trata do restante. "
             "Uma população incluída no grupo mais amplo da afirmação é cobertura parcial, mesmo se os outros grupos "
             "não tiverem sido avaliados. Use não sustentada somente quando a fonte "
             "pertinente contiver informação que não justifique a alegação; silêncio ou falta de contexto é indeterminada. "
@@ -264,6 +284,15 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
         instruction += " Faça uma leitura independente. Confira se a população, a medida e o desenho do estudo são comparáveis."
     elif second_reading:
         instruction += " Faça uma segunda leitura e confira separadamente o escopo e os resultados numéricos."
+    if deep and (second_reading or tiebreak):
+        instruction += (
+            " Copie de cada trecho somente o fragmento contínuo que decide a questão, sem traduzir, abreviar ou"
+            " juntar frases distantes. Inclua a medida e o valor na citação. Em tabelas, conserve os rótulos."
+            " Diferencie um valor errado sobre o mesmo estudo (número de grupos, duração, equipamento,"
+            " coeficiente ou resultado) de um valor real sobre outra população ou outro desfecho."
+            " O primeiro contradiz a descrição do estudo. O segundo não basta para contradizê-la."
+            " Verifique também se a direção do efeito ou a negação foi invertida."
+        )
     failure = "A avaliação não produziu uma citação que pudesse ser conferida no texto da fonte."
 
     def rejected(attempt, code):
@@ -299,9 +328,8 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
             failure = "O modelo indicou um identificador de fonte que não existe na busca."
             rejected(attempt, "fonte_id_invalido")
             continue
-        evidence = literal_evidence([
-            Quote(chunk_id=aliases.get(item.chunk_id, {}).get("id", ""), quote=item.quote) for item in judgment.evidence
-        ], rows, allow_short_source=True)
+        evidence = literal_evidence([cited_quote(item, aliases) for item in judgment.evidence],
+                                    rows, allow_short_source=True)
         if (judgment.verdict in MODEL_CLASSES and (evidence or (evidence == [] and judgment.verdict == "indeterminada"))
                 and judgment.rationale.strip() and not any(e["review_required"] for e in evidence)):
             result = {**judgment.model_dump(), "evidence": evidence}
@@ -319,7 +347,8 @@ def compare_batch(run, target, rows, *, purpose="comparison", second_reading=Fal
                     confirmed_scope = (original_scope is not None
                                        and original_scope == source_scope == trial_scope(target, within=original_scope))
                     direct_scope = result["scope_match"] == "direto" and checks["result_form"] == "percentuais pontuais"
-                    rates = point_rates(target, original, quote) if confirmed_scope or direct_scope else None
+                    compatible = not different_scope and not incompatible_groups(original, quote)
+                    rates = point_rates(target, original, quote) if compatible and (confirmed_scope or direct_scope) else None
                     if rates:
                         claimed, reported, conflict = rates
                         if conflict:

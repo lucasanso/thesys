@@ -1,15 +1,19 @@
 """Entry point for the resource-limited PDF extraction process."""
+import html
 import json
 import os
 import re
 import resource
 import sys
+import unicodedata
+import xml.etree.ElementTree as ET
 from statistics import median
 from urllib.parse import urlsplit
 
 import pymupdf
 
 from . import layout_gpu
+from .citations import printed_byline
 
 from .ocr_contract import MAX_IMAGE_BYTES, MAX_OCR_TEXT, MIN_OCR_CONFIDENCE, ROCM_OCR_FAILED
 
@@ -76,6 +80,10 @@ def byline(line):
     return pieces
 
 
+COVER_PAGE = re.compile(r"(?i)see discussions, stats,? and author profiles|researchgate\.net/publication|"
+                        r"\bCITATIONS\s+\d+\s+READS\b|\bREADS\s+\d+\b[^\n]*\bauthors?\b")
+
+
 def article_metadata(raw, first):
     lines = [line.strip() for line in first[:2200].splitlines() if line.strip()]
     front = []
@@ -119,6 +127,8 @@ def article_metadata(raw, first):
     after_title = [run for run in runs if title and any(line in title for line in front[:run["start"]])]
     chosen = (after_title or runs)[:1]
     names = chosen[0]["names"] if chosen and (len(chosen[0]["names"]) > 1 or after_title) else []
+    if printed := printed_byline(first):
+        names = printed.split("; ")
     candidates = [[], [], []]
     for line in front:
         issue = ISSUE.search(line)
@@ -139,6 +149,140 @@ def article_metadata(raw, first):
             "doi": header_doi[0].rstrip(".,;)") if header_doi else None,
             "year": next(iter(years)) if len(years) == 1 else None,
             **({"years": cited_years} if len(cited_years) > 1 else {})}
+
+
+MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+# "Prev Med. 2025 March ; 192: 108240", "npj Health Systems | (2025) 2:3": the line that cites the article itself.
+SELF_CITATION = re.compile(r"(?im)^.{3,80}?(?:\.\s*|\|\s*\()((?:19|20)\d{2})(?:\)\s*\d+\s*:|\s+" + MONTH + r"\b[^\n;]{0,12};)")
+RELEASED = re.compile(r"(?i)(?:published(?:\s+online)?|publicad[oa]|available online|©|copyright)[^\n]{0,40}?\b((?:19|20)\d{2})\b")
+ACCEPTED = re.compile(r"(?i)\b(?:accepted|aceito|aprovado)\b[^\n]{0,30}?\b((?:19|20)\d{2})\b")
+
+
+def printed_year(text):
+    """Publication year from the citation line, the publication or copyright notice or, last, the acceptance date."""
+    for pattern in (SELF_CITATION, RELEASED, ACCEPTED):
+        years = {int(year) for year in pattern.findall(text[:6200])}
+        if len(years) == 1:
+            return years.pop()
+    return None
+
+
+def headline(page):
+    """The title as printed: the largest text in the upper part of the first page, with its wrapped lines."""
+    lines = []
+    for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]:
+        for line in block.get("lines", ()):
+            spans = [span for span in line["spans"] if span["text"].strip() and not span["flags"] & 1]
+            if not spans or line["bbox"][1] > page.rect.height * .7 or abs(line["dir"][1]) > .1:
+                continue
+            size = max(span["size"] for span in spans)
+            # Smaller marks on the same line are footnote calls.
+            text = "".join(span["text"] for span in line["spans"] if not span["flags"] & 1 and span["size"] > size * .7)
+            lines.append((round(size, 1), line["bbox"], " ".join(text.split())))
+    body = sorted(size for size, _, text in lines for _ in range(len(text)))
+    if not body:
+        return ""
+    body = body[len(body) // 2]
+    for size in sorted({size for size, _, _ in lines if size > body * 1.15}, reverse=True):
+        group = []
+        for other, box, text in sorted((line for line in lines if abs(line[0] - size) <= .6), key=lambda line: (line[1][1], line[1][0])):
+            if group and box[1] - group[-1][0][3] > size * 1.5:
+                break
+            group.append((box, text))
+        title = ""
+        for _, text in group:
+            title += ("" if not title or re.search(r"\w[-‐]$", title) else " ") + text
+        if (len(title) >= 25 and len(title.split()) >= 4 and len(title) <= 350 and not JUNK_TITLE.search(title)
+                and not JOURNAL.search(" ".join(title.split()[:6])) and not DOI.search(title) and not byline(title)):
+            return title
+    return ""
+
+
+CREDENTIAL = re.compile(r"(?:[A-Z]{1,3}[a-z]{0,3}){1,3}(?:\([A-Za-z]+\))?|[A-Z][a-z]?\.(?:[A-Z][a-z]*\.)+")
+
+
+def typeset_byline(page, title):
+    """Names printed right below the title. Superscripts, which glue affiliation letters to surnames, are left out."""
+    wanted, rows, under = squeeze(title), [], None
+    for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]:
+        for line in block.get("lines", ()):
+            spans = [span for span in line["spans"] if span["text"].strip()]
+            if not spans:
+                continue
+            size = max(span["size"] for span in spans)
+            text = " ".join("".join(span["text"] for span in line["spans"]
+                                    if not span["flags"] & 1 and span["size"] > size * .7).split())
+            if len(squeeze(text)) >= 2 and squeeze(text) in wanted and not rows:
+                under = line["bbox"]
+            elif under and line["bbox"][1] >= under[1]:
+                rows.append((round(line["bbox"][1]), line["bbox"][0], size, text))
+    names, expected = [], None
+    for _, _, size, text in rows[:24]:
+        if re.match(r"(?i)\W*(?:abstract|resumo|background|keywords|introdu)", text):
+            break
+        if expected and abs(size - expected) > .6:
+            continue  # affiliations and identifiers between the names of a list, one author per line
+        found = []
+        for piece in re.split(r"\s*[,;•·|]\s*|\s+(?:and|e|y|&)\s+|^(?:and|e|y|&)\s+", re.sub(r"[*⁎†‡§¶#\u200b-\u200d]+", " ", text)):
+            piece = " ".join(piece.split())
+            if not piece or CREDENTIAL.fullmatch(piece) and len(piece.split()) == 1:
+                continue
+            if not byline(piece):
+                break
+            found.append(piece)
+        else:
+            names.extend(found)
+            expected = expected or (size if found else None)
+            continue
+        if names or len(rows) and not expected and len(text) > 60:
+            break
+    return list(dict.fromkeys(names))
+
+
+def squeeze(value):
+    value = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(c for c in value if c.isalnum())
+
+
+def pdf_metadata(pdf, first, number=0):
+    """Supplement the printed byline with the typeset title and the bibliographic XMP embedded in this PDF."""
+    result = article_metadata({**(pdf.metadata or {}), "title": html.unescape((pdf.metadata or {}).get("title") or "")}, first)
+    printed = headline(pdf[number])
+    if printed and squeeze(printed) != squeeze(result["title"]):
+        # Reading the byline again with the right title keeps title lines from being taken for names.
+        result = article_metadata({**(pdf.metadata or {}), "title": printed}, first)
+        result["title"] = printed
+    if names := typeset_byline(pdf[number], result["title"]):
+        result["authors"] = "; ".join(names)[:350]
+    if not result["year"]:
+        result["year"] = printed_year(first)
+    return embedded_metadata(pdf, first, result)
+
+
+def embedded_metadata(pdf, first, result):
+    try:
+        packet = pdf.get_xml_metadata()
+        if not packet or len(packet) > 500_000 or "<!DOCTYPE" in packet.upper():
+            return result
+        root = ET.fromstring(packet)
+    except (ET.ParseError, ValueError, RuntimeError):
+        return result
+    ns = {"dc": "http://purl.org/dc/elements/1.1/",
+          "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#"}
+
+    page = squeeze(first[:8000])
+    for item in root.findall(".//dc:title//rdf:li", ns):
+        title = " ".join(html.unescape(item.text or "").split())
+        if len(title) >= 16 and not JUNK_TITLE.search(title) and squeeze(title) in page \
+                and squeeze(title) not in squeeze(result["title"]):
+            result["title"] = title[:350]
+            break
+    creators = [(item.text or "").strip() for item in root.findall(".//dc:creator//rdf:li", ns)]
+    if creators and 2 <= len(creators[0].split()) <= 8:
+        first_name = re.findall(r"[^\W\d_]+", creators[0])
+        if first_name and all(squeeze(w) in page for w in first_name if len(w) >= 3) and any(len(w)>=3 for w in first_name):
+            result["authors"] = "; ".join(filter(None,creators))[:350]
+    return result
 
 
 def layout_features(page, blocks):
@@ -285,8 +429,10 @@ def extract(path):
             pages.append({"number": index, "text": text, "review": review, "printed": label or None,
                           "features": {} if review or index in ocr_pages else layout_features(page, blocks)})
 
-        raw = pdf.metadata or {}
-        metadata = {**article_metadata(raw, pages[0]["text"]), "pages": len(pages),
+        # A repository cover page (ResearchGate) is not the article: its "title" is a download counter.
+        front = next((index for index, page in enumerate(pages[:2]) if not COVER_PAGE.search(page["text"][:3000])), 0)
+        first = pages[front]["text"]
+        metadata = {**pdf_metadata(pdf, first, front), "pages": len(pages),
                     "review_pages": [p["number"] for p in pages if p["review"]], "ocr_pages": ocr_pages}
         if ocr_pages:
             metadata["ocr_engine"] = "rocm" if rocm_url else "tesseract"

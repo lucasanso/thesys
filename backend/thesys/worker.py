@@ -584,12 +584,12 @@ def heartbeat(table, job, stop):
 
 
 def process_once(lane=None):
-    if lane != "ingest":
+    if lane not in {"ingest", "chat"}:
         release_waiting()
         probe_provider()
-    jobs = (("audits", audit), ("chat_jobs", process_chat_job), ("documents", ingest))
-    for table, handler in jobs:
-        if lane == "ingest" and table != "documents" or lane == "audit" and table == "documents":
+    jobs = (("audit", "audits", audit), ("chat", "chat_jobs", process_chat_job), ("ingest", "documents", ingest))
+    for owner, table, handler in jobs:
+        if lane is not None and owner != lane:
             continue
         record = take(table)
         if not record:
@@ -686,6 +686,24 @@ def env_release_hours():
     return env_int("LLM_UNKNOWN_RESERVATION_HOURS", 72, low=1, high=8760)
 
 
+def chat_loop(stop):
+    """One FIFO consumer shares the audit worker's model queues and provider limits.
+
+    A long audit can occupy the main loop for hours. Never take a second audit here
+    or run a second chat concurrently against the same conversation history.
+    """
+    while not stop.is_set():
+        try:
+            with db() as conn:
+                pending = conn.execute("SELECT 1 FROM chat_jobs WHERE status='queued' LIMIT 1").fetchone()
+            if pending and process_once("chat"):
+                continue
+        except Exception:
+            LOG.exception("Falha ao consultar a fila do chat")
+            stop.wait(1)
+        stop.wait(.25)
+
+
 def work_loop(lane, lock_name, warm=None):
     setup_logging()
     if lane == "ingest":
@@ -703,13 +721,23 @@ def work_loop(lane, lock_name, warm=None):
         elif warm is not None:
             # Loading the GPU models peaks at several GB per process; two lanes loading at once exceed the container limit.
             warm.wait(300)
-        last = 0
-        while True:
-            if time.monotonic() - last >= 30:
-                recover(lane)
-                last = time.monotonic()
-            if not process_once(lane):
-                time.sleep(1)
+        stop = Event()
+        chat = None
+        if lane == "audit":
+            chat = Thread(target=chat_loop, args=(stop,), name="chat", daemon=True)
+            chat.start()
+        try:
+            last = 0
+            while True:
+                if time.monotonic() - last >= 30:
+                    recover(lane)
+                    last = time.monotonic()
+                if not process_once(lane):
+                    time.sleep(1)
+        finally:
+            stop.set()
+            if chat:
+                chat.join()
 
 
 def main():

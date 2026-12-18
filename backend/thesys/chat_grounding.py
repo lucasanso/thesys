@@ -5,8 +5,8 @@ from difflib import SequenceMatcher
 
 from . import nli
 from .evidence import normalize
-from .numbers import quantities
-from .retrieval import search_terms
+from .numbers import compare, different_scope, quantities
+from .retrieval import readable, search_terms
 from .segmentation import sentence_ends
 
 MARKER = re.compile(r"\[(M?\d+)\]")
@@ -27,6 +27,9 @@ INTRO = {"a base indica que", "a fonte relata que", "o estudo relata que", "segu
 
 def sentence_parts(text):
     for line in text.splitlines():
+        # Providers sometimes put the reference after the full stop. Attach it before splitting.
+        line = re.sub(r"([.!?])\s+((?:\[M?\d+\][ \t]*)+)(?=$|\s|[A-ZÀ-Ý])",
+                      lambda m: " " + m[2].strip() + m[1] + " ", line)
         first = 0
         for last in [*sentence_ends(line), len(line)]:
             piece = line[first:last].strip()
@@ -75,15 +78,43 @@ def lexical_support(claim, source):
 def knowledge_support(claim, sources, scores=None):
     valid = []
     for alias, row in sources.items():
-        if full_sentence(claim, row["text"]):
+        text = readable(row["text"])
+        if full_sentence(claim, text):
             valid.append(alias)
         elif scores is None:
-            if lexical_support(claim, row["text"]):
+            if lexical_support(claim, text):
                 valid.append(alias)
         elif (score := scores.get((claim, alias))) and score[0] >= nli.STRONG and score[2] < .1:
-            if not numbers_in(claim) - numbers_in(row["text"]):
+            if not different_scope(claim, text) and not compare(claim, text)[0]:
                 valid.append(alias)
     return valid
+
+
+def support_scores(pairs, knowledge):
+    """Check the whole passage, then shorter premises if irrelevant context obscured the match."""
+    passages = {alias: readable(row["text"]) for alias, row in knowledge.items()}
+    estimates = nli.classify([(passages[alias][:1400], claim) for claim, alias in pairs])
+    if len(estimates) != len(pairs):
+        return None
+    scores = dict(zip(pairs, estimates))
+    windows = []
+    for pair, (entails, _, contradicts) in scores.items():
+        claim, alias = pair
+        text = passages[alias]
+        if entails >= nli.STRONG or contradicts >= nli.STRONG or len(text) < 400:
+            continue
+        sentences = list(sentence_parts(text))
+        for i in range(0, len(sentences), 2):
+            premise = " ".join(sentences[max(0, i - 1):i + 2])
+            if premise != text and not different_scope(claim, premise) and not compare(claim, premise)[0]:
+                windows.append((pair, premise))
+    if windows:
+        windows = windows[:24]
+        estimates = nli.classify([(text, pair[0]) for pair, text in windows])
+        for (pair, _), score in zip(windows, estimates):
+            if score[0] > scores[pair][0] and score[2] < .1:
+                scores[pair] = score
+    return scores
 
 
 def verify_answer(text, knowledge, material):
@@ -95,11 +126,9 @@ def verify_answer(text, knowledge, material):
                        if claim and alias in knowledge and not full_sentence(claim, knowledge[alias]["text"])))
         if batches:
             try:
-                estimates = nli.classify([(knowledge[alias]["text"][:1400], claim) for claim, alias in batches])
+                scores = support_scores(batches, knowledge)
             except Exception:
-                estimates = []
-            if len(estimates) == len(batches):
-                scores = dict(zip(batches, estimates))
+                scores = None
     kept, rejected = [], []
     for sentence, claim, ids in pieces:
         if not ids or any(not MARKER.fullmatch(piece) for piece in BRACKET.findall(sentence)):

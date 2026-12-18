@@ -1,5 +1,4 @@
 """Verify extracted claims against the project's article library."""
-import math
 import os
 
 from .audit import fit, indeterminate, normalize
@@ -7,8 +6,9 @@ from .execution import CLAIM, claim_profile, step
 from .comparison import CAUSAL_CLAIM, compare_batch, find_documented_limit
 from .confidence import estimate_confidence
 from .evidence import NO_REFERENCE, OUTSIDE_SCOPE, SOURCE_UNAVAILABLE
-from .judgment import citation_sources, official_reference, queries, unresolved_citation, verify_uncited
+from .judgment import cited_passages, official_reference, queries, verify_claim
 from .llm import Paused, ProviderError, TechnicalFailure, inference_identity
+from .numbers import different_scope
 from .retrieval import query_embedding_scope, retrieve
 from . import decisor, verification
 
@@ -54,7 +54,9 @@ def weigh_evidence(judgment, cited):
         return judgment
     else:
         reason = "As passagens recuperadas não permitem confirmar se as condições da fonte e da afirmação são comparáveis."
-    return {**judgment, "verdict": "indeterminada", "rationale": reason}
+    # What the reader concluded still counts as a reading when numbers and NLI settle the claim.
+    return {**judgment, "verdict": "indeterminada", "rationale": reason,
+            **({"read_verdict": verdict} if match != "incompatível" else {})}
 
 
 def calibrate(result, confidence):
@@ -62,89 +64,83 @@ def calibrate(result, confidence):
     score = decisor.calibrated({**result, "confidence": confidence})
     if score is None:
         return confidence
-    return {**confidence, "score": score, "method": "decisor-calibrado", "heuristic_score": confidence.get("score")}
-
-
-def prioritize_sources(rows):
-    selected, remaining = [], []
-    per_document = {}
-    for row in rows:
-        document = row["document"]
-        count = per_document.get(document, 0)
-        (selected if count < 2 else remaining).append(row)
-        per_document[document] = count + 1
-    return selected + remaining
+    return {**confidence, "score": score, "method": "decisor-calibrado", "heuristic_score": confidence.get("score"),
+            "level": "alta" if score >= 75 else "moderada" if score >= 55 else "baixa"}
 
 
 @query_embedding_scope
 def analyze_claim(run, claim):
+    """Every exit gets the calibrated confidence (O-02), the uncited and unresolved ones included."""
+    result = analyze(run, claim)
+    confidence = result.get("confidence") or {}
+    if confidence.get("method") == "decisor-calibrado" or result.get("verdict") == "indeterminada":
+        return result
+    return {**result, "confidence": calibrate(result, confidence)}
+
+
+def analyze(run, claim):
     corpus = run["corpus"]
     if claim.get("extraction_status") == "sem_afirmacao":
         return indeterminate(claim, "O trecho foi lido, mas não contém uma afirmação factual identificada para verificar.", "sem_afirmacao")
     if claim.get("extraction_status") == "sem_citacao":
         finding = indeterminate({**claim, "citation_status": "sem citação"}, "O modo de auditoria de citações pulou este trecho sem referência.")
         return {**finding, "needs_review": False, "recommendation": "", "assessment": "fora do filtro"}
-    citation = claim["citation"]
-    if not citation and corpus:
-        return verify_uncited(run, claim)
-    cited, unresolved = citation_sources(run, citation) if citation else ([], [])
-    ambiguous = any(state == "ambígua" for _, state, _ in unresolved)
-    citation_status = ("localizada" if cited else "ambígua" if ambiguous else "não localizada") if citation else "sem citação"
-    claim = {**claim, "citation_status": citation_status, "citation_documents": cited}
-    all_ids = [doc["id"] for doc in corpus]
-    query = claim["claim"]
-    search_query = query if query == claim["quote"] else f"{query}\n{claim['quote']}"
-    if citation and not cited:
-        return unresolved_citation(run, claim, unresolved)
-    ids = cited
-    if not ids:
+    if not corpus and not claim["citation"]:
         return indeterminate(claim, "A biblioteca do projeto não tem artigos disponíveis para verificar a afirmação.")
+    return verify_claim(run, claim, read_cited=deep_cited)
+
+
+def deep_cited(run, claim, search_query, cited, unresolved, *, chosen):
+    query, citation, corpus = claim["claim"], claim["citation"], run["corpus"]
     causal = bool(CAUSAL_CLAIM.search(normalize(claim["quote"])))
 
     # Most cited articles are in English: the translated query is what BM25 and the reranker match, and without it
     # the passage that settles the claim was missing from the first 8 in 12% to 24% of the claims (docs 4.2).
-    searches = queries(run, claim, search_query, ids)
+    searches = queries(run, claim, search_query, cited)
     if causal and len(cited) == 1:
         searches = [search + " causalidade desenho observacional causal inference observational design" for search in searches]
 
-    def evidence_rows(candidate_limit, limit):
-        found = {}
-        for search in searches:
-            rows = step("evidencias_recuperadas", [run.get("index_identity"), search, ids, candidate_limit, limit],
-                        lambda: retrieve(run["project"], search, ids, candidate_limit, limit,
-                                         allow_lexical_fallback=True, passage_size=1400))
-            for row in rows:
-                previous = found.get(row["id"])
-                if previous is None or row.get("rerank_score", -math.inf) > previous.get("rerank_score", -math.inf):
-                    found[row["id"]] = row
-        rows = list(found.values())
-        if any("rerank_score" in row for row in rows):
-            rows.sort(key=lambda row: -row.get("rerank_score", -math.inf))
-        usable = [row for row in rows if not row["review"]][:limit]
-        return fit(prioritize_sources(usable) if len(ids) > 1 else usable, budget=6800, query=searches[0])
+    def evidence_rows(candidate_limit, limit, *, previous=(), anchors=(), rerank_top=None):
+        ranked = cited_passages(run, searches, cited, candidate_limit, limit, search=retrieve,
+                                passage_size=1400, rerank_top=rerank_top)
+        # Exclude already read windows before spending the next context budget. A cropped
+        # fragment is not a new candidate just because fit() shifted its offsets.
+        fresh = [row for row in ranked if not any(
+            row["id"] == old["id"] and row["start"] >= old["start"] and row["end"] <= old["end"]
+            for old in previous)]
+        selected = fresh
+        if anchors:
+            anchor_ids = {row["id"] for row in anchors}
+            selected = [*anchors, *(row for row in fresh if row["id"] not in anchor_ids)]
+            selected.extend(row for row in previous if row["id"] not in anchor_ids)
+        return fit(selected, budget=6800, query=searches[0])
 
     def settle(evidence, verdicts):
         """Indeterminate after the readings: let the numbers and the NLI model decide, if they agree with a reading."""
-        checks = verification.independent_checks(query, claim["quote"], evidence, citation)
-        verdict = verification.settle_indeterminate(evidence, verdicts, checks, cited)
+        if (claim.get("citation_origin") == "herdada" or len({e["document"] for e in evidence}) > 1
+                or any(item.get("review_required") or different_scope(claim["quote"], item["quote"])
+                       for item in evidence)):
+            return None
+        quoted = [item for item in evidence if item["document"] in cited]
+        checks = verification.independent_checks(query, claim["quote"], quoted, citation)
+        verdict = verification.settle_indeterminate(quoted, verdicts, checks, cited)
         if not verdict:
             return None
-        quoted = [item for item in evidence if item["document"] in cited] or evidence
         return {"verdict": verdict, "evidence": quoted, "scope_match": "incerto", "needs_review": True,
                 "missing_information": [], "issue_types": [], "settled_by": "verificacao_independente",
                 "rationale": "As leituras não concluíram; a checagem numérica e o modelo de inferência local "
                              f"leem a evidência citada como {verdict}. Confira as passagens."}
 
-    rows = evidence_rows(20, 8) if ids else []
+    rows = evidence_rows(20, 8)
     if not rows:
         return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.", "sem_trechos_recuperados")
 
     original_excerpt = claim.get("extraction_status") == "trecho_original"
     cascade = bool(os.environ.get("LLM_FIRST_READING_MODEL", "").strip())
 
-    def compare(evidence, *, second_reading=False, tiebreak=False):
+    def compare(evidence, *, second_reading=False, tiebreak=False, stage=None):
         context = {**run, "current_page": claim.get("location", {}).get("page")}
-        stage = "desempate" if tiebreak else "segunda_leitura" if second_reading else "primeira_leitura"
+        stage = stage or ("desempate" if tiebreak else "segunda_leitura" if second_reading else "primeira_leitura")
         cheap_first = cascade and not (second_reading or tiebreak)
         purpose = "deep_analysis_first" if cheap_first else "deep_analysis"
         result = step(stage, [inference_identity(), run.get("prompt"), query, claim["quote"], evidence, original_excerpt,
@@ -164,17 +160,24 @@ def analyze_claim(run, claim):
                 verified_limit = {**limit, "issue_types": ["limitação metodológica"], "missing_information": []}
                 break
     first = verified_limit or compare(rows)
-    if cascade and not verified_limit and first["verdict"] in {"sustentada", "parcial"}:
+    if cascade and not verified_limit and first["verdict"] in {"indeterminada", OUTSIDE_SCOPE}:
+        # The first context contains the highest ranked passages. Let the main reader see
+        # them too before replacing them with less relevant ones in the expanded search.
+        first = compare(rows, second_reading=True)
+    elif cascade and not verified_limit and first["verdict"] in {"sustentada", "parcial"}:
         # The cheap reading is kept only when an independent check confirms it; otherwise the strong model decides.
         confirm = verification.independent_checks(query, claim["quote"], first["evidence"], citation)
         inference = confirm["inference"] or {}
-        if confirm["conflicts"] or inference.get("entailment", 0.) < verification.nli.STRONG:
+        if confirm["missing_numbers"] or confirm["conflicts"] or inference.get("entailment", 0.) < verification.nli.STRONG:
             first = compare(rows, second_reading=True)
     judgment = first
     repeated = False
     readings = []
+    expanded = []
     if not verified_limit and (first["verdict"] in CRITICAL_VERDICTS or first["verdict"] in {"indeterminada", OUTSIDE_SCOPE}):
-        expanded = evidence_rows(40, 16) or rows
+        used_ids = {item.get("chunk_id") for item in first["evidence"]}
+        anchors = [row for row in rows if row["id"] in used_ids][:2] or rows[:1]
+        expanded = evidence_rows(40, 16, previous=rows, anchors=anchors) or rows
         seen = {(row["id"], row["start"], row["end"]) for row in rows}
         has_new_evidence = any((row["id"], row["start"], row["end"]) not in seen for row in expanded)
         explicit_limit = first["verdict"] == "não sustentada" and first.get("explicit_limitation")
@@ -184,8 +187,6 @@ def analyze_claim(run, claim):
         if first["verdict"] in CRITICAL_VERDICTS or has_new_evidence:
             judgment = compare(expanded, second_reading=True)
             repeated = first["verdict"] == judgment["verdict"]
-            if not cited and first["verdict"] in CRITICAL_VERDICTS and judgment["verdict"] == "indeterminada":
-                judgment = {**judgment, "rationale": "Uma segunda leitura das passagens não confirmou a classificação inicial."}
         if first["verdict"] != judgment["verdict"] and first["evidence"] and judgment["evidence"]:
             attempts = [first, judgment]
             try:
@@ -214,21 +215,32 @@ def analyze_claim(run, claim):
                               "Confira as passagens originais antes de concluir.")
                     return {**indeterminate(claim, reason), "evidence": list(evidence.values()), "scope_match": "incerto",
                             "readings": readings}
+    if (judgment["verdict"] == "indeterminada" and cited and len(cited) <= 2 and not verified_limit
+            and not any(item["document"] in cited for item in judgment["evidence"])):
+        # R-40: in 48 of the 70 indeterminate results of the Tese set the readings quoted nothing, because the passage
+        # was past the 12 the reranker orders. Before concluding, rerank 60 candidates of the cited source and read
+        # once more the passages not read yet.
+        deeper = evidence_rows(60, 24, previous=[*rows, *expanded], rerank_top=60)
+        if deeper:
+            last = compare(deeper[:8], second_reading=True, stage="busca_profunda")
+            if last["verdict"] != "indeterminada":
+                judgment = {**last, "needs_review": True}
     if judgment["verdict"] == "indeterminada":
-        settled = settle(judgment["evidence"], [item["verdict"] for item in (first, judgment)
-                                                if item["verdict"] != "indeterminada"])
+        concluded = [item.get("read_verdict") or item["verdict"] for item in (first, judgment)]
+        settled = settle(judgment["evidence"], [verdict for verdict in concluded if verdict != "indeterminada"])
         if not settled:
             return {**indeterminate(claim, judgment["rationale"]), "evidence": judgment["evidence"],
                     "scope_match": judgment["scope_match"]}
         judgment = settled
     # O-01: numbers and NLI, as in the audit flow.
-    checks = verification.independent_checks(query, claim["quote"], judgment["evidence"], citation)
-    judgment, independent = verification.apply_checks(judgment, checks)
+    judgment, checks, independent = verification.verify_result(claim, judgment)
 
     verdict = judgment["verdict"]
     used = {evidence["document"] for evidence in judgment["evidence"]}
     used_citation = bool(used.intersection(cited))
     missing_information = [*judgment["missing_information"], *(f"{marker}: referência {state}" for marker, state, _ in unresolved)]
+    if chosen:
+        missing_information.append("Referência ambígua. Confira a fonte selecionada pelo conteúdo.")
     requires_review = bool(judgment["needs_review"] or missing_information or (used and not used_citation))
     complementary = {row["document"]: {key: row[key] for key in ("document", "name", "page", "format")}
                      for row in rows if row["document"] not in used}

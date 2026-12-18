@@ -7,7 +7,8 @@ the probability that the verdict is right, learned from labelled cases (R-41: EC
     (then set DECISOR_MODEL=/srv/models/decisor.json; without it the heuristic score is kept)
 
 Signals: verdict, NLI entailment and contradiction, numeric conflicts and numbers to review, scope match,
-whether the readings agreed, whether the citation was located, number of quoted sources, heuristic score.
+whether the readings agreed, the citation status, number of quoted sources, heuristic score and, for an uncited
+claim, the attribution score, its margin and the number of candidate articles.
 """
 import argparse
 import json
@@ -16,23 +17,37 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-VERDICTS = ("sustentada", "parcial", "contraditória", "não sustentada")
+VERDICTS = ("sustentada", "parcial", "contraditória", "não sustentada", "fora do escopo da fonte",
+            "fonte não disponível", "sem referência", "sem atribuição")
 SCOPES = ("direto", "parcial", "incerto", "incompatível")
+STATUSES = ("localizada", "desambiguada", "ambígua", "não localizada", "sem citação")
+# Version 2 calibrates every conclusive verdict, the uncited ones included (docs 4.2.2: before it, a confidence of
+# 0.99 was right in 45% of the Tese cases). A model trained on other features is ignored.
+VERSION = 2
 
 
 def features(result):
     inference = result.get("inference") or {}
-    heuristic = (result.get("confidence") or {}).get("score")
+    confidence = result.get("confidence") or {}
+    # A recorded result keeps the heuristic score beside the calibrated one; the decisor learns from the heuristic.
+    heuristic = confidence["heuristic_score"] if "heuristic_score" in confidence else confidence.get("score")
+    attribution = result.get("attribution_score") or {}
+    best, margin = attribution.get("score"), attribution.get("margin")
     vector = [1.]
     vector += [float(result.get("verdict") == name) for name in VERDICTS]
     vector += [float(result.get("scope_match") == name) for name in SCOPES]
+    vector += [float(result.get("citation_status") == name) for name in STATUSES]
     vector += [float(inference.get("entailment", 0.)), float(inference.get("contradiction", 0.)),
                float(bool(inference)), float(bool(result.get("numeric_conflicts"))),
                float(bool(result.get("numbers_to_review"))), float(bool(result.get("readings"))),
-               float(result.get("citation_status") in {"localizada", "desambiguada"}),
                min(3., len({e.get("document") for e in result.get("evidence") or []})) / 3,
                (heuristic / 100) if isinstance(heuristic, (int, float)) else .5,
-               float(result.get("settled_by") == "verificacao_independente")]
+               float(isinstance(heuristic, (int, float))),
+               float(result.get("settled_by") == "verificacao_independente"),
+               float(isinstance(best, (int, float))),
+               max(-3., min(3., best)) / 3 if isinstance(best, (int, float)) else 0.,
+               max(0., min(3., margin)) / 3 if isinstance(margin, (int, float)) else 0.,
+               min(3., len(attribution.get("candidates") or ())) / 3]
     return vector
 
 
@@ -58,7 +73,9 @@ def model():
     path = os.environ.get("DECISOR_MODEL", "")
     if not path or not Path(path).exists():
         return None
-    return json.loads(Path(path).read_text())["weights"]
+    saved = json.loads(Path(path).read_text())
+    weights = saved["weights"]
+    return weights if saved.get("version") == VERSION and len(weights) == len(features({})) else None
 
 
 def calibrated(result):
@@ -85,7 +102,7 @@ def main():
     if len(rows) < 50:
         raise SystemExit("Poucos casos conclusivos para treinar (mínimo 50).")
     weights = train(rows, labels)
-    args.out.write_text(json.dumps({"weights": weights, "cases": len(rows), "positive": sum(labels)}))
+    args.out.write_text(json.dumps({"version": VERSION, "weights": weights, "cases": len(rows), "positive": sum(labels)}))
     print(f"decisor treinado com {len(rows)} casos ({sum(labels):.0f} corretos) em {args.out}")
 
 

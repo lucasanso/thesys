@@ -57,10 +57,12 @@ def wait_queue(project, depth):
 
 def main():
     path = os.path.join(DATA, "projects.json")
-    saved = {g["name"]: g for g in json.load(open(path, encoding="utf-8"))} if os.path.exists(path) else {}
+    # Existing projects are found by name, so a rerun never creates duplicates.
+    saved = {p["name"]: p for p in call("GET", "/projects") if p.get("name", "").startswith("Corpus R-01")}
     plan = groups()
     for group in plan:
         group["works"] = sorted(group["works"])
+    for group in plan:
         group["id"] = saved.get(group["name"], {}).get("id")
         if not group["id"]:
             group["id"] = call("POST", "/projects", {"name": group["name"]})["id"]

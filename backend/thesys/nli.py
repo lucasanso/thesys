@@ -38,11 +38,14 @@ def model():
 
     repository = os.environ["NLI_MODEL"]
     cache = os.environ.get("MODEL_CACHE")
-    path = hf_hub_download(repository, os.environ.get("NLI_FILE", DEFAULT_FILE), cache_dir=cache)
-    tokenizer = Tokenizer.from_file(hf_hub_download(repository, "tokenizer.json", cache_dir=cache))
+    # A local folder (a model trained here, T-02) holds the same three files as the repository.
+    fetch = ((lambda name: os.path.join(repository, name)) if os.path.isdir(repository)
+             else (lambda name: hf_hub_download(repository, name, cache_dir=cache)))
+    path = fetch(os.environ.get("NLI_FILE", DEFAULT_FILE))
+    tokenizer = Tokenizer.from_file(fetch("tokenizer.json"))
     tokenizer.enable_truncation(MAX_TOKENS)
     tokenizer.enable_padding()
-    labels = json.loads(open(hf_hub_download(repository, "config.json", cache_dir=cache)).read())["id2label"]
+    labels = json.loads(open(fetch("config.json")).read())["id2label"]
     order = {name.casefold()[:3]: int(index) for index, name in labels.items()}
     options = ort.SessionOptions()
     # Pairs go through one shared queue, so a single session may use every core (onnx_threads() divides the
