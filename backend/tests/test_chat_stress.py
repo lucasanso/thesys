@@ -134,3 +134,31 @@ def test_a_comment_on_a_removed_sentence_goes_with_it():
     from thesys.chat_answers import in_order
     text = "A nota foi 4,68 [1]. Esse resultado é elevado. A amostra era pequena."
     assert [row[0] for row in in_order(text, [], ["A nota foi 4,68 [1].", "Esse resultado é elevado.", "A amostra era pequena."])] == ["A amostra era pequena"]
+
+
+@pytest.mark.parametrize("question,first,expected", [
+    ("O que é sarcopenia?", "Também é descrita como uma doença muscular", "Sobre sarcopenia: é descrita como uma doença muscular"),
+    ("O que é sarcopenia?", "Essa condição compromete a função motora", "Sobre sarcopenia: essa condição compromete a função motora"),
+    ("What is sarcopenia?", "However, it reduces muscle mass", "About sarcopenia: it reduces muscle mass"),
+    ("Quais os efeitos do treino?", "Além disso, o treino aumentou a força", "O treino aumentou a força"),
+])
+def test_answer_does_not_open_in_the_middle(question, first, expected):
+    from thesys.chat_answers import whole_opening
+    text = f"Uma frase que não foi confirmada [1]. {first} [2]."
+    assert whole_opening(question, text, [(first, ["2"], ".")]) == [(expected, ["2"], ".")]
+
+
+def test_opening_that_the_model_wrote_stays():
+    from thesys.chat_answers import whole_opening
+    kept = [("Também há perda de força", ["1"], ".")]
+    assert whole_opening("O que é sarcopenia?", "Também há perda de força [1]. Outra frase.", kept) == kept
+    whole = [("A sarcopenia reduz a força", ["2"], ".")]
+    assert whole_opening("O que é sarcopenia?", "Frase removida [1]. A sarcopenia reduz a força [2].", whole) == whole
+
+
+def test_http_library_is_loaded_before_the_first_request():
+    """The OpenAI client fails when another thread is halfway through importing httpx."""
+    import subprocess
+    import sys
+    code = "import sys, thesys.llm; assert hasattr(sys.modules['httpx'], 'Timeout')"
+    subprocess.run([sys.executable, "-c", code], check=True)

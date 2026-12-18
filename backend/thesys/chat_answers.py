@@ -433,7 +433,7 @@ def answer(project, session, question, language, documents, consent, run_id, mat
                               status="ausente" if not knowledge else "indisponivel", kept=0, rejected=0)
     if key and (kept or not miscited(rejected)):
         save_response(project, key, raw)
-    ordered = in_order(raw.get("text", ""), kept, rejected)
+    ordered = whole_opening(question, raw.get("text", ""), in_order(raw.get("text", ""), kept, rejected))
     notice = ""
     if not any(markers for _, markers, _ in kept):
         if knowledge and miscited(rejected):
@@ -507,6 +507,31 @@ def in_order(text, kept, rejected):
             ordered.append(kept.pop(0))
             removed = False
     return ordered + kept
+
+
+ADDITIVE = re.compile(r"(?i)^(?:também|além d(?:isso|isto|e disso)|ademais|ainda|por outro lado|no entanto|entretanto|porém|contudo|"
+                      r"já|also|in addition|moreover|furthermore|however|on the other hand|además|también|sin embargo)\b\s*,?\s*")
+DEFINITION = re.compile(r"(?i)^\s*(?:(?:me )?(?:explique|explica|diga|defina)\s+)?(?:o que (?:é|são|significa)|oq (?:é|e|são)|defina|"
+                        r"what (?:is|are)|qué (?:es|son))\s+(?:(?:a|o|as|os|um|uma|the|an|el|la|los|las)\s+)?([^?.,;:\n]{2,60}?)\s*[?.]*\s*$")
+
+
+def whole_opening(question, text, ordered):
+    """An answer whose first sentence was removed must not open in the middle ("It is also described as...").
+
+    Only the link to the removed sentence changes. The checked sentence stays, with its citation."""
+    opening = re.findall(r"\w+", normalize(next(sentence_parts(text), "")))[:5]
+    if not ordered or re.findall(r"\w+", normalize(ordered[0][0]))[:5] == opening:
+        return ordered
+    first, markers, ending = ordered[0]
+    link = ADDITIVE.match(first)
+    rest = first[link.end():] if link else first
+    if not rest or not link and not BACKWARD.match(normalize(first)):
+        return ordered
+    topic = DEFINITION.match(question)
+    if topic:
+        label = {"what": "About", "qué": "Sobre"}.get(question.strip().split()[0].casefold(), "Sobre")
+        rest = f"{label} {topic[1]}: {rest[0].lower() + rest[1:] if not rest[:2].isupper() else rest}"
+    return [(rest[0].upper() + rest[1:], markers, ending), *ordered[1:]]
 
 
 def draft_payload(question, language, intent, history, knowledge, material):

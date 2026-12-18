@@ -10,7 +10,7 @@ from .judgment import cited_passages, official_reference, queries, verify_claim
 from .llm import Paused, ProviderError, TechnicalFailure, inference_identity
 from .numbers import different_scope
 from .retrieval import query_embedding_scope, retrieve
-from . import decisor, verification
+from . import decisor, extension, verification
 
 VERSION = "deep-analysis-2"
 CRITICAL_VERDICTS = {"contraditória", "não sustentada"}
@@ -98,6 +98,31 @@ def analyze(run, claim):
 
 
 def deep_cited(run, claim, search_query, cited, unresolved, *, chosen):
+    """The readings, and what they cannot settle: text pasted from a PDF and findings extended beyond the source."""
+    quote = extension.without_line_numbers(claim["quote"], cited)
+    read = claim
+    if quote != claim["quote"]:
+        read = {**claim, "quote": quote,
+                "claim": quote if claim["claim"] == claim["quote"] else extension.without_line_numbers(claim["claim"], cited)}
+    rows = []
+    result = read_source(run, read, search_query, cited, unresolved, chosen=chosen, collected=rows)
+    if (result["verdict"] in {"indeterminada", OUTSIDE_SCOPE} and len(cited) == 1 and not chosen
+            and claim.get("citation_origin") != "herdada"):
+        widened = extension.extended_finding(run, read, rows)
+        if widened:
+            result = {key: value for key, value in result.items() if key not in {"reason_code", "library_match"}}
+            result = {**result, **widened, "severity": "revisão", "assessment": "análise assistida",
+                      "confidence": estimate_confidence("parcial", widened["evidence"], cited=True, pending=True)}
+        elif result["verdict"] == "indeterminada" and not any(
+                item["verdict"] not in {"indeterminada", OUTSIDE_SCOPE} for item in result.get("readings") or []):
+            names = extension.absent_names(quote, cited)
+            if names:
+                result = {**result, "verdict": OUTSIDE_SCOPE, "scope_match": "incompatível",
+                          "rationale": f"A fonte citada nunca menciona {', '.join(names)}. Confira se a referência é desta frase."}
+    return {**result, "quote": claim["quote"], "claim": claim["claim"]}
+
+
+def read_source(run, claim, search_query, cited, unresolved, *, chosen, collected):
     query, citation, corpus = claim["claim"], claim["citation"], run["corpus"]
     causal = bool(CAUSAL_CLAIM.search(normalize(claim["quote"])))
 
@@ -141,6 +166,7 @@ def deep_cited(run, claim, search_query, cited, unresolved, *, chosen):
     rows = evidence_rows(20, 8)
     if not rows:
         return indeterminate(claim, "A busca não encontrou trechos extraídos que permitam verificar a afirmação.", "sem_trechos_recuperados")
+    collected.extend(rows)
 
     original_excerpt = claim.get("extraction_status") == "trecho_original"
     cascade = bool(os.environ.get("LLM_FIRST_READING_MODEL", "").strip())

@@ -11,6 +11,9 @@ from functools import lru_cache
 from threading import BoundedSemaphore, Lock
 from urllib.parse import urlparse
 
+# The OpenAI client looks at sys.modules["httpx"]. When another thread was still importing it (the Qdrant client loads on
+# the first search), the first simultaneous requests failed with AttributeError. Loaded whole before any thread starts.
+import httpx  # noqa: F401
 from openai import APIConnectionError, APIStatusError, APITimeoutError, Omit, OpenAI
 
 from .db import CHAT_RETENTION, db, dump, identifier
