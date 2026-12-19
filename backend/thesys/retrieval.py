@@ -402,9 +402,13 @@ def index_vectors(project, document, rows, *, checkpoint=None, texts=None):
         batch_texts = fit_token_budget(encoder, batch, batch_texts)
         if EMBEDDING == "intfloat/multilingual-e5-small":
             batch_texts = ["passage: " + text for text in batch_texts]
-        vectors = encoder.embed(batch_texts, batch_size=index_batch())
+        if os.environ.get("WORKER_SHARED_MODELS") == "1" and EMBEDDING != "intfloat/multilingual-e5-small":
+            # The same thread that embeds the questions: on MIGraphX a new thread loads the compiled model again.
+            vectors = embed_queue()(batch_texts)
+        else:
+            vectors = [vector.tolist() for vector in encoder.embed(batch_texts, batch_size=index_batch())]
         points = [
-            models.PointStruct(id=row[0], vector=vector.tolist(), payload={"project": project, "document": document})
+            models.PointStruct(id=row[0], vector=vector, payload={"project": project, "document": document})
             for row, vector in zip(batch, vectors)
         ]
         if checkpoint:

@@ -706,7 +706,17 @@ def chat_loop(stop):
         stop.wait(.25)
 
 
-def work_loop(lane, lock_name, warm=None):
+def companion_lane():
+    """The ingestion lane inside the analysis process. If it stops, the whole process does, and the service restarts."""
+    try:
+        work_loop("ingest", "worker.lock")
+    except BaseException:
+        LOG.exception("A fila de importação parou")
+    finally:
+        os._exit(1)
+
+
+def work_loop(lane, lock_name, warm=None, companion=False):
     setup_logging()
     if lane == "ingest":
         os.nice(5)
@@ -716,10 +726,14 @@ def work_loop(lane, lock_name, warm=None):
         if lane == "audit":
             from .retrieval import prewarm
             try:
-                prewarm()
+                loading = prewarm()
+                if loading is not None and warm is not None:
+                    loading.join()  # the other lane loads its copy only after this one is in memory
             finally:
                 if warm is not None:
                     warm.set()
+            if companion:
+                Thread(target=companion_lane, name="ingest", daemon=True).start()
         elif warm is not None:
             # Loading the GPU models peaks at several GB per process; two lanes loading at once exceed the container limit.
             warm.wait(300)
@@ -759,8 +773,13 @@ def main():
     # Keep the original single-service entry point. Each lane owns its lock and its model instances.
     context = multiprocessing.get_context("spawn")
     warm = context.Event()
-    children = [context.Process(target=work_loop, args=(lane, lock, warm), name=lane) for lane, lock in
-                (("audit", "audit-worker.lock"), ("ingest", "worker.lock"))]
+    if os.environ.get("WORKER_SHARED_MODELS") == "1":
+        # One copy of the models for both lanes. On MIGraphX the analysis process keeps about 14 GB and a second
+        # embedding model peaks at 8 GB while loading: every upload after a start went over the 20 GB limit.
+        children = [context.Process(target=work_loop, args=("audit", "audit-worker.lock", None, True), name="audit")]
+    else:
+        children = [context.Process(target=work_loop, args=(lane, lock, warm), name=lane) for lane, lock in
+                    (("audit", "audit-worker.lock"), ("ingest", "worker.lock"))]
     def stop(_signal, _frame):
         raise SystemExit(0)
 

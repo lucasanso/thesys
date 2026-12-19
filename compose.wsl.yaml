@@ -83,6 +83,9 @@ services:
       <<: *wsl-env
       LLM_REWRITE_CLAIMS: anaphora
       OCR_ENABLED: "0"
+      # As filas de análise e de importação usam a mesma cópia dos modelos: com duas, cada envio de PDF depois de
+      # ligar passava dos 20 GB e reiniciava o worker.
+      WORKER_SHARED_MODELS: "1"
       # Extração de PDF: o ONNX Runtime da imagem ROCm reserva vários GB de endereço virtual (não é RAM).
       PDF_ADDRESS_SPACE: "8000000000"
       # Modelos de layout do PDF na GPU (MIGraphX): pronto, mas medido sem ganho e com recompilação por formato.
